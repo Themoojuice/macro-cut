@@ -6,7 +6,7 @@
   <meta name="theme-color" content="#0b0d10" />
   <title>MacroCut</title>
   <link rel="manifest" href="manifest.json" />
-  <link rel="stylesheet" href="css/app.css?v=19" />
+  <link rel="stylesheet" href="css/app.css?v=20" />
   <script src="vendor/mp4box.all.min.js"></script>
   <script src="vendor/mp4-muxer.js"></script>
 </head>
@@ -188,6 +188,31 @@
       <label class="toggle"><input type="checkbox" id="smoothSlow" /> Smooth slow motion: create in-between frames when exporting</label>
       <div class="stat" id="speedInfo"></div>
     </div>
+
+    <!-- SOUND -->
+    <div class="tab-pane" id="tab-sound">
+      <label class="big-switch">
+        <input type="checkbox" id="soundOn" />
+        <span class="knob"></span>
+        <span class="big-switch-text"><b>Clean up sound</b><span id="soundSub">Off</span></span>
+      </label>
+      <div class="section-label">Bangs &amp; knocks</div>
+      <div class="pill-group" id="bangsGroup">
+        <button class="pill-btn" data-bangs="off">Leave them</button>
+        <button class="pill-btn active" data-bangs="auto">Find &amp; remove</button>
+        <button class="pill-btn" data-bangs="teach" id="bangsTeachPill" style="display:none">Like the one I picked</button>
+      </div>
+      <button class="pill-btn" id="btnTeach">👆 Paused just after a bang? Remove every one like it</button>
+      <div class="section-label">Hiss &amp; hum</div>
+      <div class="pill-group" id="hissGroup">
+        <button class="pill-btn" data-hiss="off">Leave it</button>
+        <button class="pill-btn active" data-hiss="low">Less</button>
+        <button class="pill-btn" data-hiss="high">Much less</button>
+      </div>
+      <label class="toggle"><input type="checkbox" id="soundVoice" checked /> Clear, even voice: quiet bits brought up, loud bits held back, whole clip at a standard loudness</label>
+      <div class="stat" id="soundStatus"></div>
+      <div class="hint">Tap <b>❖</b> to hear the original. It all runs on this phone: reading the sound takes a few seconds once per clip, then a setting change just re-runs the clean-up.</div>
+    </div>
   </div>
 
   <div class="bottom-dock">
@@ -196,6 +221,7 @@
     <button class="dock-item" data-tab="tab-frame"><span class="icon">📐</span><span>Frame</span></button>
     <button class="dock-item" data-tab="tab-look"><span class="icon">🎨</span><span>Look</span></button>
     <button class="dock-item" data-tab="tab-speed"><span class="icon">🐢</span><span>Speed</span></button>
+    <button class="dock-item" data-tab="tab-sound"><span class="icon">🔊</span><span>Sound</span></button>
   </div>
 
   <div class="sheet-backdrop" id="shotsSheet">
@@ -259,6 +285,6 @@
   </div>
 
   <video id="video" playsinline muted preload="auto" style="position:fixed;left:-9999px;top:-9999px;width:2px;height:2px;opacity:0;pointer-events:none"></video>
-  <script type="module" src="js/app.js?v=19"></script>
+  <script type="module" src="js/app.js?v=20"></script>
 </body>
 </html>
