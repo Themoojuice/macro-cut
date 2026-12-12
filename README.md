@@ -55,7 +55,17 @@ Your edit saves automatically on the phone; open the same clip again and it's al
 
 ```
 index.html, css/app.css   UI
-js/app.js                 state, controls, preview, gestures, stills, auto-cut
+js/app.js                 starts the app: runs each part's init() below in order
+js/app/base.js            shared state, small helpers, preview drawing, the edit plan (framing, looks, speeds)
+js/app/clip.js            opening a clip, the preview video (watchdog, seeking, keeping awake), playback
+js/app/timeline.js        timeline: playhead, parts, trim handles, motion graph, focus heatmap
+js/app/controls.js        tabs; Steady / Frame / Look / Speed controls and gestures
+js/app/sound.js           Sound clean-up controls and the cleaned-sound preview player
+js/app/stills.js          sharpest-shot stills (plain and stacked), automatic trim
+js/app/export.js          export sheet, last video kept, speed test settings, speed report
+js/app/history.js         undo / redo, saved edits per clip, saved looks
+js/app/boot.js            start-up, test hooks
+bench.html, js/bench.js   self-running export speed benchmark
 js/core.js                tracking, stabilisation, auto-cut maths (pure, Node-testable)
 js/track-worker.js        background-thread tracker
 js/gpu.js                 WebGL2: orientation, HDR, warp, sharpen, grade

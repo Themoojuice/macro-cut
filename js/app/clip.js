@@ -1,0 +1,331 @@
+// MacroCut: Opening a clip, the preview video (watchdog, seeking, waking the screen) and playback.
+// Part of the app split out of js/app.js; js/app.js runs every part's init() in order.
+import { openClip, decodeRange, withTimeout } from '../media.js';
+import { Renderer } from '../gpu.js';
+import { defaultLook } from '../look.js';
+import { frameInfo } from '../engine.js';
+import { clipKey, loadProject, safeCopy } from '../store.js';
+import { $, LEVELS, applyPreviewRate, currentIndex, draw, fmt, hideToast, markPlanDirty, previewDims, recompute, renderer, setRenderer, state, toast, video, view } from './base.js';
+import { clearHeatmap, drawHeatmap, renderSegments, updatePlayhead } from './timeline.js';
+import { syncControls, updateSpeedInfo } from './controls.js';
+import { player, refreshSound, renderSound, resetSoundFor, syncSound } from './sound.js';
+import { clearUndo } from './stills.js';
+import { applyProject, resetHistory } from './history.js';
+
+// ───────────── loading ─────────────
+// Steps run one at a time, each with a time limit, so a stuck step reports itself instead of hanging.
+// The hardware decoder is never asked to serve the analysis decoder and the preview at the same time.
+let videoURL = null;
+function waitVideo(event, ms) {
+  return new Promise((res, rej) => {
+    const ok = () => { clean(); res(); }, bad = () => { clean(); rej(new Error('The browser could not play this file' + (video.error ? ` (code ${video.error.code})` : ''))); };
+    const t = setTimeout(() => { clean(); rej(new Error('timeout')); }, ms);
+    const clean = () => { clearTimeout(t); video.removeEventListener(event, ok); video.removeEventListener('error', bad); };
+    video.addEventListener(event, ok, { once: true }); video.addEventListener('error', bad, { once: true });
+  });
+}
+async function loadFile(file) {
+  if (!file) return;
+  if (state.analysing) state.analysing.abort();
+  let stepName = 'reading the file';
+  const step = (name, msg) => { stepName = name; toast(msg); };
+  try {
+    $('emptyState').style.display = 'none';
+    pause();
+    state.previewInfo = null; state.clip = null; state.plan = state.planRaw = null; state.analysis = null;
+    video.removeAttribute('src'); video.load();
+    const original = file;
+    step('copying', 'Getting the clip ready…');
+    file = await safeCopy(original, p => toast(`Getting the clip ready… ${p}%`));
+    const clip = await openClip(file, msg => toast(msg));
+    if (file !== original) clip.original = original;   // read the picked file if our working copy goes missing
+    state.analysis = null; state.stab.roi = null; state.stab.on = false;
+    state.segments = [{ start: 0, end: clip.duration }]; state.sel = 0; clearUndo();
+    state.look = defaultLook();   // every new clip starts at Natural with all sliders at 0
+    resetSoundFor(clip);
+    $('shotsGrid').innerHTML = ''; $('btnShotsSaveAll').style.display = 'none';
+    state.frame = { aspect: 'native', rot: 0, quarter: 0, zoom: 1, panX: 0, panY: 0 };
+    // 1. reference thumbnail from the decoder (only needed for rotated or HDR clips), before <video> exists
+    let probe = null;
+    if (clip.rotation || clip.hdr) {
+      step('checking colour', clip.hdr ? 'HDR clip: checking colour…' : 'Checking orientation…');
+      try { probe = await withTimeout(referenceThumb(clip), 12000, 'colour check'); }
+      catch (e) { console.warn('reference thumb failed', e); }
+    }
+    // 2. preview
+    step('loading the preview', 'Loading preview…');
+    if (videoURL) URL.revokeObjectURL(videoURL);
+    videoURL = URL.createObjectURL(file);
+    video.muted = true; video.src = videoURL;
+    try { await waitVideo('loadeddata', 20000); }
+    catch (e) { throw new Error(e.message === 'timeout' ? `This browser didn't start the preview for this ${clip.codec.split('.')[0]} video within 20 s.` : e.message); }
+    video.currentTime = 0;
+    await waitVideo('seeked', 3000).catch(() => {});
+    // 3. match the preview's colour/orientation handling to the decoder's
+    step('matching colour', 'Matching preview colour…');
+    state.previewInfo = probe ? matchPreview(clip, probe) : defaultPreview(clip);
+    state.clip = clip; syncSound();
+    state.key = clipKey(original);
+    let restored = null;
+    try { restored = await withTimeout(loadProject(state.key), 4000, 'saved edit'); } catch (e) { console.warn('no saved edit', e); }
+    if (restored) { try { applyProject(restored); } catch (e) { console.warn('saved edit unreadable', e); restored = null; } }
+    $('metaBadge').textContent = `${clip.dispW}×${clip.dispH} · ${Math.round(clip.fps)}fps${clip.hdr ? ' · HDR' : ''}`;
+    $('durTime').textContent = fmt(clip.duration);
+    for (const id of ['btnPlay', 'btnPrev', 'btnNext', 'btnExport', 'btnStill']) $(id).disabled = false;
+    clearHeatmap(); recompute(); renderSegments(); syncControls(); updateSpeedInfo();
+    uploadVideo(); draw(); resetHistory(); renderSound(); refreshSound();
+    if (state.analysis) drawHeatmap();
+    hideToast();
+    if (restored) toast(`Welcome back: your edit from ${new Date(restored.savedAt).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' })} is restored. (Trim → Start this clip over to reset.)`, 5000);
+    else toast(clip.hdr ? 'Loaded. HDR colour is converted automatically.' : 'Loaded', 2500);
+    $('saveState').textContent = restored ? '✓ Restored from this phone. Changes keep saving automatically.' : 'Your edits save automatically on this phone. Open the same clip again to carry on.';
+  } catch (e) {
+    console.error(e);
+    const hevc = state.clip === null && /hevc|hvc|hev1/i.test(e.message + (file.type || ''));
+    toast(`Couldn't open this clip (while ${stepName}): ${e.message || e}` + (hevc ? ' Tip: in Camera settings turn off "High efficiency video" and "HDR video".' : ''), 9000);
+    if (!state.clip) $('emptyState').style.display = '';
+  }
+}
+
+function defaultPreview(clip) {
+  return { texW: clip.dispW, texH: clip.dispH, dispW: clip.dispW, dispH: clip.dispH, rot: 0, hdr: 0 };
+}
+function thumbRenderer(clip) {
+  const tw = 64, th = Math.max(8, Math.round(64 * clip.dispH / clip.dispW));
+  const cv = typeof OffscreenCanvas !== 'undefined' ? new OffscreenCanvas(tw, th) : Object.assign(document.createElement('canvas'), { width: tw, height: th });
+  const R = new Renderer(cv); R.setSize(tw, th); return R;
+}
+// First frame through the decoder, rendered the way analysis/export will see it.
+async function referenceThumb(clip) {
+  const R = thumbRenderer(clip);
+  try {
+    let ref = null;
+    await decodeRange(clip, { fromUs: 0, toUs: 0, stallMs: 8000, rebuilds: 0, onFrame: f => { if (!ref) { R.upload(f, frameInfo(clip, f)); ref = R.thumb().slice(); } f.close(); } });
+    return ref;
+  } finally { R.dispose(); }
+}
+// Browsers differ on whether <video> textures arrive rotated and whether HDR is colour-managed on upload:
+// try each interpretation of the preview frame and keep the one that matches the decoder's.
+function matchPreview(clip, ref) {
+  const base = defaultPreview(clip), cands = [base];
+  if (clip.rotation) cands.push({ texW: clip.codedW, texH: clip.codedH, dispW: clip.dispW, dispH: clip.dispH, rot: clip.rotation / 90, hdr: 0 });
+  if (clip.hdr) for (const c of cands.slice()) cands.push({ ...c, hdr: clip.hdr === 'hlg' ? 1 : 2 });
+  const R = thumbRenderer(clip);
+  try {
+    let best = base, bestD = Infinity;
+    for (const c of cands) {
+      R.upload(video, c); const t = R.thumb();
+      let d = 0; for (let i = 0; i < t.length; i += 4) d += Math.abs(t[i] - ref[i]) + Math.abs(t[i + 1] - ref[i + 1]) + Math.abs(t[i + 2] - ref[i + 2]);
+      if (d < bestD) { bestD = d; best = c; }
+    }
+    return best;
+  } catch (e) { console.warn('preview match failed', e); return base; }
+  finally { R.dispose(); }
+}
+
+// Keep the screen on during long jobs: a sleeping phone pauses the page and can kill an export.
+let wakeLock = null, wakeWanted = 0;
+async function acquireWake() { try { if (navigator.wakeLock && !wakeLock) { wakeLock = await navigator.wakeLock.request('screen'); wakeLock.addEventListener('release', () => { wakeLock = null; }); } } catch (e) { /* not allowed */ } }
+async function keepAwake() {
+  wakeWanted++; await acquireWake();
+  return () => { wakeWanted = Math.max(0, wakeWanted - 1); if (!wakeWanted && wakeLock) { wakeLock.release().catch(() => {}); wakeLock = null; } };
+}
+
+// Free the preview's hardware decoder while analysis/export decode the file, then bring it back.
+let parked = 0;
+async function parkVideo() {
+  const t = state.mediaTime;
+  parked++; pause(); video.removeAttribute('src'); video.load();
+  return async () => {
+    video.src = videoURL;
+    try { await waitVideo('loadeddata', 15000); video.currentTime = t; await waitVideo('seeked', 3000).catch(() => {}); }
+    catch (e) {
+      // our working copy may have been cleared by the browser: show the picked file instead
+      const orig = state.clip && state.clip.original;
+      let ok = false;
+      if (orig) {
+        try {
+          URL.revokeObjectURL(videoURL); videoURL = URL.createObjectURL(orig); video.src = videoURL;
+          await waitVideo('loadeddata', 15000); video.currentTime = t; await waitVideo('seeked', 3000).catch(() => {}); ok = true;
+        } catch (e2) { /* fall through */ }
+      }
+      if (!ok) toast('Preview reload failed: ' + e.message, 4000);
+    }
+    finally { parked = Math.max(0, parked - 1); }
+  };
+}
+
+// Phones reclaim the hardware video decoder (app switch, memory pressure, many tabs). The <video> then sits on
+// "waiting" forever. Detect that and reattach the file at the same spot, then carry on as if nothing happened.
+let reviving = null;
+function reviveVideo(why) {
+  if (reviving || parked || !state.clip || !videoURL) return reviving;
+  const t = state.mediaTime, wasPlaying = state.playing;
+  console.warn('reviving preview:', why);
+  toast('Video stalled, restarting the preview…', 2500);
+  reviving = (async () => {
+    try {
+      video.pause(); video.removeAttribute('src'); video.load();
+      video.src = videoURL; syncSound();
+      await waitVideo('loadeddata', 15000);
+      video.currentTime = t; await waitVideo('seeked', 4000).catch(() => {});
+      showFrame(video.currentTime);
+      if (wasPlaying && state.playing) { applyPreviewRate(); await video.play(); }
+      hideToast(); return true;
+    } catch (e) {
+      if (e.name === 'AbortError') return true;
+      pause();
+      toast('The phone\'s video player stopped responding. Close other tabs that play video, or reload MacroCut; your edit is saved.', 8000);
+      return false;
+    } finally { reviving = null; playProgress.at = performance.now(); }
+  })();
+  return reviving;
+}
+const playProgress = { t: -1, at: 0, revives: 0 };
+function watchPlayback() {
+  if (!state.playing || reviving || parked) return;
+  const now = performance.now(), t = video.currentTime;
+  if (Math.abs(t - playProgress.t) > 1e-4) { playProgress.t = t; playProgress.at = now; return; }
+  if (now - playProgress.at > 3000 && document.visibilityState === 'visible') {
+    if (playProgress.revives >= 2) { pause(); toast('The phone\'s video player stopped responding. Close other tabs that play video, or reload MacroCut; your edit is saved.', 8000); return; }
+    playProgress.revives++; reviveVideo('no progress for 3 s');
+  }
+}
+
+function uploadVideo() {
+  if (!state.clip || !state.previewInfo || video.readyState < 2) return;
+  const [, ph] = renderer.size.length ? renderer.size : previewDims();
+  const i = currentIndex(), m = state.plan ? state.plan.M.subarray(4 * i, 4 * i + 4) : [1, 0, 0, 0];
+  const scale = Math.hypot(m[0], m[1]) * state.previewInfo.dispH / ph;
+  renderer.upload(video, state.previewInfo, scale > 1.25);
+}
+
+// frame callbacks (preview). Re-arm first and never let an exception break the chain.
+const hasRVFC = 'requestVideoFrameCallback' in HTMLVideoElement.prototype;
+let lastFrameAt = 0;
+function showFrame(t) {
+  state.mediaTime = t; lastFrameAt = performance.now();
+  try { uploadVideo(); draw(); updatePlayhead(); if (state.playing) checkSegmentBounds(); }
+  catch (e) { console.error('preview frame failed', e); }
+}
+function onVideoFrame(now, meta) {
+  video.requestVideoFrameCallback(onVideoFrame);
+  showFrame(meta.mediaTime);
+}
+// Watchdog: if frame callbacks stall (decoder hiccup, background tab, older browsers) keep drawing anyway.
+// Runs only while playing: an always-on animation loop keeps the page redrawing, which slows exports and drains
+// the battery for nothing.
+let watching = false;
+function watchdog() {
+  if (!state.playing) { watching = false; return; }
+  if (state.clip && video.readyState >= 2 && (!hasRVFC || performance.now() - lastFrameAt > 250)) showFrame(video.currentTime);
+  requestAnimationFrame(watchdog);
+}
+function startWatchdog() { if (!watching) { watching = true; requestAnimationFrame(watchdog); } }
+let waitTimer = null;
+
+function seek(t) {
+  if (!state.clip) return;
+  t = Math.max(0, Math.min(state.clip.duration - 1e-3, t));
+  video.currentTime = t; state.mediaTime = t; updatePlayhead();
+  clearTimeout(seekGuard);
+  seekGuard = setTimeout(() => { if (!state.playing && !parked && video.seeking && state.clip) reviveVideo('seek never completed'); }, 4000);
+}
+let seekGuard = null;
+
+// ───────────── playback ─────────────
+function checkSegmentBounds() {
+  const t = video.currentTime, segs = state.segments;
+  if (segs.some(s => t >= s.start - 0.02 && t < s.end)) return;
+  const next = segs.find(s => s.start > t);
+  if (next) video.currentTime = next.start;
+  else { pause(); seek(segs[0].start); }
+}
+function play() {
+  if (!state.clip) return;
+  player.unlock();
+  const t = video.currentTime;
+  if (!state.segments.some(s => t >= s.start && t < s.end - 0.05)) video.currentTime = state.segments[0].start;
+  applyPreviewRate();
+  Object.assign(playProgress, { t: -1, at: performance.now(), revives: 0 });
+  if (video.readyState < 2 || video.error) reviveVideo('not ready on play');
+  else video.play().catch(e => {
+    if (e.name === 'AbortError') return;   // play() cancelled by a pause/seek: harmless, not an error
+    state.playing = false; $('btnPlay').textContent = '▶'; toast('Playback blocked: ' + e.message, 3000);
+  });
+  state.playing = true; $('btnPlay').textContent = '⏸'; startWatchdog();
+  const tickLoop = () => { if (!state.playing) return; if (!reviving) checkSegmentBounds(); applyPreviewRate(); watchPlayback(); syncSound(); requestAnimationFrame(tickLoop); };
+  requestAnimationFrame(tickLoop);
+}
+function pause() { video.pause(); state.playing = false; $('btnPlay').textContent = '▶'; syncSound(); }
+function step(d) {
+  pause();
+  const i = Math.max(0, Math.min(state.clip.times.length - 1, currentIndex() + d));
+  seek(state.clip.times[i] + 0.0005);
+}
+let cmp;   // set in initClip()
+const setCompare = v => { state.compare = v; cmp.classList.toggle('held', v); updateStabChip(); draw(); syncSound(); };
+// tap = toggle before/after, press-and-hold = peek at the original while held
+let cmpDown = 0, cmpWas = false;
+const cmpUp = () => {
+  if (!cmpDown) return;
+  const held = performance.now() - cmpDown > 350; cmpDown = 0;
+  setCompare(held ? false : !cmpWas);
+};
+function updateStabChip() {
+  const tag = $('compareTag');
+  if (!state.clip) { tag.style.display = 'none'; return; }
+  const stab = state.analysis && state.stab.on;
+  tag.style.display = 'block';
+  tag.className = 'compare-tag' + (state.compare ? '' : stab ? ' on' : '');
+  tag.textContent = state.compare ? 'ORIGINAL' : stab ? `STABILISED · ${LEVELS[state.stab.level].label.toUpperCase()}` : state.analysing ? 'MEASURING SHAKE…' : 'NOT STABILISED';
+}
+
+export function initClip() {
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible' && wakeWanted) { acquireWake(); toast('Still working. It buzzes when it\'s done', 3000); }
+  });
+  video.addEventListener('error', () => { if (state.clip && !parked && video.getAttribute('src')) reviveVideo('media error ' + (video.error && video.error.code)); });
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible' && state.clip && !parked && video.getAttribute('src') && (video.readyState < 2 || video.error)) reviveVideo('decoder lost while in background');
+    playProgress.at = performance.now();
+  });
+  if (hasRVFC) video.requestVideoFrameCallback(onVideoFrame);
+  video.addEventListener('seeked', () => { if (!state.playing) showFrame(video.currentTime); });
+  video.addEventListener('waiting', () => { clearTimeout(waitTimer); waitTimer = setTimeout(() => { if (state.playing && video.readyState < 3) toast('Buffering…', 1200); }, 700); });
+  video.addEventListener('playing', () => clearTimeout(waitTimer));
+
+  // GPU context loss (phones do this under memory pressure): rebuild the preview renderer.
+  view.addEventListener('webglcontextlost', e => { e.preventDefault(); toast('Graphics reset, recovering…', 1500); });
+  view.addEventListener('webglcontextrestored', () => {
+    try { setRenderer(new Renderer(view)); if (state.clip) { renderer.setSize(...previewDims()); markPlanDirty(); showFrame(video.currentTime); } }
+    catch (e) { toast('Graphics failed to recover, reload the page: ' + e.message, 6000); }
+  });
+  $('btnPlay').onclick = () => (state.playing ? pause() : play());
+  video.addEventListener('ended', pause);
+  // −1 / +1: tap for one frame; hold to keep stepping (slowly at first)
+  for (const [id, d] of [['btnPrev', -1], ['btnNext', 1]]) {
+    const b = $(id); let rep = null;
+    const stop = () => { clearTimeout(rep); rep = null; };
+    b.addEventListener('pointerdown', e => {
+      if (b.disabled || e.button > 0) return;
+      e.preventDefault(); stop(); step(d);
+      let n = 0; const again = () => { step(d); n++; rep = setTimeout(again, n < 6 ? 160 : 70); };
+      rep = setTimeout(again, 450);
+    });
+    for (const ev of ['pointerup', 'pointerleave', 'pointercancel']) b.addEventListener(ev, stop);
+    b.addEventListener('click', e => { if (e.detail === 0) step(d); });   // keyboard
+  }
+
+  $('btnMute').onclick = () => {
+    state.muted = !state.muted; syncSound();
+    $('btnMute').classList.toggle('muted', state.muted);
+    $('muteIcon').textContent = state.muted ? '🔇' : '🔊'; $('muteLabel').textContent = state.muted ? 'Muted' : 'Audio';
+  };
+  cmp = $('btnCompare');
+  cmp.addEventListener('pointerdown', e => { e.preventDefault(); cmpDown = performance.now(); cmpWas = state.compare; setCompare(true); });
+  window.addEventListener('pointerup', cmpUp);
+  window.addEventListener('pointercancel', cmpUp);
+}
+
+export { keepAwake, loadFile, parkVideo, parked, pause, reviving, seek, updateStabChip };
