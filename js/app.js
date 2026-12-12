@@ -385,10 +385,15 @@ function onVideoFrame(now, meta) {
 }
 if (hasRVFC) video.requestVideoFrameCallback(onVideoFrame);
 // Watchdog: if frame callbacks stall (decoder hiccup, background tab, older browsers) keep drawing anyway.
-(function watchdog() {
-  if (state.clip && state.playing && video.readyState >= 2 && (!hasRVFC || performance.now() - lastFrameAt > 250)) showFrame(video.currentTime);
+// Runs only while playing: an always-on animation loop keeps the page redrawing, which slows exports and drains
+// the battery for nothing.
+let watching = false;
+function watchdog() {
+  if (!state.playing) { watching = false; return; }
+  if (state.clip && video.readyState >= 2 && (!hasRVFC || performance.now() - lastFrameAt > 250)) showFrame(video.currentTime);
   requestAnimationFrame(watchdog);
-})();
+}
+function startWatchdog() { if (!watching) { watching = true; requestAnimationFrame(watchdog); } }
 video.addEventListener('seeked', () => { if (!state.playing) showFrame(video.currentTime); });
 let waitTimer = null;
 video.addEventListener('waiting', () => { clearTimeout(waitTimer); waitTimer = setTimeout(() => { if (state.playing && video.readyState < 3) toast('Buffering…', 1200); }, 700); });
@@ -430,7 +435,7 @@ function play() {
     if (e.name === 'AbortError') return;   // play() cancelled by a pause/seek: harmless, not an error
     state.playing = false; $('btnPlay').textContent = '▶'; toast('Playback blocked: ' + e.message, 3000);
   });
-  state.playing = true; $('btnPlay').textContent = '⏸';
+  state.playing = true; $('btnPlay').textContent = '⏸'; startWatchdog();
   const tickLoop = () => { if (!state.playing) return; if (!reviving) checkSegmentBounds(); applyPreviewRate(); watchPlayback(); syncSound(); requestAnimationFrame(tickLoop); };
   requestAnimationFrame(tickLoop);
 }
@@ -442,8 +447,19 @@ function step(d) {
   const i = Math.max(0, Math.min(state.clip.times.length - 1, currentIndex() + d));
   seek(state.clip.times[i] + 0.0005);
 }
-$('btnPrev').onclick = () => step(-1);
-$('btnNext').onclick = () => step(1);
+// −1 / +1: tap for one frame; hold to keep stepping (slowly at first)
+for (const [id, d] of [['btnPrev', -1], ['btnNext', 1]]) {
+  const b = $(id); let rep = null;
+  const stop = () => { clearTimeout(rep); rep = null; };
+  b.addEventListener('pointerdown', e => {
+    if (b.disabled || e.button > 0) return;
+    e.preventDefault(); stop(); step(d);
+    let n = 0; const again = () => { step(d); n++; rep = setTimeout(again, n < 6 ? 160 : 70); };
+    rep = setTimeout(again, 450);
+  });
+  for (const ev of ['pointerup', 'pointerleave', 'pointercancel']) b.addEventListener(ev, stop);
+  b.addEventListener('click', e => { if (e.detail === 0) step(d); });   // keyboard
+}
 
 $('btnMute').onclick = () => {
   state.muted = !state.muted; syncSound();
@@ -592,7 +608,7 @@ window.addEventListener('pointermove', moveTrim, true);
 window.addEventListener('pointerup', endTrim, true);
 window.addEventListener('pointercancel', endTrim, true);
 
-// Precise trimming: put the playhead on the exact frame (scrub, then ⏮ ⏭ for single frames) and tap.
+// Precise trimming: put the playhead on the exact frame (scrub, then −1 / +1 for single frames) and tap.
 function trimHere(left) {
   if (!state.clip) return;
   const t = state.mediaTime, S = state.segments, D = state.clip.duration;
@@ -1365,6 +1381,7 @@ $('btnExportGo').onclick = async () => {
   }
   exportAbort = new AbortController();
   const t0 = performance.now();
+  let shownAt = -Infinity;
   const resume = await parkVideo();
   const awake = await keepAwake();
   try {
@@ -1378,7 +1395,11 @@ $('btnExportGo').onclick = async () => {
     }, {
       signal: exportAbort.signal,
       onProgress: p => {
-        const el = (performance.now() - t0) / 1000, left = p > 0.03 ? el * (1 - p) / p : null;
+        // the page redraws at most once a second: Chrome's encoder slows down while a page keeps redrawing
+        const now = performance.now();
+        if (now - shownAt < 1000 && p < 1) return;
+        shownAt = now;
+        const el = (now - t0) / 1000, left = p > 0.03 ? el * (1 - p) / p : null;
         $('exportBar').style.width = `${Math.round(p * 100)}%`;
         $('exportMsg').textContent = `Rendering ${w}×${h} @ ${fps} fps… ${Math.round(p * 100)}%${left != null ? ` · about ${left < 90 ? `${Math.max(5, Math.round(left / 5) * 5)} s` : `${Math.round(left / 60)} min`} left` : ''}. It saves itself and buzzes when done.`;
       },

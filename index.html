@@ -44,9 +44,9 @@
   <div class="transport-bar">
     <div class="timecode"><span id="curTime">00:00.00</span> / <span id="durTime">00:00.00</span></div>
     <div class="transport-mid">
-      <button class="icon-btn" id="btnPrev" title="Previous frame" disabled>⏮</button>
+      <button class="icon-btn step-btn" id="btnPrev" title="Back one frame" aria-label="Back one frame" disabled>−1</button>
       <button class="icon-btn" id="btnPlay" title="Play / pause" disabled>▶</button>
-      <button class="icon-btn" id="btnNext" title="Next frame" disabled>⏭</button>
+      <button class="icon-btn step-btn" id="btnNext" title="Forward one frame" aria-label="Forward one frame" disabled>+1</button>
     </div>
     <div class="transport-right">
       <button class="icon-btn" id="btnCompare" title="Tap: before/after. Hold: peek at original">❖</button>
@@ -78,7 +78,7 @@
       </div>
       <div class="hint" id="saveState">Your edits save automatically on this phone. Open the same clip again to carry on.</div>
       <button class="btn-ghost" id="btnStartOver" style="align-self:flex-start">Start this clip over</button>
-      <div class="hint"><b>Trim:</b> drag near either end of a part. Slide your finger up while dragging for fine control. Or move the playhead to the exact frame (⏮ ⏭ step one frame) and tap <b>Start here</b> / <b>End here</b>. To cut out a blurry middle bit: scrub to it, <b>Split</b> at both ends, select it, <b>Delete</b>. After motion analysis the top strip shows focus: <span style="color:var(--good)">green = sharp</span>, <span style="color:var(--danger)">red = blur</span>.</div>
+      <div class="hint"><b>Trim:</b> drag near either end of a part. Slide your finger up while dragging for fine control. Or move the playhead to the exact frame (<b>−1</b> / <b>+1</b> step one frame) and tap <b>Start here</b> / <b>End here</b>. To cut out a blurry middle bit: scrub to it, <b>Split</b> at both ends, select it, <b>Delete</b>. After motion analysis the top strip shows focus: <span style="color:var(--good)">green = sharp</span>, <span style="color:var(--danger)">red = blur</span>.</div>
     </div>
 
     <!-- STABILISE -->
