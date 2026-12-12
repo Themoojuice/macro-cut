@@ -485,9 +485,11 @@ async function exportOnce(clip, plan, { onProgress = () => {}, signal } = {}, ro
     const c0 = activeNow();
     R.collect(s.pb, s.buf);
     const c1 = activeNow(); T.copyOff += c1 - c0;
-    const vf = new VideoFrame(s.buf, { ...yuvInit, timestamp: s.ts });
-    T.wrap += activeNow() - c1;
-    try { await encodeFrame(vf, s.key); }
+    try {
+      const vf = new VideoFrame(s.buf, { ...yuvInit, timestamp: s.ts });
+      T.wrap += activeNow() - c1;
+      await encodeFrame(vf, s.key);
+    }
     catch (e) { if (e && typeof e === 'object') e.fromYuv = true; throw e; }
   };
   const emit = async ts => {
