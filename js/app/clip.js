@@ -5,7 +5,7 @@ import { Renderer } from '../gpu.js';
 import { defaultLook } from '../look.js';
 import { frameInfo } from '../engine.js';
 import { clipKey, loadProject, dropClipCopies } from '../store.js';
-import { $, LEVELS, LOST_ACCESS, applyPreviewRate, currentIndex, draw, fmt, hideToast, markPlanDirty, previewDims, recompute, renderer, setRenderer, state, toast, video, view } from './base.js';
+import { $, LEVELS, LOST_ACCESS, applyPreviewRate, currentIndex, draw, fmt, hideToast, markPlanDirty, previewDims, recompute, renderer, requestDraw, setRenderer, state, toast, video, view } from './base.js';
 import { clearHeatmap, drawHeatmap, renderSegments, updatePlayhead } from './timeline.js';
 import { syncControls, updateSpeedInfo } from './controls.js';
 import { player, refreshSound, renderSound, resetSoundFor, syncSound } from './sound.js';
@@ -71,7 +71,7 @@ async function loadFile(file) {
     if (restored) { try { applyProject(restored); } catch (e) { console.warn('saved edit unreadable', e); restored = null; } }
     $('metaBadge').textContent = `${clip.dispW}×${clip.dispH} · ${Math.round(clip.fps)}fps${clip.hdr ? ' · HDR' : ''}`;
     $('durTime').textContent = fmt(clip.duration);
-    for (const id of ['btnPlay', 'btnPrev', 'btnNext', 'btnExport', 'btnStill']) $(id).disabled = false;
+    for (const id of ['btnPlay', 'btnPrev', 'btnNext', 'btnExport', 'btnStill', 'btnSplitView']) $(id).disabled = false;
     clearHeatmap(); recompute(); renderSegments(); syncControls(); updateSpeedInfo();
     uploadVideo(); draw(); resetHistory(); renderSound(); refreshSound();
     if (state.analysis) drawHeatmap();
@@ -132,6 +132,14 @@ async function keepAwake() {
 }
 
 // Free the preview's hardware decoder while analysis/export decode the file, then bring it back.
+// the split line sits over the picture at state.split of its width
+function layoutSplit() {
+  const line = $('splitLine'), r = view.getBoundingClientRect(), vp = $('viewport').getBoundingClientRect();
+  if (state.split == null || !r.width) { line.style.display = 'none'; return; }
+  line.style.display = state.compare ? 'none' : '';
+  line.style.left = `${r.left - vp.left + state.split * r.width}px`;
+  line.style.top = `${r.top - vp.top}px`; line.style.height = `${r.height}px`;
+}
 let parked = 0;
 async function parkVideo() {
   const t = state.mediaTime;
@@ -315,10 +323,30 @@ export function initClip() {
     $('btnMute').classList.toggle('muted', state.muted);
     $('muteIcon').textContent = state.muted ? '🔇' : '🔊'; $('muteLabel').textContent = state.muted ? 'Muted' : 'Audio';
   };
+  // ◧ split: drag the line across the picture; left of it without the look, right of it with it
+  $('btnSplitView').onclick = () => {
+    state.split = state.split == null ? 0.5 : null;
+    $('btnSplitView').classList.toggle('active', state.split != null);
+    $('splitLine').style.display = state.split != null ? '' : 'none';
+    requestDraw();
+  };
+  $('splitLine').addEventListener('pointerdown', ev => {
+    ev.preventDefault(); ev.stopPropagation();
+    const line = $('splitLine');
+    try { line.setPointerCapture(ev.pointerId); } catch (e) { /* fine */ }
+    const move = e => {
+      const r = view.getBoundingClientRect();
+      state.split = Math.max(0.02, Math.min(0.98, (e.clientX - r.left) / r.width));
+      layoutSplit(); requestDraw();
+    };
+    const up = () => { line.removeEventListener('pointermove', move); line.removeEventListener('pointerup', up); line.removeEventListener('pointercancel', up); };
+    line.addEventListener('pointermove', move); line.addEventListener('pointerup', up); line.addEventListener('pointercancel', up);
+  });
+  window.addEventListener('resize', () => { if (state.split != null) layoutSplit(); });
   cmp = $('btnCompare');
   cmp.addEventListener('pointerdown', e => { e.preventDefault(); cmpDown = performance.now(); cmpWas = state.compare; setCompare(true); });
   window.addEventListener('pointerup', cmpUp);
   window.addEventListener('pointercancel', cmpUp);
 }
 
-export { keepAwake, loadFile, parkVideo, parked, pause, reviving, seek, updateStabChip };
+export { keepAwake, layoutSplit, loadFile, parkVideo, parked, pause, reviving, seek, updateStabChip };

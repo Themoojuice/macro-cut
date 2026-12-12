@@ -4,7 +4,7 @@ import { Renderer } from '../gpu.js';
 import { defaultLook, cloneLook, resolveLook } from '../look.js';
 import { computeStabilisation, frameAt, lookAt, speedAt, segmentAt } from '../core.js';
 import { SOUND_DEFAULTS } from '../sound.js';
-import { updateStabChip } from './clip.js';
+import { layoutSplit, updateStabChip } from './clip.js';
 import { drawMotionGraph, renderSegments } from './timeline.js';
 import { speedSync, syncLookUI, updateSpeedInfo, updateStabStatus } from './controls.js';
 import { scheduleSave } from './history.js';
@@ -170,7 +170,8 @@ function draw() {
   state.draws = (state.draws || 0) + 1;
   if (planDirty) recompute();
   const [, eh] = exportDims();
-  renderer.render(currentM(), lookAtTime(state.mediaTime), { raw: state.compare, pxScale: renderer.size[1] / eh });
+  renderer.render(currentM(), lookAtTime(state.mediaTime), { raw: state.compare, pxScale: renderer.size[1] / eh, split: state.compare ? null : state.split });
+  if (state.split != null) layoutSplit();
 }
 
 export function initBase() {
