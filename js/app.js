@@ -198,10 +198,19 @@ async function loadFile(file) {
     state.previewInfo = null; state.clip = null; state.plan = state.planRaw = null; state.analysis = null;
     video.removeAttribute('src'); video.load();
     const original = file;
-    step('copying', 'Getting the clip ready…');
-    file = await safeCopy(original, p => toast(`Getting the clip ready… ${p}%`));
+    // Open the picked file straight away; the working copy (which can't lapse mid-export, see safeCopy) is made in
+    // the background and taken over when it's done. Only an export waits for it. A new clip stops the old copy.
+    if (copyAbort) copyAbort.abort();
+    const myCopy = copyAbort = new AbortController();
     const clip = await openClip(file, msg => toast(msg));
-    if (file !== original) clip.original = original;   // read the picked file if our working copy goes missing
+    clip.copyPct = 0;
+    clip.copying = safeCopy(original, p => { clip.copyPct = p; }, myCopy.signal).then(copy => {
+      if (copy !== original && !myCopy.signal.aborted) {
+        clip.file = copy; clip.original = original;   // read our copy from now on; the picked file if it goes missing
+        if (state.clip === clip) copyURL = URL.createObjectURL(copy);   // the preview switches over next time it reloads
+      }
+      return copy;
+    }, e => { console.warn('working copy failed, reading the picked file', e); return original; });
     state.analysis = null; state.stab.roi = null; state.stab.on = false;
     state.segments = [{ start: 0, end: clip.duration }]; state.sel = 0; clearUndo();
     state.look = defaultLook();   // every new clip starts at Natural with all sliders at 0
@@ -218,6 +227,7 @@ async function loadFile(file) {
     // 2. preview
     step('loading the preview', 'Loading preview…');
     if (videoURL) URL.revokeObjectURL(videoURL);
+    if (copyURL) { URL.revokeObjectURL(copyURL); copyURL = null; }
     videoURL = URL.createObjectURL(file);
     video.muted = true; video.src = videoURL;
     try { await waitVideo('loadeddata', 20000); }
@@ -298,11 +308,12 @@ document.addEventListener('visibilitychange', () => {
 });
 
 // Free the preview's hardware decoder while analysis/export decode the file, then bring it back.
-let parked = 0;
+let parked = 0, copyAbort = null, copyURL = null;
 async function parkVideo() {
   const t = state.mediaTime;
   parked++; pause(); video.removeAttribute('src'); video.load();
   return async () => {
+    if (copyURL) { URL.revokeObjectURL(videoURL); videoURL = copyURL; copyURL = null; }   // working copy ready: preview from it
     video.src = videoURL;
     try { await waitVideo('loadeddata', 15000); video.currentTime = t; await waitVideo('seeked', 3000).catch(() => {}); }
     catch (e) {
@@ -332,6 +343,7 @@ function reviveVideo(why) {
   reviving = (async () => {
     try {
       video.pause(); video.removeAttribute('src'); video.load();
+      if (copyURL) { URL.revokeObjectURL(videoURL); videoURL = copyURL; copyURL = null; }   // working copy ready: use it
       video.src = videoURL; syncSound();
       await waitVideo('loadeddata', 15000);
       video.currentTime = t; await waitVideo('seeked', 4000).catch(() => {});
@@ -1442,6 +1454,18 @@ $('btnExportGo').onclick = async () => {
   }
   exportAbort = new AbortController();
   exportDetails = '';
+  // the export reads our working copy (it can't lapse mid-export): if it's still being made, wait for it
+  const clipNow = state.clip;
+  if (clipNow.copying) {
+    let ready = false;
+    clipNow.copying.then(() => { ready = true; });
+    while (!ready && !exportAbort.signal.aborted) {
+      $('exportMsg').textContent = `Getting the clip ready for export… ${clipNow.copyPct || 0}%`;
+      await new Promise(r => setTimeout(r, 400));
+    }
+    if (exportAbort.signal.aborted) { exportAbort = null; setExportUI('options'); return; }
+    $('exportMsg').textContent = `Rendering ${w}×${h} @ ${fps} fps…`;
+  }
   const hz = await screenHz();
   const t0 = performance.now();
   let shownAt = -Infinity;

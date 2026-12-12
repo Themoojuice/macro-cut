@@ -49,7 +49,7 @@ export async function lastWorkingCopy() {
     return new File([f], m.name, { type: m.type, lastModified: m.lastModified });
   } catch (e) { return null; }
 }
-export async function safeCopy(file, onProgress = () => {}) {
+export async function safeCopy(file, onProgress = () => {}, signal = null) {
   if (!navigator.storage || !navigator.storage.getDirectory) return file;
   try { navigator.storage.persist && navigator.storage.persist().catch(() => {}); } catch (e) { /* ask the browser not to clear it under space pressure */ }
   const root = await navigator.storage.getDirectory();
@@ -68,13 +68,14 @@ export async function safeCopy(file, onProgress = () => {}) {
     let done = 0, last = 0;
     try {
       while (true) {
+        if (signal && signal.aborted) throw new DOMException('another clip was opened', 'AbortError');
         const { value, done: end } = await reader.read();
         if (end) break;
         await w.write(value); done += value.length;
         const p = Math.floor(100 * done / file.size); if (p !== last) { last = p; onProgress(p); }
       }
       await w.close();
-    } catch (e) { await w.abort().catch(() => {}); await dir.removeEntry(name).catch(() => {}); throw e; }
+    } catch (e) { reader.cancel().catch(() => {}); await w.abort().catch(() => {}); await dir.removeEntry(name).catch(() => {}); throw e; }
     const f = await h.getFile();
     noteCopy(name, file);
     return new File([f], file.name, { type: file.type, lastModified: file.lastModified });
