@@ -54,8 +54,11 @@ async def main():
         # keyboard + new edit clears redo
         await pg.keyboard.press('Control+z'); await pg.keyboard.press('Control+z'); await pg.wait_for_timeout(300)
         check('Ctrl+Z twice -> step 3', await snap() == hist[3])
-        await pg.click('.dock-item[data-tab="tab-frame"]'); await pg.click('#btnRotL'); await settle()
-        check('new edit clears redo', await pg.is_disabled('#btnRedo'))
+        await pg.click('.dock-item[data-tab="tab-frame"]'); await pg.click('#btnRotL')
+        # the edit lands in history after a short pause (450 ms); wait for it rather than a fixed sleep (busy machines)
+        try: await pg.wait_for_function('document.getElementById("btnRedo").disabled', timeout=5000); cleared = True
+        except Exception: cleared = False
+        check('new edit clears redo', cleared)
         # auto-saved edit = state after undo, and a reopened clip starts with empty history
         await pg.wait_for_timeout(1200); want = await snap()
         await pg.reload(); await pg.set_input_files('#fileInput', CLIP)

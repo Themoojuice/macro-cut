@@ -67,7 +67,7 @@ async def main():
         check('Reddit hint', 'Reddit' in hint and '1920×1080' in hint and 'MB a minute' in hint, hint)
         check('no Reddit copy offered after a Reddit export', await pg.evaluate('getComputedStyle(document.getElementById("btnReddit")).display') == 'none')
         hint, r = await export(pg, '1440', close=False)
-        check('YouTube fast: 2560×1440, usual size, plain name', r['asked']['w'] == 2560 and r['asked']['h'] == 1440 and r['out']['frames'] > 0 and r['out']['size'] == 'variable' and not r['file'].endswith('_reddit.mp4'), f"{r['asked']} {r['out']['size']} {r['file']}")
+        check('YouTube fast: 2560×1440, strict size (the normal setting), plain name', r['asked']['w'] == 2560 and r['asked']['h'] == 1440 and r['out']['frames'] > 0 and r['out']['size'] == 'constant' and not r['file'].endswith('_reddit.mp4'), f"{r['asked']} {r['out']['size']} {r['file']}")
         label = await pg.evaluate('(b => b.style.display !== "none" && b.textContent)(document.getElementById("btnReddit"))')
         check('after a bigger export: "Also make a Reddit copy" with a size', bool(label) and 'Reddit copy' in label and 'MB' in label, str(label))
         async with pg.expect_download(timeout=1800000) as dl:
