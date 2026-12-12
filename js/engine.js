@@ -1,6 +1,6 @@
 // Analysis (motion tracking) and export (frame-accurate WebCodecs render → MP4).
 /* global Mp4Muxer */
-import { decodeRange, WindowReader, hdrMode, activeNow } from './media.js';
+import { decodeRange, WindowReader, hdrMode, activeNow, whenVisible, reclaimed } from './media.js';
 import { Downscaler, Renderer, yieldNow } from './gpu.js';
 import { MotionTracker, frameSharpness, frameAt, fillGaps, denseFlow, buildPyramid, globalShift, chainField, grainSigma } from './core.js';
 import { FocusBuild } from './focus.js';
@@ -363,29 +363,61 @@ async function exportOnce(clip, plan, { onProgress = () => {}, signal } = {}, ro
 
   // ── encoder ──
   let encErr = null, encWake = null, encoder = null, emitted = 0, encoded = 0;
+  let encOut = 0, encDesc = null, encFresh = false, encRebuilt = 0, decRebuilt = 0;
   const encPoke = () => { if (encWake) { const w = encWake; encWake = null; w(); } };
+  const descOf = m => {
+    const d = m && m.decoderConfig && m.decoderConfig.description;
+    return !d ? null : d instanceof ArrayBuffer ? new Uint8Array(d) : new Uint8Array(d.buffer, d.byteOffset, d.byteLength);
+  };
+  const sameBytes = (a, b) => a.length === b.length && a.every((v, k) => v === b[k]);
   // Opened just before the first frame is encoded: an encoder left idle for minutes (the first pass of focus
   // build-up "sharp from the start" reads the whole clip without encoding) gets reclaimed by the browser.
   const openEncoder = () => {
-    encoder = new VideoEncoder({
-      output: (chunk, meta) => { muxer.addVideoChunk(chunk, meta); addAudioUpTo(chunk.timestamp); },
-      error: e => { encErr = e; encPoke(); },
+    const mine = encoder = new VideoEncoder({
+      output: (chunk, meta) => {
+        if (encoder !== mine) return;
+        // a replacement encoder must describe its video exactly as the first did, or the file can't hold both
+        const d = descOf(meta);
+        if (d && !encDesc) encDesc = d.slice();
+        else if (d && !sameBytes(encDesc, d)) {
+          if (!encErr) encErr = Object.assign(new Error('The phone\'s replacement video encoder set itself up differently from the first one, so the video couldn\'t be continued'), { mismatch: true });
+          encPoke(); return;
+        }
+        encOut++;
+        muxer.addVideoChunk(chunk, meta); addAudioUpTo(chunk.timestamp);
+      },
+      error: e => { if (encoder !== mine) return; encErr = e; encPoke(); },
     });
-    encoder.addEventListener('dequeue', encPoke);
+    encoder.addEventListener('dequeue', () => { if (encoder === mine) encPoke(); });
     encoder.configure(enc.cfg);
   };
   const closeEncoder = () => { if (encoder && encoder.state !== 'closed') encoder.close(); };
+  // The phone took the encoder back (MacroCut was off screen) after it had finished every frame given to it:
+  // nothing is lost, so a new one can carry on from the next frame, starting with a key frame.
+  const canReopen = () => !!encErr && reclaimed(encErr) && !encErr.mismatch && encOut === encoded && encRebuilt < 3 && !(signal && signal.aborted);
+  const reopenEncoder = async () => {
+    encRebuilt++;
+    console.warn(`video encoder was taken back by the phone after ${encoded} frames; starting a new one (${encRebuilt})`);
+    closeEncoder();
+    await whenVisible(signal);   // off screen, a new encoder would just be taken away again
+    encErr = null; openEncoder(); encFresh = true;
+  };
   const ENCQ = 5;   // frames waiting inside the encoder: enough to keep it busy, not so many they pile up in memory
   const encodeFrame = async (vf, key) => {
+    if (canReopen()) await reopenEncoder();
     const w0 = activeNow();
     while (encoder.encodeQueueSize > ENCQ && !encErr) {
       if (activeNow() - w0 > 20000) { vf.close(); throw new Error('The video encoder stopped responding'); }
       await new Promise(r => { encWake = r; setTimeout(r, 50); });
     }
     T.encWait += activeNow() - w0;
+    if (canReopen()) await reopenEncoder();
     if (encErr) { vf.close(); throw encErr; }
-    encoder.encode(vf, { keyFrame: key }); vf.close(); encoded++;
+    encoder.encode(vf, { keyFrame: key || encFresh }); encFresh = false; vf.close(); encoded++;
   };
+  // A graphics chip reset (phones do this to pages off screen) leaves nothing to read back: stop rather than
+  // write blank frames into the video.
+  const gpuLost = () => Object.assign(new Error('The phone reset the graphics chip while MacroCut was off screen'), { gpuLost: true });
 
   const canvas = typeof OffscreenCanvas !== 'undefined' ? new OffscreenCanvas(outW, outH) : Object.assign(document.createElement('canvas'), { width: outW, height: outH });
   const R = new Renderer(canvas);
@@ -411,6 +443,7 @@ async function exportOnce(clip, plan, { onProgress = () => {}, signal } = {}, ro
   const finishOldest = async () => {
     const s = inflight.shift();
     const w0 = activeNow(); await R.waitFence(s.fence); s.fence = null; T.outWait += activeNow() - w0;
+    if (R.gl.isContextLost()) throw gpuLost();
     R.collect(s.pb, s.buf);
     try { await encodeFrame(new VideoFrame(s.buf, { ...yuvInit, timestamp: s.ts }), s.key); }
     catch (e) { if (e && typeof e === 'object') e.fromYuv = true; throw e; }
@@ -418,6 +451,7 @@ async function exportOnce(clip, plan, { onProgress = () => {}, signal } = {}, ro
   const emit = async ts => {
     if (!encoder) openEncoder();
     const key = emitted % keyEvery === 0; emitted++;
+    if (R.gl.isContextLost()) throw gpuLost();
     if (!Y) { await encodeFrame(new VideoFrame(canvas, { timestamp: ts, duration: Math.round(1e6 / fps) }), key); return; }
     if (inflight.length >= OUTQ) await finishOldest();
     const s = slots[slotI]; slotI = (slotI + 1) % OUTQ;
@@ -505,7 +539,8 @@ async function exportOnce(clip, plan, { onProgress = () => {}, signal } = {}, ro
     const consumer = consume(ctl).catch(e => { cErr = e; pokeP(); });
     let pErr = null;
     try {
-      await decodeRange(clip, { fromUs, toUs, signal, onFrame: f => { if (cErr) { f.close(); throw cErr; } return produce(f, ctl); } });
+      const r = await decodeRange(clip, { fromUs, toUs, signal, onFrame: f => { if (cErr) { f.close(); throw cErr; } return produce(f, ctl); } });
+      if (r) decRebuilt += r.rebuilt;
     } catch (e) { pErr = e; }
     ended = true; pokeC();
     await consumer;   // draws whatever was already read (a read failure near the end still leaves a usable video)
@@ -730,10 +765,12 @@ async function exportOnce(clip, plan, { onProgress = () => {}, signal } = {}, ro
   if (signal && signal.aborted) { closeEncoder(); return null; }
   if (!encoder) throw new Error('Nothing was rendered: the clip could not be read.');
   const f0 = activeNow();
-  await encoder.flush();
+  // taken back after its last frame was written: there's nothing left for it to finish
+  const allOut = () => encErr && reclaimed(encErr) && !encErr.mismatch && encOut === encoded;
+  if (!allOut()) { try { await encoder.flush(); } catch (e) { if (!encErr) encErr = e; } }
   T.encWait += activeNow() - f0;
-  if (encErr) throw encErr;
-  encoder.close();
+  if (encErr && !allOut()) throw encErr;
+  closeEncoder();
   addAudioUpTo(Infinity);
   muxer.finalize();
   onProgress(1);
@@ -742,6 +779,7 @@ async function exportOnce(clip, plan, { onProgress = () => {}, signal } = {}, ro
   console.info('MacroCut timing ' + JSON.stringify(Object.fromEntries(Object.entries(timing).map(([k, v]) => [k, typeof v === 'number' ? Math.round(v) : v]))));
   return { blob: sink.blob('video/mp4'), codec: enc.cfg.codec, hardware: enc.hw, frames: emitted, hasAudio: withAudio, soundCleaned: !!cleanEnc, soundCodec: cleanEnc ? cleanEnc.mux : withAudio ? 'aac' : null, soundNote, duration, interpolated: interpCount, cleaned: !!plan.denoise, focus: focusInfo,
     shortBy: salvaged ? Math.max(0, (ticks.length - emitted) / fps) : 0,
+    rebuilt: { decoder: decRebuilt, encoder: encRebuilt },
     timing };
 }
 
