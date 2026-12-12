@@ -36,6 +36,19 @@ export const loadLastExport = () => tx('readonly', s => s.get(LAST));
 // Working copy of the opened clip in the browser's private storage. Android only lends the browser read access
 // to a picked file, and that access can lapse mid-export ("The requested file could not be read"). Reading
 // from our own copy never lapses. Only the current clip is kept; older copies are deleted to free space.
+// Which clip the working copy holds, so MacroCut can carry on with it after a reload (no need to pick it again).
+const COPY_META = 'macrocut.copy';
+const noteCopy = (copy, file) => { try { localStorage.setItem(COPY_META, JSON.stringify({ copy, name: file.name, size: file.size, lastModified: file.lastModified || 0, type: file.type })); } catch (e) { /* private mode */ } };
+export async function lastWorkingCopy() {
+  try {
+    const m = JSON.parse(localStorage.getItem(COPY_META) || 'null');
+    if (!m || !navigator.storage || !navigator.storage.getDirectory) return null;
+    const dir = await (await navigator.storage.getDirectory()).getDirectoryHandle('clips');
+    const f = await (await dir.getFileHandle(m.copy)).getFile();
+    if (f.size !== m.size) return null;   // not finished copying
+    return new File([f], m.name, { type: m.type, lastModified: m.lastModified });
+  } catch (e) { return null; }
+}
 export async function safeCopy(file, onProgress = () => {}) {
   if (!navigator.storage || !navigator.storage.getDirectory) return file;
   try { navigator.storage.persist && navigator.storage.persist().catch(() => {}); } catch (e) { /* ask the browser not to clear it under space pressure */ }
@@ -45,7 +58,7 @@ export async function safeCopy(file, onProgress = () => {}) {
   for await (const [n] of dir.entries()) if (n !== name) await dir.removeEntry(n).catch(() => {});
   try {   // same clip opened again: reuse the copy if it's complete
     const h = await dir.getFileHandle(name), f = await h.getFile();
-    if (f.size === file.size) return new File([f], file.name, { type: file.type, lastModified: file.lastModified });
+    if (f.size === file.size) { noteCopy(name, file); return new File([f], file.name, { type: file.type, lastModified: file.lastModified }); }
   } catch (e) { /* no copy yet */ }
   try {
     const est = navigator.storage.estimate ? await navigator.storage.estimate() : null;
@@ -63,6 +76,7 @@ export async function safeCopy(file, onProgress = () => {}) {
       await w.close();
     } catch (e) { await w.abort().catch(() => {}); await dir.removeEntry(name).catch(() => {}); throw e; }
     const f = await h.getFile();
+    noteCopy(name, file);
     return new File([f], file.name, { type: file.type, lastModified: file.lastModified });
   } catch (e) { console.warn('working copy failed, reading the original', e); return file; }
 }

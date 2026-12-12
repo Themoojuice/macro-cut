@@ -27,7 +27,7 @@ async def main():
         await pg.evaluate(f'{S}.frame.rot = 4.5')
         await pg.click('.dock-item[data-tab="tab-stab"]'); await pg.click('#stabLevel .pill-btn[data-level="max"]')
         await pg.wait_for_function(f'{S}.analysis && !{S}.analysing', timeout=300000)
-        await pg.wait_for_timeout(1500)
+        await pg.wait_for_timeout(3500)   # edits settle (~0.5 s) then save (~0.9 s later): 1.5 s was sometimes too short
         before = await pg.evaluate(f'JSON.stringify({{segs: {S}.segments, rot: {S}.frame.rot, on: {S}.stab.on, level: {S}.stab.level, n: {S}.analysis.C.length}})')
         print('saved state:', before[:220], '|', await pg.inner_text('#saveState'))
         # reload the whole app and reopen the same clip

@@ -3,7 +3,7 @@ import { Renderer } from './gpu.js';
 import { KEYS, LIMITS, PRESETS, baseOf, defaultLook, cloneLook, normLook, resolveLook, applyAdj, oneSided, hasTweaks } from './look.js';
 import { computeStabilisation, clampPan, frameAt, suggestCuts, lookAt, speedAt, segmentAt } from './core.js';
 import { analyseClip, exportClip, frameInfo, stackStill } from './engine.js';
-import { clipKey, loadProject, saveProject, deleteProject, savedLooks, setSavedLooks, saveLastExport, loadLastExport, safeCopy } from './store.js';
+import { clipKey, loadProject, saveProject, deleteProject, savedLooks, setSavedLooks, saveLastExport, loadLastExport, safeCopy, lastWorkingCopy } from './store.js';
 import { wasHidden, resetHidden } from './media.js';
 import { SOUND_DEFAULTS } from './sound.js';
 import { SoundCleaner, CleanPlayer } from './soundctl.js';
@@ -1594,8 +1594,12 @@ let saveTimer = null;
 function scheduleSave() {
   noteEdit();
   if (!state.clip || !state.key) return;
-  clearTimeout(saveTimer); saveTimer = setTimeout(doSave, 900);
+  clearTimeout(saveTimer); saveTimer = setTimeout(() => { saveTimer = null; doSave(); }, 900);
 }
+// Leaving the app (switching away, closing, reloading) saves a waiting edit at once instead of losing it.
+const flushSave = () => { if (saveTimer) { clearTimeout(saveTimer); saveTimer = null; doSave(); } };
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden') flushSave(); });
+window.addEventListener('pagehide', flushSave);
 function snapshot() {
   const a = state.analysis;
   let ana = null;
@@ -1685,6 +1689,42 @@ syncControls();
 updateSpeedInfo();
 if (!('VideoDecoder' in window)) toast('This browser lacks WebCodecs. Use Chrome on Android/desktop.', 8000);
 window.addEventListener('resize', () => updateReticle());
-if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});
+// ───────────── new versions ─────────────
+// The app checks for a new version whenever it comes back on screen (and every half hour). When one has arrived, a
+// bar offers to switch; switching saves the edit, reloads and opens the same clip again from the working copy.
+if ('serviceWorker' in navigator) {
+  let hadController = !!navigator.serviceWorker.controller;   // the first take-over (first visit) isn't an update
+  navigator.serviceWorker.register('sw.js').then(reg => {
+    const check = () => reg.update().catch(() => {});
+    document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') check(); });
+    setInterval(check, 30 * 60 * 1000);
+  }).catch(() => {});
+  navigator.serviceWorker.addEventListener('controllerchange', () => { if (hadController) updateReady(); hadController = true; });
+}
+function updateReady() {
+  if ($('updateBar')) return;
+  const bar = document.createElement('button');
+  bar.id = 'updateBar'; bar.className = 'update-bar'; bar.type = 'button';
+  bar.textContent = 'MacroCut has been updated: tap to switch to the new version';
+  bar.onclick = async () => {
+    if (exportAbort) return toast('After the export: tap the bar again once it has finished', 3000);
+    if (state.analysing) return toast('After the shake measurement: tap the bar again once it has finished', 3000);
+    clearTimeout(saveTimer);
+    if (state.clip) { await doSave(); try { sessionStorage.setItem('macrocut.reopen', '1'); } catch (e) { /* ignore */ } }
+    location.reload();
+  };
+  document.body.appendChild(bar);
+}
+// Carry on with the last clip (kept in the working copy) without picking it again; straight away after an update.
+(async () => {
+  const f = await lastWorkingCopy();
+  let reopen = false;
+  try { reopen = sessionStorage.getItem('macrocut.reopen') === '1'; sessionStorage.removeItem('macrocut.reopen'); } catch (e) { /* ignore */ }
+  if (!f || state.clip) { if (reopen) toast('Open your clip again: your edit is saved', 4000); return; }
+  if (reopen) return loadFile(f);
+  const b = $('btnCarryOn');
+  b.textContent = `Carry on with ${f.name}`; b.style.display = '';
+  b.onclick = () => loadFile(f);
+})();
 window.__macrocut = { state, loadFile, recompute, setStabOn, setSpeed, seek, video, lookNow: () => lookAtTime(state.mediaTime),
   sound: () => ({ status: snd.status, info: snd.info, ready: snd.readyKey === soundKey(), playing: !!player.src, ctx: player.ctx && player.ctx.state, heard: player.heardAt(), vt: video.currentTime, lat: player.latency(), videoMuted: video.muted }) }; // debugging / tests

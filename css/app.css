@@ -255,3 +255,9 @@ details#stabMore summary { font-size: 13px; color: var(--text-muted); cursor: po
 .speedtest { border-top: 1px solid var(--line); padding-top: 8px; }
 .speedtest summary { cursor: pointer; color: var(--text-muted); font-size: 13px; }
 .speedtest[open] { display: flex; flex-direction: column; gap: 8px; }
+
+/* just under the top bar, over the picture: never covers Export or undo */
+.update-bar { position: fixed; top: calc(60px + env(safe-area-inset-top)); left: 12px; right: 12px; z-index: 1000; padding: 12px 16px;
+  border: 0; border-radius: 12px; background: var(--accent); color: #001314; font-weight: 600; font-size: 14px; text-align: center;
+  box-shadow: 0 4px 16px rgba(0,0,0,0.5); }
+#btnCarryOn { margin-top: 10px; }
