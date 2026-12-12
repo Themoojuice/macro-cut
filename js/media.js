@@ -61,8 +61,8 @@ export function activeTimeout(p, ms, what) {
 }
 
 export class WindowReader {
-  // fallback: the file as originally picked. If our working copy disappears (the browser may clear private
-  // storage under space pressure), carry on reading the original instead of failing a long export.
+  // fallback: the file as picked. If our working copy for an export disappears (the browser may clear private
+  // storage under space pressure), carry on reading the clip itself instead of failing a long export.
   constructor(file, win = 16 << 20, fallback = null) { this.file = file; this.win = win; this.start = 0; this.buf = null; this.fallback = fallback; this.stats = { reads: 0, ms: 0, bytes: 0 }; }
   async read(off, len) {
     if (!this.buf || off < this.start || off + len > this.start + this.buf.length) {
@@ -208,6 +208,19 @@ export const reclaimed = e => !!e && (e.name === 'QuotaExceededError' || /reclai
  * without progress (0 = fail at once, e.g. when just opening a clip).
  */
 // clock (optional, a Stopwatch): the decoder feeding counts as 'demux'; file reads are added to its side figures.
+// Bytes of the clip an export of source times [fromS, toS] reads: video from the key frame before fromS to the key
+// frame after toS (as decodeRange does), sound a second either side, plus one read window (16 MB) at the end so no
+// read straddles the end of a copy of just these bytes.
+export function bytesNeeded(clip, fromS, toS) {
+  const S = clip.samples, fromUs = fromS * 1e6, toUs = toS * 1e6;
+  let k = 0; for (let i = 0; i < S.length; i++) if (S[i].key && S[i].ts <= fromUs) k = i;
+  let e = S.length - 1; for (let i = k; i < S.length; i++) if (S[i].key && S[i].ts > toUs) { e = i - 1; break; }
+  let lo = Infinity, hi = 0;
+  for (let i = k; i <= e; i++) { lo = Math.min(lo, S[i].offset); hi = Math.max(hi, S[i].offset + S[i].size); }
+  if (clip.audio) for (const s of clip.audio.samples) if (s.ts >= fromUs - 1e6 && s.ts <= toUs + 1e6) { lo = Math.min(lo, s.offset); hi = Math.max(hi, s.offset + s.size); }
+  if (!isFinite(lo)) return { start: 0, end: clip.file.size };
+  return { start: lo, end: Math.min(clip.file.size, hi + (16 << 20)) };
+}
 export async function decodeRange(clip, { fromUs = 0, toUs = Infinity, onFrame, signal, maxQueue = 3, stallMs = 15000, rebuilds = 3, onRebuild = null, clock = null }) {
   const S = clip.samples;
   // decode-order start: last keyframe whose ts <= t (search decode order)

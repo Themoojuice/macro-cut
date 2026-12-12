@@ -10,6 +10,9 @@ import { speedSync, syncLookUI, updateSpeedInfo, updateStabStatus } from './cont
 import { scheduleSave } from './history.js';
 
 const $ = id => document.getElementById(id);
+// The phone sometimes takes back read access to a picked clip: say how to get it back.
+const LOST_ACCESS = 'MacroCut can\'t read the clip any more (the phone took back access). Tap 📂 and open the same clip again: your edit comes back.';
+const lostAccess = e => !!e && (/NotReadable|NotFound/.test(e.name || '') || /could not be read|could not be found/i.test(e.message || ''));
 let video, view;   // set in initBase()
 
 // ───────────── state ─────────────
@@ -193,4 +196,4 @@ export function initBase() {
   });
 }
 
-export { $, DEST, LEVELS, RES, STORE, activeSeg, anySlow, applyPreviewRate, currentIndex, currentM, draw, editableLook, effLook, effSpeed, exportDims, fmt, hideToast, invalidate, keptMask, lookAtTime, markPlanDirty, outAspect, outputDims, partMode, persist, planDirty, prefsJSON, previewDims, progress, recompute, renderScope, renderer, requestDraw, setEditableLook, setRenderer, srcAspect, state, syncPartControls, targetBitrate, toast, video, view };
+export { $, DEST, LEVELS, LOST_ACCESS, RES, STORE, activeSeg, anySlow, applyPreviewRate, currentIndex, currentM, draw, editableLook, effLook, effSpeed, exportDims, fmt, hideToast, invalidate, keptMask, lookAtTime, lostAccess, markPlanDirty, outAspect, outputDims, partMode, persist, planDirty, prefsJSON, previewDims, progress, recompute, renderScope, renderer, requestDraw, setEditableLook, setRenderer, srcAspect, state, syncPartControls, targetBitrate, toast, video, view };

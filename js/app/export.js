@@ -4,8 +4,8 @@ import { resolveLook } from '../look.js';
 import { lookAt } from '../core.js';
 import { exportClip, probeCaps } from '../engine.js';
 import { BUCKET_WORDS } from '../stopwatch.js';
-import { saveLastExport, loadLastExport } from '../store.js';
-import { wasHidden, resetHidden } from '../media.js';
+import { saveLastExport, loadLastExport, copyRange } from '../store.js';
+import { wasHidden, resetHidden, bytesNeeded } from '../media.js';
 import { $, DEST, LEVELS, RES, anySlow, exportDims, outputDims, persist, planDirty, recompute, state, targetBitrate, toast } from './base.js';
 import { keepAwake, parkVideo, pause } from './clip.js';
 import { pills, speedLabel } from './controls.js';
@@ -211,7 +211,15 @@ export function initExport() {
       if (planDirty) recompute();
       const expSegs = state.segments.slice().sort((a, b) => a.start - b.start).map(x => ({ ...x, look: x.look ? resolveLook(x.look) : undefined }));
       const baseLook = resolveLook(state.look);
-      const res = await exportClip(state.clip, {
+      // our own copy of just the part of the clip this export reads, so the phone taking back access to the file
+      // mid-export can't stop it (reads outside the copy, and reads if the copy vanishes, go to the clip itself)
+      const need = bytesNeeded(state.clip, expSegs[0].start, expSegs[expSegs.length - 1].end);
+      $('exportMsg').textContent = 'Getting the clip ready…';
+      const src = await copyRange(state.clip.file, need.start, need.end, p => { $('exportMsg').textContent = `Getting the clip ready… ${p}%`; });
+      const clipX = src === state.clip.file ? state.clip : { ...state.clip, file: src, original: state.clip.file };
+      if (window.__macrocutTest && window.__macrocutTest.afterCopy) await window.__macrocutTest.afterCopy(src);   // tests: lose files here
+      $('exportMsg').textContent = `Rendering ${w}×${h} @ ${fps} fps…`;
+      const res = await exportClip(clipX, {
         segments: expSegs, speed: state.speed, fps, outW: w, outH: h, maxBitrate: DEST[state.exp.res] && DEST[state.exp.res].maxBitrate,
         M: state.plan.M, look: t => lookAt(expSegs, baseLook, t), audio: state.exp.audio, sound, interp: state.smoothSlow, denoise: !!state.exp.clean,
         focus, C: focus && state.analysis ? state.analysis.C : null,
@@ -249,7 +257,7 @@ export function initExport() {
       finishedAlert(true, `${name} is saved to Downloads.`);
     } catch (e) {
       console.error(e);
-      const away = wasHidden || !!(e && e.gpuLost), lost = e && (e.name === 'NotReadableError' || /could not be read/i.test(e.message || ''));
+      const away = wasHidden || !!(e && e.gpuLost), lost = e && (e.name === 'NotReadableError' || e.name === 'NotFoundError' || /could not be read|could not be found/i.test(e.message || ''));
       $('exportMsg').textContent = lost
         ? 'MacroCut lost access to the video file (the phone took back its permission). Tap Close, tap 📂 and open the same clip again (your edit comes back), then Render again.'
         : away
