@@ -1,6 +1,7 @@
 // Analysis (motion tracking) and export (frame-accurate WebCodecs render → MP4).
 /* global Mp4Muxer */
 import { decodeRange, WindowReader, hdrMode, activeNow, whenVisible, reclaimed } from './media.js';
+import { decodeAudio } from './soundctl.js';
 import { Downscaler, Renderer, yieldNow } from './gpu.js';
 import { MotionTracker, frameSharpness, frameAt, fillGaps, denseFlow, buildPyramid, globalShift, chainField, grainSigma } from './core.js';
 import { FocusBuild } from './focus.js';
@@ -229,39 +230,48 @@ class MotionPool {
   close() { for (const s of this.workers) s.wk.terminate(); this.workers = []; }
 }
 
-// Cleaned sound → encoded chunks for the export: the kept parts back to back (5 ms fades at each join so cuts
-// don't click), AAC if the phone has an encoder for it, otherwise Opus. Returns null if neither is available.
-export async function encodeSound(snd, segments) {
-  const { chans, sr } = snd, nch = chans.length;
+// Sound (cleaned, or the clip's own, decoded) → encoded chunks for the export: the kept parts back to back, as long
+// as each part plays (a slowed part is silent: its sound can't be slowed without sounding wrong), 5 ms fades at
+// each join so cuts don't click. AAC if the phone has an encoder for it, otherwise Opus. Returns null if neither is
+// available, or if every part is slowed (no sound to keep).
+export async function encodeSound(snd, segments, speed = 1) {
+  const { chans, sr } = snd, nch = chans.length, have = chans[0].length;
   let cfg = null, mux = null;
   for (const [codec, m, br] of [['mp4a.40.2', 'aac', nch > 1 ? 192000 : 128000], ['opus', 'opus', nch > 1 ? 160000 : 96000]]) {
     const c = { codec, sampleRate: sr, numberOfChannels: nch, bitrate: br };
     try { if ((await AudioEncoder.isConfigSupported(c)).supported) { cfg = c; mux = m; break; } } catch (e) { /* try the next */ }
   }
   if (!cfg) return null;
-  const pieces = segments.slice().sort((a, b) => a.start - b.start)
-    .map(sg => [Math.max(0, Math.round(sg.start * sr)), Math.min(chans[0].length, Math.round(sg.end * sr))]).filter(([a, b]) => b > a);
-  const total = pieces.reduce((s, [a, b]) => s + b - a, 0);
-  if (!total) return null;
+  // each part: n samples of output; from the clip at a (normal speed), or silence (slowed or sped up)
+  const pieces = [];
+  for (const sg of segments.slice().sort((x, y) => x.start - y.start)) {
+    const sp = sg.speed != null ? sg.speed : speed;
+    const n = Math.round((sg.end - sg.start) / sp * sr);
+    if (n <= 0) continue;
+    pieces.push(Math.abs(sp - 1) < 1e-6 ? { a: Math.max(0, Math.round(sg.start * sr)), n } : { a: -1, n });
+  }
+  if (!pieces.some(q => q.a >= 0)) return null;
   const fade = pieces.length > 1 ? Math.round(0.005 * sr) : 0;
   const chunks = []; let meta = null, err = null;
   const enc = new AudioEncoder({ output: (ch, md) => { chunks.push(ch); if (!meta && md && md.decoderConfig) meta = md; }, error: e => { err = e; } });
   enc.configure(cfg);
   const FR = 4096, data = new Float32Array(FR * nch);
   let o = 0;
-  for (const [a, b] of pieces) {
-    for (let i = a; i < b; i += FR) {
-      const n = Math.min(FR, b - i), d = n === FR ? data : new Float32Array(n * nch);
-      for (let c = 0; c < nch; c++) {
-        d.set(chans[c].subarray(i, i + n), c * n);
-        if (fade) for (let k = 0; k < n; k++) { const p = i + k - a, q = b - 1 - (i + k); if (p < fade || q < fade) d[c * n + k] *= Math.min(p, q, fade) / fade; }
+  for (const { a, n: len } of pieces) {
+    for (let i = 0; i < len; i += FR) {
+      const n = Math.min(FR, len - i), d = n === FR ? data : new Float32Array(n * nch);
+      d.fill(0);
+      if (a >= 0) for (let c = 0; c < nch; c++) {
+        const from = a + i, m = Math.max(0, Math.min(n, have - from));   // past the end of the clip's sound: silence
+        if (m > 0) d.set(chans[c].subarray(from, from + m), c * n);
+        if (fade) for (let k = 0; k < n; k++) { const p = i + k, q = len - 1 - (i + k); if (p < fade || q < fade) d[c * n + k] *= Math.min(p, q, fade) / fade; }
       }
-      const ad = new AudioData({ format: 'f32-planar', sampleRate: sr, numberOfFrames: n, numberOfChannels: nch, timestamp: Math.round((o + i - a) * 1e6 / sr), data: d });
+      const ad = new AudioData({ format: 'f32-planar', sampleRate: sr, numberOfFrames: n, numberOfChannels: nch, timestamp: Math.round((o + i) * 1e6 / sr), data: d });
       enc.encode(ad); ad.close();
       if (enc.encodeQueueSize > 16) await new Promise(r => enc.addEventListener('dequeue', r, { once: true }));
       if (err) throw err;
     }
-    o += b - a;
+    o += len;
   }
   await enc.flush(); enc.close();
   if (err) throw err;
@@ -311,12 +321,20 @@ async function exportOnce(clip, plan, { onProgress = () => {}, signal } = {}, ro
   // ── sound: read (or clean and encode) up front, it's small, so it can be written alongside the video as it goes ──
   const A = clip.audio;
   const allNormal = plan.segments.every(sg => Math.abs((sg.speed != null ? sg.speed : plan.speed) - 1) < 1e-6);
-  let cleanEnc = null, soundNote = null;
-  if (plan.audio && allNormal && plan.sound && plan.sound.chans) {
-    try { cleanEnc = await encodeSound(plan.sound, plan.segments); } catch (e) { console.warn('cleaned sound: encoding failed', e); }
-    if (!cleanEnc) soundNote = 'this phone couldn\'t encode the cleaned sound, so the original sound is used';
+  let cleanEnc = null, soundNote = null, slowSilent = false;
+  const cleaned = !!(plan.sound && plan.sound.chans);
+  if (plan.audio && A && (cleaned || !allNormal)) {
+    // cleaned sound, or parts at other speeds (their sound is left out, the rest kept): the sound is encoded afresh
+    try {
+      const pcm = cleaned ? plan.sound : await decodeAudio(clip, { signal });
+      if (pcm) cleanEnc = await encodeSound(pcm, plan.segments, plan.speed);
+    } catch (e) { console.warn('export sound: encoding failed', e); }
+    if (cleanEnc && !allNormal) slowSilent = true;
+    if (!cleanEnc && cleaned && allNormal) soundNote = 'this phone couldn\'t encode the cleaned sound, so the original sound is used';
+    else if (!cleanEnc && !allNormal && plan.segments.some(sg => Math.abs((sg.speed != null ? sg.speed : plan.speed) - 1) < 1e-6))
+      soundNote = 'this phone couldn\'t make a sound track around the slowed parts, so the video is silent';
   }
-  const withAudio = !!(plan.audio && allNormal && (cleanEnc || (A && A.description)));
+  const withAudio = !!(plan.audio && (cleanEnc || (allNormal && A && A.description)));
   const audioQ = cleanEnc ? cleanEnc.chunks.map(c => ({ chunk: c, ts: c.timestamp })) : [];
   if (withAudio && !cleanEnc) {
     let outT = 0;
@@ -777,7 +795,7 @@ async function exportOnce(clip, plan, { onProgress = () => {}, signal } = {}, ro
   const total = activeNow() - tStart;
   const timing = { total, ...T, outMode: Y ? 'yuv' : 'canvas', encoderHw: enc.hw, workers: nWorkers };
   console.info('MacroCut timing ' + JSON.stringify(Object.fromEntries(Object.entries(timing).map(([k, v]) => [k, typeof v === 'number' ? Math.round(v) : v]))));
-  return { blob: sink.blob('video/mp4'), codec: enc.cfg.codec, hardware: enc.hw, frames: emitted, hasAudio: withAudio, soundCleaned: !!cleanEnc, soundCodec: cleanEnc ? cleanEnc.mux : withAudio ? 'aac' : null, soundNote, duration, interpolated: interpCount, cleaned: !!plan.denoise, focus: focusInfo,
+  return { blob: sink.blob('video/mp4'), codec: enc.cfg.codec, hardware: enc.hw, frames: emitted, hasAudio: withAudio, soundCleaned: !!cleanEnc && cleaned, slowSilent, soundCodec: cleanEnc ? cleanEnc.mux : withAudio ? 'aac' : null, soundNote, duration, interpolated: interpCount, cleaned: !!plan.denoise, focus: focusInfo,
     shortBy: salvaged ? Math.max(0, (ticks.length - emitted) / fps) : 0,
     rebuilt: { decoder: decRebuilt, encoder: encRebuilt },
     timing };

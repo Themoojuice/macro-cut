@@ -956,7 +956,7 @@ function updateSpeedInfo() {
   else if (eff >= Math.min(60, f) - 0.5) msg = `<span class="good">Smooth slow motion.</span> ${who} with ${Math.round(eff)} real frames per second from your ${Math.round(f)} fps clip.`;
   else if (state.smoothSlow) msg = `<span class="good">Smooth slow motion is on.</span> Your clip has ${Math.round(eff)} real frames per second at this speed; the export creates the in-between frames from the motion. The preview still shows the steps. If something moves very fast (a jump), you may see a little smearing in those frames.`;
   else msg = `<span class="warn">Steppy:</span> your ${Math.round(f)} fps clip only has ${Math.round(eff)} real frames per second at this speed. Turn on Smooth slow motion, or film at 120 fps.`;
-  if (anySlow()) msg += ' Sound is dropped when any part changes speed.';
+  if (anySlow()) msg += ' In the export, parts at other speeds are silent; the rest keeps its sound.';
   el.innerHTML = msg;
 }
 
@@ -1049,7 +1049,7 @@ function soundStatusText() {
   }
   if (S.hiss !== 'off') lines.push(`🌫 Steady hiss and hum turned ${S.hiss === 'high' ? 'well' : 'a little'} down.`);
   if (I.level) lines.push(`🗣 Voice evened out and brought ${I.level.gainDb >= 0 ? 'up' : 'down'} to a standard loudness (${I.level.inLUFS} → ${I.level.outLUFS} LUFS).`);
-  if (anySlow()) lines.push('Note: a part is slowed down, and sound is only exported when everything plays at normal speed.');
+  if (anySlow()) lines.push('Note: parts at other speeds are silent in the export; the rest keeps its (cleaned) sound.');
   return lines.join('<br>');
 }
 function renderSound() {
@@ -1287,10 +1287,10 @@ function renderExportOptions() {
   if (!FOCUS_HINT[state.exp.focus]) state.exp.focus = 'off';
   pills('focusGroup', 'focus', state.exp.focus);
   $('focusHint').innerHTML = FOCUS_HINT[state.exp.focus] + (state.exp.focus !== 'off' ? FOCUS_NOTE : '');
-  $('expAudio').disabled = anySlow() || !state.clip.audio;
+  $('expAudio').disabled = !state.clip.audio;
   const total = state.segments.reduce((s, x) => s + (x.end - x.start) / (x.speed != null ? x.speed : state.speed), 0);
   const speeds = new Set(state.segments.map(x => x.speed != null ? x.speed : state.speed));
-  $('exportSummary').textContent = `${total.toFixed(1)} s · ${exportFps()} fps · ${state.analysis && state.stab.on ? `steadied (${LEVELS[state.stab.level].label})` : 'not steadied'} · ${state.exp.clean ? 'extra clean · ' : ''}${state.sound.on && state.clip.audio && state.exp.audio && !anySlow() ? 'clean sound · ' : ''}${state.exp.focus !== 'off' ? `focus ${state.exp.focus === 'full' ? 'sharp from the start' : 'build-up'} · ` : ''}${speeds.size > 1 ? 'mixed speeds' : speedLabel([...speeds][0]) + ' speed'}${state.segments.some(x => x.look) ? ' · per-part looks' : ''}`;
+  $('exportSummary').textContent = `${total.toFixed(1)} s · ${exportFps()} fps · ${state.analysis && state.stab.on ? `steadied (${LEVELS[state.stab.level].label})` : 'not steadied'} · ${state.exp.clean ? 'extra clean · ' : ''}${state.clip.audio && state.exp.audio ? `${state.sound.on ? 'clean sound' : 'sound'}${anySlow() ? ' (slowed parts silent)' : ''} · ` : 'no sound · '}${state.exp.focus !== 'off' ? `focus ${state.exp.focus === 'full' ? 'sharp from the start' : 'build-up'} · ` : ''}${speeds.size > 1 ? 'mixed speeds' : speedLabel([...speeds][0]) + ' speed'}${state.segments.some(x => x.look) ? ' · per-part looks' : ''}`;
 }
 document.querySelectorAll('#fpsGroup .pill-btn').forEach(b => b.onclick = () => { state.exp.fps = b.dataset.fps; persist(); renderExportOptions(); });
 document.querySelectorAll('#focusGroup .pill-btn').forEach(b => b.onclick = () => { state.exp.focus = b.dataset.focus; persist(); renderExportOptions(); });
@@ -1374,7 +1374,7 @@ $('btnExportGo').onclick = async () => {
   }
   // cleaned sound: wait for the clean-up of the current settings (usually long done)
   let sound = null;
-  if (state.sound.on && state.clip.audio && state.exp.audio && !anySlow()) {
+  if (state.sound.on && state.clip.audio && state.exp.audio) {
     sound = await cleanedForExport(() => { $('exportMsg').textContent = 'Cleaning up the sound first…'; });
     if (!sound) toast('Sound clean-up didn\'t finish, so this video keeps the original sound.', 4000);
     $('exportMsg').textContent = `Rendering ${w}×${h} @ ${fps} fps…`;
@@ -1420,7 +1420,7 @@ $('btnExportGo').onclick = async () => {
         .filter(([, v]) => pct(v) >= 5).sort((a, b) => b[1] - a[1]).map(([n, v]) => `${n} ${pct(v)}%`);
       where = ` Speed: ${(res.frames / (T.total / 1000)).toFixed(1)} frames a second, ${res.hardware ? 'hardware' : 'software'} encoder${parts.length ? `; mostly waiting on ${parts.join(', ')}` : ''}.`;
     }
-    $('exportMsg').innerHTML = `<b>✓ Saved to your phone's Downloads</b> as ${name}. Done in ${secs < 90 ? `${secs.toFixed(0)} s` : `${(secs / 60).toFixed(1)} min`}: ${(res.blob.size / 1e6).toFixed(1)} MB, ${res.frames} frames, ${res.codec.startsWith('avc') ? 'H.264' : 'VP9'}${res.hasAudio ? (res.soundCleaned ? ` + cleaned sound (${res.soundCodec === 'opus' ? 'Opus' : 'AAC'})` : ' + audio') : ''}${res.interpolated ? `, ${res.interpolated} in-between frames created` : ''}${res.cleaned ? ', extra clean' : ''}${res.focus ? `, focus ${res.focus.mode === 'full' ? 'sharp from the start' : 'build-up'}` : ''}.${res.soundNote ? ` Note: ${res.soundNote}.` : ''}${res.shortBy ? ` The phone stopped reading the clip near the end, so it finishes ${res.shortBy < 1 ? 'a moment' : `${res.shortBy.toFixed(1)} s`} early.` : ''}${res.rebuilt && (res.rebuilt.decoder || res.rebuilt.encoder) ? ' The phone took the video hardware back partway (MacroCut was probably off screen); it picked up where it left off.' : ''} If it isn't in Downloads, tap Save again; it also stays under Export until your next video.${where}`;
+    $('exportMsg').innerHTML = `<b>✓ Saved to your phone's Downloads</b> as ${name}. Done in ${secs < 90 ? `${secs.toFixed(0)} s` : `${(secs / 60).toFixed(1)} min`}: ${(res.blob.size / 1e6).toFixed(1)} MB, ${res.frames} frames, ${res.codec.startsWith('avc') ? 'H.264' : 'VP9'}${res.hasAudio ? (res.soundCleaned ? ` + cleaned sound (${res.soundCodec === 'opus' ? 'Opus' : 'AAC'})` : ' + audio') + (res.slowSilent ? ' (slowed parts silent)' : '') : ''}${res.interpolated ? `, ${res.interpolated} in-between frames created` : ''}${res.cleaned ? ', extra clean' : ''}${res.focus ? `, focus ${res.focus.mode === 'full' ? 'sharp from the start' : 'build-up'}` : ''}.${res.soundNote ? ` Note: ${res.soundNote}.` : ''}${res.shortBy ? ` The phone stopped reading the clip near the end, so it finishes ${res.shortBy < 1 ? 'a moment' : `${res.shortBy.toFixed(1)} s`} early.` : ''}${res.rebuilt && (res.rebuilt.decoder || res.rebuilt.encoder) ? ' The phone took the video hardware back partway (MacroCut was probably off screen); it picked up where it left off.' : ''} If it isn't in Downloads, tap Save again; it also stays under Export until your next video.${where}`;
     setExportUI('done');
     finishedAlert(true, `${name} is saved to Downloads.`);
   } catch (e) {
