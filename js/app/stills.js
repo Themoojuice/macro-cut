@@ -8,6 +8,7 @@ import { $, LOST_ACCESS, currentIndex, currentM, fmt, invalidate, keptMask, look
 import { keepAwake, parkVideo, pause, seek } from './clip.js';
 import { renderSegments } from './timeline.js';
 import { analyse } from './controls.js';
+import { scheduleSave } from './history.js';
 
 // Wait for (or start) the shake/focus measurement that several tools rely on.
 async function ensureAnalysis(why) {
@@ -55,10 +56,102 @@ async function renderShotCard(shot, prepend) {
     st.onclick = () => stackShot(shot);
     btns.appendChild(st);
   }
+  const pk = document.createElement('button'); pk.className = 'ghost pick' + (shot.picked ? ' on' : ''); pk.textContent = shot.picked ? '✓ Picked' : 'Pick';
+  pk.title = 'Pick for the iNaturalist photos';
+  pk.onclick = () => { shot.picked = !shot.picked; pk.classList.toggle('on', shot.picked); pk.textContent = shot.picked ? '✓ Picked' : 'Pick'; renderInat(); };
+  btns.appendChild(pk);
   const sv = document.createElement('button'); sv.textContent = 'Save'; sv.onclick = () => download(shot.blob, shot.name);
   btns.appendChild(sv); row.appendChild(btns);
   card.append(holder, row);
   if (!card.parentNode) { if (prepend) grid.prepend(card); else grid.appendChild(card); }
+}
+// ── iNaturalist photo pack: the picked stills (or all of them) made 2048 px on the long side as JPEGs (the size
+// iNaturalist shows), optionally labelled in the corner with the species (genus and species in italics), place and
+// date; shared straight to the iNaturalist app where the phone can, otherwise saved. Species and date are kept with
+// the clip's edit; the place is remembered for the next clip too.
+const INAT_PX = 2048, PLACE_KEY = 'macrocut.inat.place';
+function clipDate() {
+  const t = state.clip && state.clip.file && state.clip.file.lastModified;
+  return t ? new Date(t).toLocaleDateString([], { day: 'numeric', month: 'short', year: 'numeric' }) : '';
+}
+function inatState() {
+  if (!state.inat || state.inat.key !== state.key) {
+    let place = ''; try { place = localStorage.getItem(PLACE_KEY) || ''; } catch (e) { /* storage blocked */ }
+    state.inat = { key: state.key, species: '', place, date: clipDate(), label: false };
+  }
+  return state.inat;
+}
+function renderInat() {
+  const box = $('inatBox'), I = inatState();
+  box.style.display = shots.length ? 'flex' : 'none';
+  if (document.activeElement !== $('inatSpecies')) $('inatSpecies').value = I.species;
+  if (document.activeElement !== $('inatPlace')) $('inatPlace').value = I.place;
+  if (document.activeElement !== $('inatDate')) $('inatDate').value = I.date;
+  $('inatLabelOn').checked = !!I.label;
+  const n = shots.filter(s => s.picked).length;
+  $('btnInatShare').style.display = canShareFiles() ? '' : 'none';
+  $('btnInatSave').textContent = `💾 Save ${n || shots.length} photo${(n || shots.length) === 1 ? '' : 's'}`;
+}
+let shareOk = null;
+function canShareFiles() {
+  if (shareOk == null) {
+    try { shareOk = !!(navigator.canShare && navigator.canShare({ files: [new File([new Uint8Array(4)], 'a.jpg', { type: 'image/jpeg' })] })); } catch (e) { shareOk = false; }
+  }
+  return shareOk;
+}
+// "Maratus volans ♀" → [["Maratus volans", italic], [" ♀", plain]]: scientific names in italics, the rest not
+function nameParts(name) {
+  const words = name.trim().split(/\s+/).filter(Boolean), out = [];
+  words.forEach((w, k) => {
+    const it = k < 3 && /^[A-Za-z][a-z-]*\.?$/.test(w) && !/^(sp|spp|cf|aff|nr|ssp|var)\.?$/i.test(w) && (k === 0 ? /^[A-Z]/.test(w) : /^[a-z]/.test(w));
+    const last = out[out.length - 1], text = (k ? ' ' : '') + w;
+    if (last && last[1] === it) last[0] += text; else out.push([text, it]);
+  });
+  return out;
+}
+function drawInatLabel(g, W, H, { species, place, date }) {
+  const s = Math.min(W, H), pad = Math.round(s * 0.025), f1 = Math.round(s * 0.034), f2 = Math.round(s * 0.026);
+  const family = 'system-ui, -apple-system, "Segoe UI", Roboto, sans-serif';
+  const lines = [];
+  if (species.trim()) lines.push({ parts: nameParts(species), size: f1 });
+  const sub = [place.trim(), date.trim()].filter(Boolean).join(' · ');
+  if (sub) lines.push({ parts: [[sub, false]], size: f2 });
+  if (!lines.length) return;
+  const font = (sz, it) => `${it ? 'italic ' : ''}600 ${sz}px ${family}`;
+  for (const L of lines) L.w = L.parts.reduce((a, [t, it]) => { g.font = font(L.size, it); return a + g.measureText(t).width; }, 0);
+  const gap = Math.round(s * 0.008), boxW = Math.max(...lines.map(L => L.w)) + 2 * pad * 0.6;
+  const boxH = lines.reduce((a, L) => a + L.size * 1.15, 0) + gap * (lines.length - 1) + pad * 0.8;
+  const x0 = pad, y0 = H - pad - boxH;
+  g.fillStyle = 'rgba(0,0,0,0.45)';
+  if (g.roundRect) { g.beginPath(); g.roundRect(x0, y0, boxW, boxH, Math.round(s * 0.01)); g.fill(); } else g.fillRect(x0, y0, boxW, boxH);
+  g.fillStyle = '#fff'; g.textBaseline = 'alphabetic';
+  let y = y0 + pad * 0.4;
+  for (const L of lines) {
+    y += L.size * 1.15 - L.size * 0.2;
+    let x = x0 + pad * 0.6;
+    for (const [t, it] of L.parts) { g.font = font(L.size, it); g.fillText(t, x, y); x += g.measureText(t).width; }
+    y += L.size * 0.2 + gap;
+  }
+}
+async function inatJpeg(blob, label) {
+  const bmp = await createImageBitmap(blob), k = Math.min(1, INAT_PX / Math.max(bmp.width, bmp.height));
+  const W = Math.round(bmp.width * k), H = Math.round(bmp.height * k);
+  const c = typeof OffscreenCanvas !== 'undefined' ? new OffscreenCanvas(W, H) : Object.assign(document.createElement('canvas'), { width: W, height: H });
+  const g = c.getContext('2d'); g.imageSmoothingQuality = 'high';
+  g.drawImage(bmp, 0, 0, W, H); if (bmp.close) bmp.close();
+  if (label) drawInatLabel(g, W, H, label);
+  return c.convertToBlob ? c.convertToBlob({ type: 'image/jpeg', quality: 0.92 }) : new Promise(r => c.toBlob(r, 'image/jpeg', 0.92));
+}
+async function inatPack() {
+  const I = inatState(), use = shots.filter(s => s.picked).length ? shots.filter(s => s.picked) : shots;
+  const base = (I.species.trim() || stem()).replace(/[^\w\- ]+/g, '').trim().replace(/\s+/g, '_') || 'MacroCut';
+  const files = [];
+  for (const [k, shot] of use.entries()) {
+    $('shotsMsg').textContent = `Making photos for iNaturalist… ${k + 1}/${use.length}`;
+    const blob = await inatJpeg(shot.blob, I.label ? I : null);
+    files.push(new File([blob], `${base}_${k + 1}.jpg`, { type: 'image/jpeg' }));
+  }
+  return files;
 }
 async function stackShot(shot) {
   if (shotsBusy || !state.clip) return toast('One thing at a time: wait for the current stills job', 2000);
@@ -98,7 +191,33 @@ function download(blob, name) {
 
 export function initStills() {
   // ───────────── stills ─────────────
-  $('btnStill').onclick = () => { if (!state.clip) return; pause(); $('shotsSheet').classList.add('open'); };
+  $('btnStill').onclick = () => { if (!state.clip) return; pause(); renderInat(); $('shotsSheet').classList.add('open'); };
+  const inatInput = (id, k) => $(id).addEventListener('input', () => {
+    const I = inatState(), first = k === 'species' && !I.species && !I.label;
+    I[k] = $(id).value;
+    if (first && I.species) I.label = true;   // typing a species: label the photos (untick to leave them clean)
+    if (k === 'place') { try { localStorage.setItem(PLACE_KEY, I.place); } catch (e) { /* storage blocked */ } }
+    $('inatLabelOn').checked = !!I.label; scheduleSave();
+  });
+  inatInput('inatSpecies', 'species'); inatInput('inatPlace', 'place'); inatInput('inatDate', 'date');
+  $('inatLabelOn').onchange = e => { inatState().label = e.target.checked; scheduleSave(); };
+  $('btnInatSave').onclick = async () => {
+    if (shotsBusy || !shots.length) return;
+    shotsBusy = true;
+    try { const files = await inatPack(); for (const f of files) download(f, f.name); $('shotsMsg').textContent = `Saved ${files.length} photo${files.length === 1 ? '' : 's'} for iNaturalist (${INAT_PX} px).`; }
+    catch (e) { console.error(e); $('shotsMsg').textContent = 'Couldn\'t make the photos: ' + e.message; }
+    finally { shotsBusy = false; }
+  };
+  $('btnInatShare').onclick = async () => {
+    if (shotsBusy || !shots.length) return;
+    shotsBusy = true;
+    try {
+      const files = await inatPack(), I = inatState();
+      $('shotsMsg').textContent = 'Pick iNaturalist in the share menu.';
+      await navigator.share({ files, title: I.species.trim() || 'Jumping spider' });
+    } catch (e) { if (e.name !== 'AbortError') { console.error(e); $('shotsMsg').textContent = 'Couldn\'t share: ' + e.message + '. Use Save photos instead.'; } }
+    finally { shotsBusy = false; }
+  };
   $('btnShotsClose').onclick = () => { if (!shotsBusy) $('shotsSheet').classList.remove('open'); };
   $('shotsSheet').addEventListener('click', e => { if (e.target === $('shotsSheet') && !shotsBusy) $('shotsSheet').classList.remove('open'); });
   $('btnThisFrame').onclick = async () => {
@@ -110,8 +229,10 @@ export function initStills() {
     R.render(m, lookAtTime(state.mediaTime), { pxScale: 1, raw: state.compare });
     const blob = c.convertToBlob ? await c.convertToBlob({ type: 'image/png' }) : await new Promise(r => c.toBlob(r, 'image/png'));
     R.dispose();
-    download(blob, `MacroCut_${stem()}_${fmt(state.mediaTime).replace(/[:.]/g, '-')}.png`);
+    const shot = { i: currentIndex(), t: state.mediaTime, blob, name: `MacroCut_${stem()}_${fmt(state.mediaTime).replace(/[:.]/g, '-')}.png` };
+    download(blob, shot.name);
     toast(`Saved ${w}×${h} still`, 1800);
+    shots.unshift(shot); await renderShotCard(shot, true); $('btnShotsSaveAll').style.display = ''; renderInat();   // also here, to pick for iNaturalist
   };
   $('btnFindBest').onclick = async () => {
     if (shotsBusy || !state.clip) return;
@@ -154,6 +275,7 @@ export function initStills() {
       } finally { R.dispose(); awake(); await resume(); }
       msg.textContent = shots.length ? `${shots.length} sharpest moments (${w}×${h}). Tap a picture to jump to it; 📚 Stack combines nearby frames for more in focus.` : 'No frames found.';
       if (shots.length) $('btnShotsSaveAll').style.display = '';
+      renderInat();
     } catch (e) { console.error(e); msg.textContent = lostAccess(e) ? LOST_ACCESS : 'Couldn\'t make the stills: ' + e.message; }
     finally { shotsBusy = false; }
   };
