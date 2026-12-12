@@ -1,6 +1,7 @@
 """Export sizes named for where the video is going: YouTube 4K / YouTube fast 1440p / Reddit 1080p / Small 720p.
 A 4K clip offers all four, each with a plain hint and a size estimate; a 720p clip only full size. Reddit exports at
-1920×1080 with a 20 Mbps ceiling, YouTube fast at 2560×1440; the choice survives a reload.
+1920×1080 with a 10 Mbps ceiling at strict size (file named …_reddit.mp4), YouTube fast at 2560×1440; after a bigger
+export, "Also make a Reddit copy" makes the Reddit size without changing the size chosen; the choice survives a reload.
 usage: presets.py clip4k.mp4 clip720.mp4 [app_url]"""
 import asyncio, json, os, sys
 os.environ.setdefault('PLAYWRIGHT_BROWSERS_PATH', '/opt/pw-browsers')
@@ -21,21 +22,28 @@ async def load(pg, clip, fresh=True):
     await pg.reload()
     await pg.set_input_files('#fileInput', clip)
     await pg.wait_for_function(f'{S}.clip && !document.getElementById("btnPlay").disabled', timeout=60000)
-    await pg.evaluate(f'{S}.segments = [{{start: 0.2, end: 0.9}}]')
+    await pg.evaluate(f'{S}.segments = [{{start: 0.2, end: 3.2}}]')
     await pg.click('#btnExport'); await pg.wait_for_timeout(300)
 
 async def pills(pg):
     return await pg.evaluate("[...document.querySelectorAll('#resGroup .pill-btn')].map(b => [b.dataset.res, b.textContent, b.classList.contains('active')])")
 
-async def export(pg, res):
-    await pg.click(f'#resGroup .pill-btn[data-res="{res}"]'); await pg.wait_for_timeout(200)
-    hint = await pg.inner_text('#resHint')
-    await pg.click('#btnExportGo')
-    await pg.wait_for_function(DONE, timeout=1800000, polling=500)
+async def report(pg):
     await pg.click('#btnDiag'); await pg.wait_for_timeout(1500)
-    r = json.loads(await pg.evaluate('navigator.clipboard.readText()'))
+    return json.loads(await pg.evaluate('navigator.clipboard.readText()'))
+
+async def reopen(pg):
     await pg.click('#btnExportCancel'); await pg.wait_for_timeout(300)
     await pg.click('#btnExport'); await pg.wait_for_timeout(300)
+
+async def export(pg, res, close=True):
+    await pg.click(f'#resGroup .pill-btn[data-res="{res}"]'); await pg.wait_for_timeout(200)
+    hint = await pg.inner_text('#resHint')
+    async with pg.expect_download(timeout=1800000) as dl:
+        await pg.click('#btnExportGo')
+    await pg.wait_for_function(DONE, timeout=1800000, polling=500)
+    r = await report(pg); r['file'] = (await dl.value).suggested_filename
+    if close: await reopen(pg)
     return hint, r
 
 async def main():
@@ -52,10 +60,24 @@ async def main():
         hint = await pg.inner_text('#resHint')
         check('hint: plain words, size and MB a minute', 'YouTube' in hint and '3840×2160' in hint and 'MB a minute' in hint, hint)
         hint, r = await export(pg, '1080')
-        check('Reddit: 1920×1080 with a 20 Mbps ceiling', r['asked']['made'] == '1080' and r['asked']['w'] == 1920 and r['asked']['h'] == 1080 and r['out']['targetMbps'] <= 20, f"{r['asked']} target {r['out']['targetMbps']}")
-        check('Reddit hint', 'Reddit' in hint and '1920×1080' in hint, hint)
-        hint, r = await export(pg, '1440')
-        check('YouTube fast: 2560×1440', r['asked']['w'] == 2560 and r['asked']['h'] == 1440 and r['out']['frames'] > 0, str(r['asked']))
+        print('  Reddit out:', r['out'], r['file'])
+        check('Reddit: 1920×1080 with a 10 Mbps ceiling', r['asked']['made'] == '1080' and r['asked']['w'] == 1920 and r['asked']['h'] == 1080 and r['out']['targetMbps'] <= 10, f"{r['asked']} target {r['out']['targetMbps']}")
+        check('Reddit: strict size, and the file lands near the target', r['out']['size'] == 'constant' and r['out']['mbps'] <= 10 * 1.2, f"size {r['out']['size']}, {r['out']['mbps']} Mbps")
+        check('Reddit: file named …_reddit.mp4', r['file'].endswith('_reddit.mp4'), r['file'])
+        check('Reddit hint', 'Reddit' in hint and '1920×1080' in hint and 'MB a minute' in hint, hint)
+        check('no Reddit copy offered after a Reddit export', await pg.evaluate('getComputedStyle(document.getElementById("btnReddit")).display') == 'none')
+        hint, r = await export(pg, '1440', close=False)
+        check('YouTube fast: 2560×1440, usual size, plain name', r['asked']['w'] == 2560 and r['asked']['h'] == 1440 and r['out']['frames'] > 0 and r['out']['size'] == 'variable' and not r['file'].endswith('_reddit.mp4'), f"{r['asked']} {r['out']['size']} {r['file']}")
+        label = await pg.evaluate('(b => b.style.display !== "none" && b.textContent)(document.getElementById("btnReddit"))')
+        check('after a bigger export: "Also make a Reddit copy" with a size', bool(label) and 'Reddit copy' in label and 'MB' in label, str(label))
+        async with pg.expect_download(timeout=1800000) as dl:
+            await pg.click('#btnReddit')
+        await pg.wait_for_function(f'!document.getElementById("btnReddit").offsetParent && ({DONE})', timeout=1800000, polling=500)
+        r = await report(pg); f = (await dl.value).suggested_filename
+        print('  Reddit copy out:', r['out'], f)
+        check('Reddit copy: 1920×1080, strict size, …_reddit.mp4', r['asked']['made'] == '1080' and r['asked']['w'] == 1920 and r['asked']['h'] == 1080 and r['out']['size'] == 'constant' and f.endswith('_reddit.mp4'), f"{r['asked']} {r['out']['size']} {f}")
+        check('Reddit copy leaves the chosen size alone', await pg.evaluate(f'{S}.exp.res') == '1440')
+        await reopen(pg)
         await load(pg, C4K, fresh=False)
         ps = await pills(pg)
         check('choice survives a reload', [x[0] for x in ps if x[2]] == ['1440'], str(ps))

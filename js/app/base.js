@@ -70,11 +70,13 @@ function outputDims(maxShort) {
 }
 const RES = { source: 2160, '1440': 1440, '1080': 1080, '720': 720 };
 // Export sizes named for where the video is going (short side; 'source' = full size, up to 4K).
-// maxBitrate: Reddit shrinks every upload to 1080p and re-encodes it, so a bigger file only makes the upload slower.
+// maxBitrate: Reddit shrinks every upload to 1080p and re-encodes it, so a bigger file only makes the upload slower:
+// 10 Mbps H.264 is plenty to feed its encoder (~75 MB a minute). bitrateMode 'constant' holds the encoder to that
+// (the phone's usual mode overshot by ~27% at 4K); where the encoder can't, it falls back to the usual mode.
 const DEST = {
   source: { name: h => (h >= 2160 ? 'YouTube 4K' : `Full size ${h}p`), hint: 'Sharpest, biggest file, slowest to make. Best for YouTube.' },
   '1440': { name: () => 'YouTube fast · 1440p', hint: 'Quicker to make and still sharp on YouTube.' },
-  '1080': { name: () => 'Reddit · 1080p', hint: 'The size Reddit shows anyway (it shrinks bigger videos), and quick to upload.', maxBitrate: 20e6 },
+  '1080': { name: () => 'Reddit · 1080p', hint: 'The size Reddit shows anyway (it shrinks bigger videos and re-encodes them), so it uploads in minutes, not hours.', maxBitrate: 10e6, bitrateMode: 'constant', tag: 'reddit' },
   '720': { name: () => 'Small · 720p', hint: 'Smallest and quickest, for messages.' },
 };
 // what the encoder is asked for (same rule as the engine), for the size estimate
