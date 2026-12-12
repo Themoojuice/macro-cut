@@ -263,7 +263,7 @@ async function referenceThumb(clip) {
   const R = thumbRenderer(clip);
   try {
     let ref = null;
-    await decodeRange(clip, { fromUs: 0, toUs: 0, stallMs: 8000, onFrame: f => { if (!ref) { R.upload(f, frameInfo(clip, f)); ref = R.thumb().slice(); } f.close(); } });
+    await decodeRange(clip, { fromUs: 0, toUs: 0, stallMs: 8000, rebuilds: 0, onFrame: f => { if (!ref) { R.upload(f, frameInfo(clip, f)); ref = R.thumb().slice(); } f.close(); } });
     return ref;
   } finally { R.dispose(); }
 }
@@ -1399,16 +1399,16 @@ $('btnExportGo').onclick = async () => {
         .filter(([, v]) => pct(v) >= 5).sort((a, b) => b[1] - a[1]).map(([n, v]) => `${n} ${pct(v)}%`);
       where = ` Speed: ${(res.frames / (T.total / 1000)).toFixed(1)} frames a second, ${res.hardware ? 'hardware' : 'software'} encoder${parts.length ? `; mostly waiting on ${parts.join(', ')}` : ''}.`;
     }
-    $('exportMsg').innerHTML = `<b>✓ Saved to your phone's Downloads</b> as ${name}. Done in ${secs < 90 ? `${secs.toFixed(0)} s` : `${(secs / 60).toFixed(1)} min`}: ${(res.blob.size / 1e6).toFixed(1)} MB, ${res.frames} frames, ${res.codec.startsWith('avc') ? 'H.264' : 'VP9'}${res.hasAudio ? (res.soundCleaned ? ` + cleaned sound (${res.soundCodec === 'opus' ? 'Opus' : 'AAC'})` : ' + audio') : ''}${res.interpolated ? `, ${res.interpolated} in-between frames created` : ''}${res.cleaned ? ', extra clean' : ''}${res.focus ? `, focus ${res.focus.mode === 'full' ? 'sharp from the start' : 'build-up'}` : ''}.${res.soundNote ? ` Note: ${res.soundNote}.` : ''}${res.shortBy ? ` The phone stopped reading the clip near the end, so it finishes ${res.shortBy < 1 ? 'a moment' : `${res.shortBy.toFixed(1)} s`} early.` : ''} If it isn't in Downloads, tap Save again; it also stays under Export until your next video.${where}`;
+    $('exportMsg').innerHTML = `<b>✓ Saved to your phone's Downloads</b> as ${name}. Done in ${secs < 90 ? `${secs.toFixed(0)} s` : `${(secs / 60).toFixed(1)} min`}: ${(res.blob.size / 1e6).toFixed(1)} MB, ${res.frames} frames, ${res.codec.startsWith('avc') ? 'H.264' : 'VP9'}${res.hasAudio ? (res.soundCleaned ? ` + cleaned sound (${res.soundCodec === 'opus' ? 'Opus' : 'AAC'})` : ' + audio') : ''}${res.interpolated ? `, ${res.interpolated} in-between frames created` : ''}${res.cleaned ? ', extra clean' : ''}${res.focus ? `, focus ${res.focus.mode === 'full' ? 'sharp from the start' : 'build-up'}` : ''}.${res.soundNote ? ` Note: ${res.soundNote}.` : ''}${res.shortBy ? ` The phone stopped reading the clip near the end, so it finishes ${res.shortBy < 1 ? 'a moment' : `${res.shortBy.toFixed(1)} s`} early.` : ''}${res.rebuilt && (res.rebuilt.decoder || res.rebuilt.encoder) ? ' The phone took the video hardware back partway (MacroCut was probably off screen); it picked up where it left off.' : ''} If it isn't in Downloads, tap Save again; it also stays under Export until your next video.${where}`;
     setExportUI('done');
     finishedAlert(true, `${name} is saved to Downloads.`);
   } catch (e) {
     console.error(e);
-    const away = wasHidden, lost = e && (e.name === 'NotReadableError' || /could not be read/i.test(e.message || ''));
+    const away = wasHidden || !!(e && e.gpuLost), lost = e && (e.name === 'NotReadableError' || /could not be read/i.test(e.message || ''));
     $('exportMsg').textContent = lost
       ? 'MacroCut lost access to the video file (the phone took back its permission). Tap Close, tap 📂 and open the same clip again (your edit comes back), then Render again.'
       : away
-      ? `Export stopped while MacroCut was off screen: the phone took the video hardware back (${e.message || e}). Tap Close, then Render again and keep MacroCut on screen; the phone can lie face-down, the screen stays on by itself.`
+      ? `Export stopped while MacroCut was off screen: ${e && e.gpuLost ? 'the phone reset the graphics chip' : `the phone took the video hardware back (${e.message || e})`}. Tap Close, then Render again and keep MacroCut on screen; the phone can lie face-down, the screen stays on by itself.`
       : 'Export failed: ' + (e.message || e);
     setExportUI('error');
     finishedAlert(false, away ? 'Stopped while MacroCut was in the background. Open it and tap Render again.' : 'Export failed.');

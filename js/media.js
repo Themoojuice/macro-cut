@@ -182,17 +182,35 @@ export async function chunkFor(clip, s, reader = clip.reader) {
   return new EncodedVideoChunk({ type: s.key ? 'key' : 'delta', timestamp: s.ts, duration: s.dur, data: await reader.read(s.offset, s.size) });
 }
 
+// Resolves once MacroCut is on screen again (at once if it is), or when the signal aborts.
+export function whenVisible(signal) {
+  if (typeof document === 'undefined' || document.visibilityState !== 'hidden') return Promise.resolve();
+  return new Promise(res => {
+    const done = () => { document.removeEventListener('visibilitychange', on); if (signal) signal.removeEventListener('abort', done); res(); };
+    const on = () => { if (document.visibilityState !== 'hidden') done(); };
+    document.addEventListener('visibilitychange', on);
+    if (signal) { if (signal.aborted) return done(); signal.addEventListener('abort', done); }
+  });
+}
+// The browser takes video hardware back from a page that has been off screen ("Codec reclaimed due to
+// inactivity", a QuotaExceededError). That, or a decoder that stopped answering, can be recovered from.
+export const reclaimed = e => !!e && (e.name === 'QuotaExceededError' || /reclaim/i.test(e.message || ''));
+
 /**
  * Decode frames in presentation order between [fromUs, toUs]. onFrame(frame) may be async and MUST close the frame.
  * Frames outside the range are closed automatically. Returns when done or aborted (signal.aborted).
  * The decoder is kept supplied the whole time: while onFrame works on one frame (drawing, encoding), the next
  * ones are already being read from the file and decoded.
+ * If the decoder is taken away (the phone reclaims it while MacroCut is off screen) or stops answering, a new one
+ * is started from the key frame before the next frame still needed, once MacroCut is back on screen, and the frames
+ * already handed over are skipped: onFrame sees every frame once, in order. rebuilds: how many times in a row
+ * without progress (0 = fail at once, e.g. when just opening a clip).
  */
-export async function decodeRange(clip, { fromUs = 0, toUs = Infinity, onFrame, signal, maxQueue = 3, stallMs = 15000 }) {
+export async function decodeRange(clip, { fromUs = 0, toUs = Infinity, onFrame, signal, maxQueue = 3, stallMs = 15000, rebuilds = 3, onRebuild = null }) {
   const S = clip.samples;
-  // decode-order start: last keyframe whose ts <= fromUs (search decode order)
-  let start = 0;
-  for (let i = 0; i < S.length; i++) if (S[i].key && S[i].ts <= fromUs) start = i;
+  // decode-order start: last keyframe whose ts <= t (search decode order)
+  const keyBefore = t => { let k = 0; for (let i = 0; i < S.length; i++) if (S[i].key && S[i].ts <= t) k = i; return k; };
+  const start = keyBefore(fromUs);
   // decode-order end: include samples until we're past toUs by a margin (B-frame reordering)
   let end = S.length - 1;
   for (let i = start; i < S.length; i++) { if (S[i].key && S[i].ts > toUs) { end = i - 1; break; } }
@@ -200,49 +218,76 @@ export async function decodeRange(clip, { fromUs = 0, toUs = Infinity, onFrame, 
   let err = null, wake = null, lastProgress = activeNow();
   const aborted = () => !!(signal && signal.aborted);
   const poke = () => { lastProgress = activeNow(); if (wake) { const w = wake; wake = null; w(); } };
-  let i = start, flushed = false, feeding = false;
-  const dec = new VideoDecoder({
-    output: f => { pending.push(f); poke(); },
-    error: e => { err = e; poke(); },
-  });
+  let i = start, flushed = false, feeding = false, dec = null, gen = 0;
+  let handed = -Infinity, failsInRow = 0, rebuilt = 0;   // last timestamp given to onFrame; rebuilds without progress
   // A hardware decoder that is busy elsewhere (e.g. the preview) can accept work and never answer.
   const stalled = () => activeNow() - lastProgress > stallMs;
-  dec.configure(clip.decoderConfig);
   const reader = new WindowReader(clip.file, undefined, clip.original); // own window: decodes may run alongside each other
   // Feed while there is room: a few chunks queued in the decoder, and not too many finished frames waiting for us
   // (a phone decoder has only a few frame slots). Runs whenever the decoder takes a chunk, so it never sits idle
   // while we are busy with a frame.
   const canFeed = () => i <= end && !err && !aborted() && dec.state === 'configured' && dec.decodeQueueSize < 4 && pending.length < maxQueue;
+  let readErr = null;
   const feed = async () => {
     if (feeding) return;
     feeding = true;
+    const g = gen;
     try {
-      while (canFeed()) {
+      while (canFeed() && g === gen) {
         const ch = await chunkFor(clip, S[i++], reader);
+        if (g !== gen) break;
         if (dec.state === 'configured') dec.decode(ch);
         lastProgress = Math.max(lastProgress, activeNow() - stallMs / 2);
       }
-    } catch (e) { if (!err) err = e; poke(); }
+    } catch (e) { if (g === gen && !err) { err = e; readErr = e; } poke(); }   // the file couldn't be read: no new decoder will fix that
     finally { feeding = false; }
   };
-  dec.addEventListener('dequeue', () => { poke(); feed(); });
+  const open = () => {
+    const g = ++gen;
+    dec = new VideoDecoder({
+      output: f => { if (g !== gen) { f.close(); return; } pending.push(f); poke(); },
+      error: e => { if (g !== gen) return; if (!err) err = e; poke(); },
+    });
+    dec.addEventListener('dequeue', () => { if (g === gen) { poke(); feed(); } });
+    dec.configure(clip.decoderConfig);
+    lastProgress = activeNow();
+  };
+  // a new decoder from the key frame before the next frame still to hand over
+  const rebuild = async why => {
+    if (aborted() || readErr || failsInRow >= rebuilds) return false;
+    failsInRow++; rebuilt++;
+    const old = dec; gen++;
+    for (const f of pending.splice(0)) f.close();
+    try { if (old && old.state !== 'closed') old.close(); } catch (e) { /* already gone */ }
+    console.warn(`video decoder ${why}; starting a new one (${rebuilt})`);
+    if (onRebuild) try { onRebuild(why); } catch (e) { /* only a notice */ }
+    await whenVisible(signal);   // off screen, a new decoder would just be taken away again
+    if (aborted()) return true;
+    err = null; flushed = false;
+    while (feeding) await new Promise(r => setTimeout(r, 5));   // the old feeder stops at its next chunk
+    i = handed === -Infinity ? start : Math.max(start, keyBefore(handed));
+    open();
+    return true;
+  };
   const drain = async () => {
-    while (pending.length) {
+    while (pending.length && !err) {   // the decoder failed: stop here, a new one will redo what's left
       const f = pending.shift();
       feed();
       if (aborted()) { f.close(); continue; }
-      if (f.timestamp < fromUs || f.timestamp > toUs) { f.close(); continue; }
+      if (f.timestamp < fromUs || f.timestamp > toUs || f.timestamp <= handed) { f.close(); continue; }
+      handed = f.timestamp; failsInRow = 0;
       await onFrame(f);
     }
   };
+  open();
   try {
     while (true) {
-      if (err) throw err;
+      if (err) { if (await rebuild(reclaimed(err) ? 'was taken back by the phone' : `failed (${err.message || err.name})`)) continue; throw err; }
       if (aborted()) break;
       if (pending.length) { await drain(); lastProgress = activeNow(); continue; }
       if (i <= end || feeding) {
         feed();
-        if (stalled()) throw new Error('The video decoder stopped responding');
+        if (stalled()) { if (await rebuild('stopped responding')) continue; throw new Error('The video decoder stopped responding'); }
         await new Promise(r => { wake = r; setTimeout(r, 30); });
         continue;
       }
@@ -251,15 +296,17 @@ export async function decodeRange(clip, { fromUs = 0, toUs = Infinity, onFrame, 
         // frame slots, so waiting for the flush without emptying them deadlocks at 100%.
         flushed = true;
         let fin = false, ferr = null;
+        const g = gen;
         dec.flush().then(() => { fin = true; poke(); }, e => { ferr = e; fin = true; poke(); });
         lastProgress = activeNow();
         while (!fin) {
-          if (err) throw err;
+          if (err) break;
           if (aborted()) break;
           if (pending.length) { await drain(); lastProgress = activeNow(); continue; }
           if (stalled()) { console.warn('decoder flush never finished; using the frames we have'); break; }
           await new Promise(r => { wake = r; setTimeout(r, 30); });
         }
+        if (err || g !== gen) continue;   // taken away while finishing: handled at the top (a new decoder for what's left)
         if (ferr && !aborted() && dec.state !== 'closed') console.warn('decoder flush failed; using the frames we have', ferr);
         continue;
       }
@@ -267,8 +314,10 @@ export async function decodeRange(clip, { fromUs = 0, toUs = Infinity, onFrame, 
     }
     await drain();
   } finally {
+    gen++;
     for (const f of pending) f.close();
-    if (dec.state !== 'closed') dec.close();
+    if (dec && dec.state !== 'closed') dec.close();
   }
   if (err) throw err;
+  return { rebuilt };
 }
