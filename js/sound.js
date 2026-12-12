@@ -114,6 +114,15 @@ function makeBands(F, sr, nfft, nb = 48, fmin = 60, fmax = 16000) {
   for (let b = 0; b < nb; b++) for (let k = lo[b]; k < hi[b]; k++) cover[k]++;
   return { nb, lo, hi, cover };
 }
+// The same bands stretched to cover every bin (below the lowest and above the highest band edge). Finding hits uses
+// the plain bands; taking them out uses these, so a thud's low body (under 60 Hz) and top end go too.
+function fullCover(bands, F) {
+  const lo = Int32Array.from(bands.lo), hi = Int32Array.from(bands.hi), nb = bands.nb;
+  lo[0] = Math.min(lo[0], 1); hi[nb - 1] = Math.max(hi[nb - 1], F);
+  const cover = new Float32Array(F);
+  for (let b = 0; b < nb; b++) for (let k = lo[b]; k < hi[b]; k++) cover[k]++;
+  return { nb, lo, hi, cover };
+}
 function bandMeans(P, bands, out) {
   for (let b = 0; b < bands.nb; b++) { let s = 0; for (let k = bands.lo[b]; k < bands.hi[b]; k++) s += P[k]; out[b] = s / (bands.hi[b] - bands.lo[b]); }
 }
@@ -355,7 +364,7 @@ function pearson(a, b) {
 function patchE(E, NB, t0, len) { const v = new Float64Array(NB * len); for (let i = 0; i < len; i++) for (let j = 0; j < NB; j++) v[j * len + i] = E[(t0 + i) * NB + j]; return v; }
 
 // Builds per-hit models: for frame t of hit h, removable power per bin = min(max(P − pre_h, 0), cap_h(t)).
-function findBangs(x, fr, bands, A, opts) {
+function findBangs(x, fr, bands, A, opts, rbands = bands) {
   const { T, E } = A, NB = bands.nb, F = fr.F, hop = fr.hop, sr = fr.sr;
   const R = Math.ceil(fr.nfft / hop / 2), featL = Math.max(4, Math.floor(0.085 * sr / hop));
   const Lp = Math.floor(0.5 * sr / hop) + R, K = 8, capGain = Math.pow(10, 4.5 / 10);
@@ -428,7 +437,7 @@ function findBangs(x, fr, bands, A, opts) {
         const u = s + i; if (u < 0 || u >= T) continue;
         fr.power(x, u, P, re, im);
         for (let k = 0; k < F; k++) P[k] = Math.max(0, P[k] - pre[k]);
-        bandMeans(P, bands, bm);
+        bandMeans(P, rbands, bm);
         for (let j = 0; j < NB; j++) Ab[j * Lp + i] = bm[j];
       }
       pres.push(pre); Abs.push(Ab);
@@ -506,8 +515,18 @@ function levelVoice(chans, sr, target = -16) {
   for (const c of lev) for (let i = 0; i < n; i++) c[i] *= gl[i];
   const g0 = Math.pow(10, Math.min(30, target - L1) / 20);
   for (const y of lev) for (let i = 0; i < n; i++) y[i] *= g0;
-  limit(lev, sr, Math.pow(10, -1 / 20));
-  return { Lin, Lout: integratedLoudness(lev, sr), gainDb: +(20 * Math.log10(g0)).toFixed(1), out: lev };
+  const ceil = Math.pow(10, -1 / 20);
+  limit(lev, sr, ceil);
+  let Lout = integratedLoudness(lev, sr), extra = 0;
+  // the limiter can pull a peaky clip a dB or so under the target: make that up once (at most 3 dB more limiting)
+  if (target - Lout > 0.3) {
+    extra = Math.min(3, target - Lout);
+    const g1 = Math.pow(10, extra / 20);
+    for (const y of lev) for (let i = 0; i < n; i++) y[i] *= g1;
+    limit(lev, sr, ceil);
+    Lout = integratedLoudness(lev, sr);
+  }
+  return { Lin, Lout, gainDb: +(20 * Math.log10(g0) + extra).toFixed(1), out: lev };
 }
 const stepT = (st, sr) => st / sr;
 // Peak limiter: gain never above ceiling/|x| at any sample; reductions start 5 ms early and recover over ~80 ms.
@@ -546,12 +565,12 @@ export function cleanSound(chans, sr, opts = {}, onProgress = () => {}) {
   let x = outCh[0];
   if (outCh.length > 1) { x = new Float32Array(outCh[0].length); for (let i = 0; i < x.length; i++) for (const c of outCh) x[i] += c[i] / outCh.length; }
   const n = x.length;
-  const fr = new Framer(sr), F = fr.F, bands = makeBands(F, sr, fr.nfft);
+  const fr = new Framer(sr), F = fr.F, bands = makeBands(F, sr, fr.nfft), rbands = fullCover(bands, F);
   const hiss = HISS[o.hiss] || null, doBangs = o.bangs !== 'off' || o.teachAt != null;
   let A = null, B = { hits: [] };
   if (hiss || doBangs) {
     A = analyse(x, fr, bands, p => onProgress(0.05 + 0.4 * p));
-    if (doBangs) B = findBangs(x, fr, bands, A, o);
+    if (doBangs) B = findBangs(x, fr, bands, A, o, rbands);
     onProgress(0.5);
   }
   info.bangs = { removed: B.hits.length, families: B.families, candidates: B.candidates, teach: B.teach, times: B.hits.map(h => +h.t.toFixed(2)) };
@@ -576,7 +595,7 @@ export function cleanSound(chans, sr, opts = {}, onProgress = () => {}) {
         for (let h = h0; h < B.hits.length && B.hits[h].s <= t; h++) {
           const hit = B.hits[h], i = t - hit.s; if (i < 0 || i >= Lp) continue;
           for (let j = 0; j < NB; j++) capB[j] = hit.cap[j * Lp + i];
-          expandBands(capB, bands, F, capF);
+          expandBands(capB, rbands, F, capF);
           for (let k = 0; k < F; k++) { const v = Math.min(Math.max(0, P[k] - hit.pre[k]), capF[k]); if (v > Nb[k]) Nb[k] = v; }
           any = true;
         }
