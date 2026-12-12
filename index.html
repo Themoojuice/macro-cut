@@ -6,7 +6,7 @@
   <meta name="theme-color" content="#0b0d10" />
   <title>MacroCut</title>
   <link rel="manifest" href="manifest.json" />
-  <link rel="stylesheet" href="css/app.css?v=26" />
+  <link rel="stylesheet" href="css/app.css?v=27" />
   <script src="vendor/mp4box.all.min.js"></script>
   <script src="vendor/mp4-muxer.js"></script>
 </head>
@@ -235,6 +235,17 @@
       <button class="pill-btn" id="btnStackHere" style="flex:none">📚 Stack this moment: combine nearby frames for more in focus</button>
       <div class="hint" id="shotsMsg">Full resolution, with your steadying, colour and sharpening applied. Great for iNaturalist.</div>
       <div class="shots-grid" id="shotsGrid"></div>
+      <div id="inatBox" style="display:none;flex-direction:column;gap:6px">
+        <div class="section-label">For iNaturalist</div>
+        <div class="inat-row"><input type="text" id="inatSpecies" maxlength="60" placeholder="Species, e.g. Maratus volans (optional)" /></div>
+        <div class="inat-row"><input type="text" id="inatPlace" maxlength="60" placeholder="Place, e.g. Cairns QLD" style="flex:2" /><input type="text" id="inatDate" maxlength="24" placeholder="Date" style="flex:1" /></div>
+        <label class="toggle"><input type="checkbox" id="inatLabelOn" /> Write these in the corner of the photos</label>
+        <div class="hint" id="inatHint">Tap <b>Pick</b> on the photos you want (top, side, face…), or all of them go. Made 2048 px on the long side, the size iNaturalist shows.</div>
+        <div class="pill-group">
+          <button class="pill-btn" id="btnInatShare">📤 Share to iNaturalist</button>
+          <button class="pill-btn" id="btnInatSave">💾 Save photos</button>
+        </div>
+      </div>
       <div class="row-end">
         <button class="btn-ghost" id="btnShotsClose">Close</button>
         <button class="btn-primary" id="btnShotsSaveAll" style="display:none">Save all</button>
@@ -300,6 +311,6 @@
   </div>
 
   <video id="video" playsinline muted preload="auto" style="position:fixed;left:-9999px;top:-9999px;width:2px;height:2px;opacity:0;pointer-events:none"></video>
-  <script type="module" src="js/app.js?v=26"></script>
+  <script type="module" src="js/app.js?v=27"></script>
 </body>
 </html>

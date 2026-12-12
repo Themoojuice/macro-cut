@@ -109,6 +109,7 @@ function snapshot() {
     frame: { ...state.frame }, look: cloneLook(state.look), speed: state.speed,
     stab: { on: st.on, level: st.level, maxCrop: st.maxCrop, rotation: st.rotation, zoom: st.zoom, roi: st.roi, roiMode: st.roiMode },
     sound: { ...state.sound },
+    inat: state.inat && state.inat.key === state.key ? { species: state.inat.species, place: state.inat.place, date: state.inat.date, label: state.inat.label } : undefined,
     analysis: ana,
   };
 }
@@ -129,6 +130,7 @@ function applyProject(p) {
   if (typeof p.speed === 'number') state.speed = p.speed;
   if (p.stab) Object.assign(state.stab, p.stab);
   if (p.sound) state.sound = { ...SOUND_DEFAULTS, ...p.sound };
+  if (p.inat) state.inat = { ...p.inat, key: state.key };
   const a = p.analysis;
   if (a && a.C && a.C.length === state.clip.times.length * 4) {
     const C = []; for (let i = 0; i < a.C.length; i += 4) C.push([a.C[i], a.C[i + 1], a.C[i + 2], a.C[i + 3]]);
