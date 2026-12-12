@@ -5,7 +5,8 @@ os.environ.setdefault('PLAYWRIGHT_BROWSERS_PATH', '/opt/pw-browsers')
 from playwright.async_api import async_playwright
 CLIP = sys.argv[1]
 S = 'window.__macrocut.state'
-SNAP = f'JSON.stringify({{segs: {S}.segments.map(s => [+s.start.toFixed(3), +s.end.toFixed(3), s.speed ?? null, s.look ? (s.look.adj.exposure ?? 0) : null]), frame: {S}.frame, exp: ({S}.look.adj.exposure ?? 0), speed: {S}.speed, level: {S}.stab.level}})'
+# the whole look (any slider), not one named slider: the Look tab's rows have changed since this test was written
+SNAP = f'JSON.stringify({{segs: {S}.segments.map(s => [+s.start.toFixed(3), +s.end.toFixed(3), s.speed ?? null, s.look ?? null]), frame: {S}.frame, look: {S}.look, speed: {S}.speed, level: {S}.stab.level}})'
 
 async def main():
     fails = []
@@ -26,9 +27,10 @@ async def main():
         # 1. split
         await pg.evaluate('window.__macrocut.seek(2.0)'); await pg.wait_for_timeout(200); await pg.click('#btnSplit'); await settle(); hist.append(await snap())
         # 2. a slider "drag": many input events with a finger down = one step
-        await pg.click('.dock-item[data-tab="tab-look"]'); await pg.click('#lookSliders')  # no-op click
+        await pg.click('.dock-item[data-tab="tab-look"]'); await settle()   # (a click on #lookSliders lands on a slider since the Look tab rework: not a no-op)
         await pg.evaluate('window.__macrocut.seek(1.0)'); await pg.wait_for_timeout(200)
-        box = await pg.locator('#lookSliders .control-row:nth-child(5) input').bounding_box()
+        sl = pg.locator('#lookSliders .control-row:nth-child(5) input'); await sl.scroll_into_view_if_needed(); await pg.wait_for_timeout(200)
+        box = await sl.bounding_box()   # (Brightness: below the fold on a phone-sized screen since the Look tab grew)
         await pg.mouse.move(box['x'] + box['width'] * 0.5, box['y'] + box['height'] / 2); await pg.mouse.down()
         for k in range(12):
             await pg.mouse.move(box['x'] + box['width'] * (0.5 - 0.03 * k), box['y'] + box['height'] / 2); await pg.wait_for_timeout(120)
@@ -41,7 +43,7 @@ async def main():
         # 5. stabilise level (changes level + zoom budget; measuring may start, which is fine)
         await pg.click('.dock-item[data-tab="tab-stab"]'); await pg.click('#stabLevel .pill-btn[data-level="mild"]'); await settle(); hist.append(await snap())
         check('5 distinct steps recorded', len(set(hist)) == 6 and await pg.evaluate('!document.getElementById("btnUndo").disabled'))
-        print('  look edit exposure:', json.loads(hist[2])['segs'])
+        print('  look edit:', json.loads(hist[2])['segs'])
         for i in range(5, 0, -1):
             await pg.click('#btnUndo'); await pg.wait_for_timeout(300)
             now = await snap(); check(f'undo -> step {i - 1} ({(await pg.inner_text("#toast")).strip()})', now == hist[i - 1])
