@@ -5,8 +5,8 @@
 //   B  4K, frames route B (the browser's canvas conversion)
 //   S  4K, route A, strict size control (constant bitrate)
 //   Q  1440p   F  1080p                                          — how much smaller presets would save
-//   A2 4K, route A again                                         — did the device slow down as it warmed up?
-// and times the bare video encoders (H.264 and, where the device has one, HEVC; usual and strict size control).
+// each twice, in mirrored order (A B S Q F F Q S B A), so a device that slows down as it warms up slows every
+// setting about equally (a straight-line slowdown cancels out in each pair's average), and times the bare video encoders (H.264 and, where the device has one, HEVC; usual and strict size control).
 // Each export's time is split into buckets that add up to 100% (js/stopwatch.js). Nothing is saved.
 // URL options (for tests): ?w=&h=&secs=&fps=&runs=A,B&enc=0
 /* global Mp4Muxer */
@@ -18,7 +18,7 @@ import { BUCKET_WORDS } from './stopwatch.js';
 
 const $ = id => document.getElementById(id);
 const P = new URLSearchParams(location.search);
-const W = +P.get('w') || 3840, H = +P.get('h') || 2160, FPS = +P.get('fps') || 60, SECS = +P.get('secs') || 5;
+const W = +P.get('w') || 3840, H = +P.get('h') || 2160, FPS = +P.get('fps') || 60, SECS = +P.get('secs') || 4, OUT_SECS = Math.min(SECS, +P.get('out') || 3);
 const ONLY = P.get('runs') ? P.get('runs').split(',') : null, ENC = P.get('enc') !== '0';
 const even = v => Math.max(2, Math.round(v / 2) * 2);
 const round = (v, d = 1) => (v == null || !isFinite(v) ? null : Math.round(v * 10 ** d) / 10 ** d);
@@ -143,40 +143,51 @@ async function main() {
   const A = clip.dispW / clip.dispH;
   const st = computeStabilisation({ C: null, times: clip.times, mode: 'smooth', sigma: 1, strength: 1, rotation: true, zoom: true, maxCrop: 0.22, A, Ao: A, quarter: 0, rot: 0, zoomUser: 1, panX: 0, panY: 0 });
   const look = resolveLook(defaultLook());
-  const plan = (w, h, x = {}) => ({ segments: [{ start: 0, end: clip.duration }], speed: 1, fps: FPS, outW: even(w), outH: even(h), M: st.M, look, audio: false, sound: null, interp: false, denoise: false, focus: null, C: null, route: 'gpu', ...x });
+  const plan = (w, h, x = {}) => ({ segments: [{ start: 0, end: Math.min(clip.duration, OUT_SECS) }], speed: 1, fps: FPS, outW: even(w), outH: even(h), M: st.M, look, audio: false, sound: null, interp: false, denoise: false, focus: null, C: null, route: 'gpu', ...x });
 
   // ── exports ──
   const sc = s => [W * s, H * s];
-  const RUNS = [
+  const SETS = [
     { id: 'A', label: `${H}p · route A · usual size (normal)`, wh: sc(1) },
     { id: 'B', label: `${H}p · route B (browser converts)`, wh: sc(1), x: { route: 'canvas' } },
     { id: 'S', label: `${H}p · route A · strict size`, wh: sc(1), x: { bitrateMode: 'constant' } },
     { id: 'Q', label: `${Math.round(H * 2 / 3)}p · route A`, wh: sc(2 / 3) },
     { id: 'F', label: `${Math.round(H / 2)}p · route A`, wh: sc(1 / 2) },
-    { id: 'A2', label: `${H}p · route A again (warm-up check)`, wh: sc(1) },
   ].filter(r => !ONLY || ONLY.includes(r.id));
-  addRow(['Export', 'frames/s', 'where the time went', 'Mbps got / asked'], true);
+  const order = [...SETS, ...SETS.slice().reverse()];
+  addRow(['Export (each run twice)', 'frames/s', 'where the time went', 'Mbps got / asked'], true);
   R.runs = [];
-  for (const [k, run] of RUNS.entries()) {
-    const base = 0.12 + 0.68 * k / RUNS.length, span = 0.68 / RUNS.length;
-    status(`Export ${k + 1} of ${RUNS.length}: ${run.label}…`, base);
+  for (const [k, run] of order.entries()) {
+    const base = 0.12 + 0.68 * k / order.length, span = 0.68 / order.length, pass = k < SETS.length ? 1 : 2;
+    status(`Export ${k + 1} of ${order.length}: ${run.label}…`, base);
     try {
-      const res = await exportClip(clip, plan(run.wh[0], run.wh[1], run.x), { onProgress: p => status(`Export ${k + 1} of ${RUNS.length}: ${run.label}… ${Math.round(p * 100)}%`, base + span * p) });
+      const res = await exportClip(clip, plan(run.wh[0], run.wh[1], run.x), { onProgress: p => status(`Export ${k + 1} of ${order.length}: ${run.label}… ${Math.round(p * 100)}%`, base + span * p) });
       const C = res.timing.clock, secs = res.frames / FPS;
-      const pct = Object.fromEntries(Object.entries(C.ms).sort((a, b) => b[1] - a[1]).map(([kk, v]) => [kk, round(100 * v / C.total)]));
-      const r = { id: run.id, label: run.label, w: even(run.wh[0]), h: even(run.wh[1]), frames: res.frames, fps: round(res.frames / (C.total / 1000)), codec: res.codec, hw: res.hardware, route: res.route, size: res.bitrateMode,
-        targetMbps: round(res.bitrate / 1e6), mbps: round(res.blob.size * 8 / secs / 1e6), pct, ms: Object.fromEntries(Object.entries(C.ms).map(([kk, v]) => [kk, Math.round(v)])), side: Object.fromEntries(Object.entries(C.side).map(([kk, v]) => [kk, round(v)])) };
-      R.runs.push(r);
-      const top = Object.entries(pct).slice(0, 3).map(([kk, v]) => `${BUCKET_WORDS[kk] || kk} ${Math.round(v)}%`).join(', ');
-      addRow([`${run.id}: ${run.label}${r.route !== (run.x && run.x.route === 'canvas' ? 'canvas' : 'gpu') ? ` (ran as route ${r.route === 'canvas' ? 'B' : 'A'})` : ''}${run.id === 'S' && r.size !== 'constant' ? ' (strict not available)' : ''}`, `${r.fps}`, top, `${r.mbps} / ${r.targetMbps}`]);
+      R.runs.push({ id: run.id, pass, label: run.label, w: even(run.wh[0]), h: even(run.wh[1]), frames: res.frames, totalMs: Math.round(C.total), fps: round(res.frames / (C.total / 1000)), codec: res.codec, hw: res.hardware, route: res.route, size: res.bitrateMode,
+        targetMbps: round(res.bitrate / 1e6), mbps: round(res.blob.size * 8 / secs / 1e6), ms: Object.fromEntries(Object.entries(C.ms).map(([kk, v]) => [kk, Math.round(v)])), side: Object.fromEntries(Object.entries(C.side).map(([kk, v]) => [kk, round(v)])) });
     } catch (e) {
-      R.runs.push({ id: run.id, label: run.label, error: String((e && (e.name + ': ' + e.message)) || e) });
-      addRow([`${run.id}: ${run.label}`, '✗', String(e && e.message || e), '']);
+      R.runs.push({ id: run.id, pass, label: run.label, error: String((e && (e.name + ': ' + e.message)) || e) });
     }
     await sleep(500);
   }
-  const a = R.runs.find(r => r.id === 'A' && r.fps), a2 = R.runs.find(r => r.id === 'A2' && r.fps);
-  if (a && a2) R.warmup = round(a2.fps / a.fps, 2);
+  // one line per setting: both runs together (frames over total time; shares from the summed buckets)
+  R.summary = [];
+  for (const set of SETS) {
+    const two = R.runs.filter(r => r.id === set.id && r.fps);
+    const err = R.runs.find(r => r.id === set.id && r.error);
+    if (!two.length) { addRow([`${set.id}: ${set.label}`, '✗', err ? err.error : '', '']); continue; }
+    const tot = two.reduce((a, r) => a + r.totalMs, 0), frames = two.reduce((a, r) => a + r.frames, 0), ms = {};
+    for (const r of two) for (const [kk, v] of Object.entries(r.ms)) ms[kk] = (ms[kk] || 0) + v;
+    const pct = Object.fromEntries(Object.entries(ms).sort((a, b) => b[1] - a[1]).map(([kk, v]) => [kk, round(100 * v / tot)]));
+    const f = two[0];
+    const sum = { id: set.id, label: set.label, w: f.w, h: f.h, fps: round(frames / (tot / 1000)), fpsRuns: two.map(r => r.fps), route: f.route, size: f.size, hw: f.hw, targetMbps: f.targetMbps, mbps: round(two.reduce((a, r) => a + r.mbps, 0) / two.length), pct };
+    R.summary.push(sum);
+    const top = Object.entries(pct).slice(0, 3).map(([kk, v]) => `${BUCKET_WORDS[kk] || kk} ${Math.round(v)}%`).join(', ');
+    const note = (sum.route !== (set.x && set.x.route === 'canvas' ? 'canvas' : 'gpu') ? ` (ran as route ${sum.route === 'canvas' ? 'B' : 'A'})` : '') + (set.id === 'S' && sum.size !== 'constant' ? ' (strict not available)' : '');
+    addRow([`${set.id}: ${set.label}${note}`, `${sum.fps} (${sum.fpsRuns.join(' / ')})`, top, `${sum.mbps} / ${sum.targetMbps}`]);
+  }
+  const a = R.runs.filter(r => r.id === SETS[0].id && r.fps);
+  if (a.length === 2) R.warmup = round(a[1].fps / a[0].fps, 2);
 
   // ── bare encoders: what H.264 vs HEVC, usual vs strict size control, cost at 4K60 ──
   R.encoders = [];
@@ -206,7 +217,7 @@ async function main() {
 
 window.__bench = main().then(R => {
   const json = JSON.stringify(R);
-  status(`Done in ${Math.round(R.totalS)} s.${R.warmup != null ? ` Warm-up check: the last export ran at ${Math.round(R.warmup * 100)}% of the first one's speed.` : ''}`, 1);
+  status(`Done in ${Math.round(R.totalS)} s.${R.warmup != null ? ` Warm-up check: the last export ran at ${Math.round(R.warmup * 100)}% of the first one's speed (each line averages an early and a late run).` : ''}`, 1);
   $('json').value = json; $('after').style.display = '';
   $('copy').onclick = async () => { try { await navigator.clipboard.writeText(json); $('copy').textContent = '✓ Copied'; } catch (e) { $('json').focus(); $('json').select(); } };
   console.info('MacroCut bench ' + json);
