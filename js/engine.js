@@ -352,7 +352,9 @@ async function exportOnce(clip, plan, { onProgress = () => {}, signal } = {}, ro
   // ~0.22 bits per pixel, at most 80 Mbps (or the destination's own ceiling, e.g. Reddit, which shrinks everything anyway)
   const cap = plan.maxBitrate || 80e6;
   const bitrate = Math.min(cap, Math.max(Math.min(6e6, cap), Math.round(outW * outH * fps * 0.22)));
-  const enc = await pickEncoder(outW, outH, fps, bitrate, plan.bitrateMode);
+  // strict size control (constant bitrate) by default: on an S25 Ultra it is as fast as the usual variable mode and
+  // lands near the size asked for (88 vs 80 Mbps at 4K60), where variable overshot by 27–64% (bench, 12 Dec 2026)
+  const enc = await pickEncoder(outW, outH, fps, bitrate, plan.bitrateMode || 'constant');
   const tStart = activeNow();
   const T = { upload: 0, render: 0, outWait: 0, encWait: 0, flowWait: 0, srcWait: 0, aheadWait: 0, analysis: 0 };
   // SW: every moment of the export in exactly one bucket (they add up to the total); T: the older overlapping timers

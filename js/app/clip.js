@@ -249,12 +249,15 @@ function play() {
   if (!state.segments.some(s => t >= s.start && t < s.end - 0.05)) video.currentTime = state.segments[0].start;
   applyPreviewRate();
   Object.assign(playProgress, { t: -1, at: performance.now(), revives: 0 });
+  // playing first: a revive started here must know the user pressed play, or it reattaches the clip and leaves it
+  // paused until the 3 s watchdog notices (a dead play button after the phone took the decoder while paused)
+  state.playing = true; $('btnPlay').textContent = '⏸';
   if (video.readyState < 2 || video.error) reviveVideo('not ready on play');
   else video.play().catch(e => {
     if (e.name === 'AbortError') return;   // play() cancelled by a pause/seek: harmless, not an error
     state.playing = false; $('btnPlay').textContent = '▶'; toast('Playback blocked: ' + e.message, 3000);
   });
-  state.playing = true; $('btnPlay').textContent = '⏸'; startWatchdog();
+  startWatchdog();
   const tickLoop = () => { if (!state.playing) return; if (!reviving) checkSegmentBounds(); applyPreviewRate(); watchPlayback(); syncSound(); requestAnimationFrame(tickLoop); };
   requestAnimationFrame(tickLoop);
 }

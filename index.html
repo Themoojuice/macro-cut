@@ -6,7 +6,7 @@
   <meta name="theme-color" content="#0b0d10" />
   <title>MacroCut</title>
   <link rel="manifest" href="manifest.json" />
-  <link rel="stylesheet" href="css/app.css?v=28" />
+  <link rel="stylesheet" href="css/app.css?v=30" />
   <script src="vendor/mp4box.all.min.js"></script>
   <script src="vendor/mp4-muxer.js"></script>
 </head>
@@ -285,10 +285,10 @@
             <button class="pill-btn" data-route="canvas">Frames: route B</button>
           </div>
           <div class="pill-group" id="sizeGroup">
-            <button class="pill-btn" data-size="variable">File size: usual</button>
             <button class="pill-btn" data-size="constant">File size: strict</button>
+            <button class="pill-btn" data-size="variable">File size: loose</button>
           </div>
-          <div class="hint">For speed tests only: route A + usual is the normal setting. Hold the word Export to hide these.</div>
+          <div class="hint">For speed tests only: route A + strict is the normal setting. Hold the word Export to hide these.</div>
         </div>
         <div class="last-export" id="lastExport" style="display:none">
           <div class="hint" id="lastExportInfo"></div>
@@ -314,6 +314,6 @@
   </div>
 
   <video id="video" playsinline muted preload="auto" style="position:fixed;left:-9999px;top:-9999px;width:2px;height:2px;opacity:0;pointer-events:none"></video>
-  <script type="module" src="js/app.js?v=29"></script>
+  <script type="module" src="js/app.js?v=30"></script>
 </body>
 </html>

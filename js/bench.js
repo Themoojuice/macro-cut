@@ -148,9 +148,9 @@ async function main() {
   // ── exports ──
   const sc = s => [W * s, H * s];
   const SETS = [
-    { id: 'A', label: `${H}p · route A · usual size (normal)`, wh: sc(1) },
+    { id: 'A', label: `${H}p · route A · strict size (normal)`, wh: sc(1), x: { bitrateMode: 'constant' } },
     { id: 'B', label: `${H}p · route B (browser converts)`, wh: sc(1), x: { route: 'canvas' } },
-    { id: 'S', label: `${H}p · route A · strict size`, wh: sc(1), x: { bitrateMode: 'constant' } },
+    { id: 'S', label: `${H}p · route A · loose size (old default)`, wh: sc(1), x: { bitrateMode: 'variable' } },
     { id: 'Q', label: `${Math.round(H * 2 / 3)}p · route A`, wh: sc(2 / 3) },
     { id: 'F', label: `${Math.round(H / 2)}p · route A`, wh: sc(1 / 2) },
   ].filter(r => !ONLY || ONLY.includes(r.id));
@@ -183,7 +183,7 @@ async function main() {
     const sum = { id: set.id, label: set.label, w: f.w, h: f.h, fps: round(frames / (tot / 1000)), fpsRuns: two.map(r => r.fps), route: f.route, size: f.size, hw: f.hw, targetMbps: f.targetMbps, mbps: round(two.reduce((a, r) => a + r.mbps, 0) / two.length), pct };
     R.summary.push(sum);
     const top = Object.entries(pct).slice(0, 3).map(([kk, v]) => `${BUCKET_WORDS[kk] || kk} ${Math.round(v)}%`).join(', ');
-    const note = (sum.route !== (set.x && set.x.route === 'canvas' ? 'canvas' : 'gpu') ? ` (ran as route ${sum.route === 'canvas' ? 'B' : 'A'})` : '') + (set.id === 'S' && sum.size !== 'constant' ? ' (strict not available)' : '');
+    const note = (sum.route !== (set.x && set.x.route === 'canvas' ? 'canvas' : 'gpu') ? ` (ran as route ${sum.route === 'canvas' ? 'B' : 'A'})` : '') + (set.id === 'A' && sum.size !== 'constant' ? ' (strict not available)' : '');
     addRow([`${set.id}: ${set.label}${note}`, `${sum.fps} (${sum.fpsRuns.join(' / ')})`, top, `${sum.mbps} / ${sum.targetMbps}`]);
   }
   const a = R.runs.filter(r => r.id === SETS[0].id && r.fps);
@@ -198,15 +198,15 @@ async function main() {
     if (R.caps.hevc !== 'no' && R.caps.hevcCodec) list.push({ codec: R.caps.hevcCodec, hw: R.caps.hevc === 'hw', label: 'HEVC' });
     const jobs = list.flatMap(e => ['variable', 'constant'].map(mode => ({ ...e, mode })));
     for (const [k, j] of jobs.entries()) {
-      status(`Encoder test ${k + 1} of ${jobs.length}: ${j.label}, ${j.mode === 'constant' ? 'strict' : 'usual'} size…`, 0.8 + 0.18 * k / jobs.length);
+      status(`Encoder test ${k + 1} of ${jobs.length}: ${j.label}, ${j.mode === 'constant' ? 'strict' : 'loose'} size…`, 0.8 + 0.18 * k / jobs.length);
       try {
         if (!await supported({ codec: j.codec, width: W, height: H, framerate: FPS, bitrate: 50e6, bitrateMode: j.mode, hardwareAcceleration: j.hw ? 'prefer-hardware' : 'no-preference' })) throw new Error('not supported');
         const r = await encodeScene({ w: W, h: H, n, codec: j.codec, mode: j.mode, bitrate: 50e6, hw: j.hw });
         R.encoders.push({ label: j.label, ...r });
-        addRow([`${j.label} ${j.hw ? 'hardware' : 'software'}, ${j.mode === 'constant' ? 'strict' : 'usual'} size`, `${r.fps}`, `${r.drawPct}%`, `${r.mbps} / ${r.targetMbps}`]);
+        addRow([`${j.label} ${j.hw ? 'hardware' : 'software'}, ${j.mode === 'constant' ? 'strict' : 'loose'} size`, `${r.fps}`, `${r.drawPct}%`, `${r.mbps} / ${r.targetMbps}`]);
       } catch (e) {
         R.encoders.push({ label: j.label, codec: j.codec, mode: j.mode, error: String((e && e.message) || e) });
-        addRow([`${j.label}, ${j.mode === 'constant' ? 'strict' : 'usual'} size`, '✗', String((e && e.message) || e), '']);
+        addRow([`${j.label}, ${j.mode === 'constant' ? 'strict' : 'loose'} size`, '✗', String((e && e.message) || e), '']);
       }
     }
   }
