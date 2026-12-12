@@ -6,7 +6,7 @@
   <meta name="theme-color" content="#0b0d10" />
   <title>MacroCut</title>
   <link rel="manifest" href="manifest.json" />
-  <link rel="stylesheet" href="css/app.css?v=21" />
+  <link rel="stylesheet" href="css/app.css?v=22" />
   <script src="vendor/mp4box.all.min.js"></script>
   <script src="vendor/mp4-muxer.js"></script>
 </head>
@@ -243,7 +243,7 @@
 
   <div class="sheet-backdrop" id="exportSheet">
     <div class="sheet">
-      <h2>Export</h2>
+      <h2 id="exportTitle" style="-webkit-user-select:none;user-select:none;-webkit-touch-callout:none">Export</h2>
       <div id="exportOptions" style="display:flex;flex-direction:column;gap:10px">
         <div class="section-label">Resolution</div>
         <div class="pill-group" id="resGroup"></div>
@@ -263,6 +263,18 @@
         <div class="hint" id="focusHint"></div>
         <label class="toggle"><input type="checkbox" id="expAudio" /> Keep sound (only at normal speed)</label>
         <div class="hint" id="exportSummary"></div>
+        <div id="testSettings" style="display:none;flex-direction:column;gap:6px">
+          <div class="section-label">Speed test settings</div>
+          <div class="pill-group" id="routeGroup">
+            <button class="pill-btn" data-route="gpu">Frames: route A</button>
+            <button class="pill-btn" data-route="canvas">Frames: route B</button>
+          </div>
+          <div class="pill-group" id="sizeGroup">
+            <button class="pill-btn" data-size="variable">File size: usual</button>
+            <button class="pill-btn" data-size="constant">File size: strict</button>
+          </div>
+          <div class="hint">For speed tests only: route A + usual is the normal setting. Hold the word Export to hide these.</div>
+        </div>
         <div class="last-export" id="lastExport" style="display:none">
           <div class="hint" id="lastExportInfo"></div>
           <div class="pill-group">
@@ -274,6 +286,7 @@
       <div id="exportProgress" style="display:none;flex-direction:column;gap:8px">
         <div class="bar"><div id="exportBar"></div></div>
         <div class="hint" id="exportMsg">Rendering…</div>
+        <button class="btn-ghost" id="btnDiag" style="display:none;align-self:flex-start;font-size:12px;padding:6px 10px">📋 Copy speed report</button>
       </div>
       <div class="row-end">
         <button class="btn-ghost" id="btnExportCancel">Close</button>
@@ -285,6 +298,6 @@
   </div>
 
   <video id="video" playsinline muted preload="auto" style="position:fixed;left:-9999px;top:-9999px;width:2px;height:2px;opacity:0;pointer-events:none"></video>
-  <script type="module" src="js/app.js?v=21"></script>
+  <script type="module" src="js/app.js?v=22"></script>
 </body>
 </html>

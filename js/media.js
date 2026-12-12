@@ -63,10 +63,10 @@ export function activeTimeout(p, ms, what) {
 export class WindowReader {
   // fallback: the file as originally picked. If our working copy disappears (the browser may clear private
   // storage under space pressure), carry on reading the original instead of failing a long export.
-  constructor(file, win = 16 << 20, fallback = null) { this.file = file; this.win = win; this.start = 0; this.buf = null; this.fallback = fallback; }
+  constructor(file, win = 16 << 20, fallback = null) { this.file = file; this.win = win; this.start = 0; this.buf = null; this.fallback = fallback; this.stats = { reads: 0, ms: 0, bytes: 0 }; }
   async read(off, len) {
     if (!this.buf || off < this.start || off + len > this.start + this.buf.length) {
-      const end = Math.min(this.file.size, off + Math.max(this.win, len));
+      const end = Math.min(this.file.size, off + Math.max(this.win, len)), r0 = performance.now();
       let data;
       try { data = await this.file.slice(off, end).arrayBuffer(); }
       catch (e) {
@@ -78,6 +78,7 @@ export class WindowReader {
       }
       this.buf = new Uint8Array(data);
       this.start = off;
+      this.stats.reads++; this.stats.ms += performance.now() - r0; this.stats.bytes += data.byteLength;
     }
     return this.buf.subarray(off - this.start, off - this.start + len);
   }
@@ -206,7 +207,8 @@ export const reclaimed = e => !!e && (e.name === 'QuotaExceededError' || /reclai
  * already handed over are skipped: onFrame sees every frame once, in order. rebuilds: how many times in a row
  * without progress (0 = fail at once, e.g. when just opening a clip).
  */
-export async function decodeRange(clip, { fromUs = 0, toUs = Infinity, onFrame, signal, maxQueue = 3, stallMs = 15000, rebuilds = 3, onRebuild = null }) {
+// clock (optional, a Stopwatch): the decoder feeding counts as 'demux'; file reads are added to its side figures.
+export async function decodeRange(clip, { fromUs = 0, toUs = Infinity, onFrame, signal, maxQueue = 3, stallMs = 15000, rebuilds = 3, onRebuild = null, clock = null }) {
   const S = clip.samples;
   // decode-order start: last keyframe whose ts <= t (search decode order)
   const keyBefore = t => { let k = 0; for (let i = 0; i < S.length; i++) if (S[i].key && S[i].ts <= t) k = i; return k; };
@@ -234,9 +236,10 @@ export async function decodeRange(clip, { fromUs = 0, toUs = Infinity, onFrame, 
     const g = gen;
     try {
       while (canFeed() && g === gen) {
-        const ch = await chunkFor(clip, S[i++], reader);
+        const smp = S[i++], data = await reader.read(smp.offset, smp.size);
         if (g !== gen) break;
-        if (dec.state === 'configured') dec.decode(ch);
+        const put = () => { if (dec.state === 'configured') dec.decode(new EncodedVideoChunk({ type: smp.key ? 'key' : 'delta', timestamp: smp.ts, duration: smp.dur, data })); };
+        if (clock) clock.sync('demux', put); else put();
         lastProgress = Math.max(lastProgress, activeNow() - stallMs / 2);
       }
     } catch (e) { if (g === gen && !err) { err = e; readErr = e; } poke(); }   // the file couldn't be read: no new decoder will fix that
@@ -317,6 +320,7 @@ export async function decodeRange(clip, { fromUs = 0, toUs = Infinity, onFrame, 
     gen++;
     for (const f of pending) f.close();
     if (dec && dec.state !== 'closed') dec.close();
+    if (clock) { clock.add('fileReads', reader.stats.reads); clock.add('fileReadMs', reader.stats.ms); clock.add('fileReadMB', reader.stats.bytes / 1e6); }
   }
   if (err) throw err;
   return { rebuilt };
