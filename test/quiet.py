@@ -44,6 +44,7 @@ async def main():
         # −1 / +1
         idx = lambda: pg.evaluate(f'(() => {{ const T = {S}.clip.times, t = document.getElementById("video").currentTime; let k = 0; for (let i = 0; i < T.length; i++) if (T[i] <= t + 1e-4) k = i; return k; }})()')
         await pg.wait_for_timeout(300)
+        await pg.click('#btnNext'); await pg.wait_for_timeout(400)   # first tap lands on a whole frame
         k0 = await idx()
         await pg.click('#btnNext'); await pg.wait_for_timeout(400); k1 = await idx()
         await pg.click('#btnNext'); await pg.wait_for_timeout(400); k2 = await idx()
