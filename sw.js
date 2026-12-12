@@ -2,8 +2,8 @@
 // Every file is checked with the server (cache: 'no-cache'), and handed to the page marked "check again next time":
 // GitHub Pages lets browsers reuse files for 10 minutes without asking (the page itself keeps them in memory across a
 // reload too), so straight after an update the page could run a new app.js with an old engine.js.
-const CACHE = 'macrocut-v25';
-const SHELL = ['./', './index.html', './css/app.css?v=22', './js/app.js?v=22', './js/core.js', './js/gpu.js', './js/media.js', './js/engine.js', './js/track-worker.js', './js/motion-worker.js', './js/store.js', './js/look.js', './js/focus.js', './js/sound.js', './js/sound-worker.js', './js/soundctl.js', './js/stopwatch.js',
+const CACHE = 'macrocut-v26';
+const SHELL = ['./', './index.html', './css/app.css?v=23', './js/app.js?v=23', './js/core.js', './js/gpu.js', './js/media.js', './js/engine.js', './js/track-worker.js', './js/motion-worker.js', './js/store.js', './js/look.js', './js/focus.js', './js/sound.js', './js/sound-worker.js', './js/soundctl.js', './js/stopwatch.js',
   './vendor/mp4box.all.min.js', './vendor/mp4-muxer.js', './manifest.json'];
 
 self.addEventListener('install', e => {

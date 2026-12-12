@@ -349,7 +349,9 @@ async function exportOnce(clip, plan, { onProgress = () => {}, signal } = {}, ro
     if (u > 0) byFrame.get(fi).between.push([ts, u]); else byFrame.get(fi).whole.push(ts);
   }
   const betweens = k => { const b = byFrame.get(k); return b && b.between.length ? b.between : null; };
-  const bitrate = Math.min(80e6, Math.max(6e6, Math.round(outW * outH * fps * 0.22)));
+  // ~0.22 bits per pixel, at most 80 Mbps (or the destination's own ceiling, e.g. Reddit, which shrinks everything anyway)
+  const cap = plan.maxBitrate || 80e6;
+  const bitrate = Math.min(cap, Math.max(Math.min(6e6, cap), Math.round(outW * outH * fps * 0.22)));
   const enc = await pickEncoder(outW, outH, fps, bitrate, plan.bitrateMode);
   const tStart = activeNow();
   const T = { upload: 0, render: 0, outWait: 0, encWait: 0, flowWait: 0, srcWait: 0, aheadWait: 0, analysis: 0 };
