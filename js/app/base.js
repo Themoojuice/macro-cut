@@ -1,0 +1,196 @@
+// MacroCut: Shared state, small helpers, preview drawing and the edit plan (framing, looks, speeds per part).
+// Part of the app split out of js/app.js; js/app.js runs every part's init() in order.
+import { Renderer } from '../gpu.js';
+import { defaultLook, cloneLook, resolveLook } from '../look.js';
+import { computeStabilisation, frameAt, lookAt, speedAt, segmentAt } from '../core.js';
+import { SOUND_DEFAULTS } from '../sound.js';
+import { updateStabChip } from './clip.js';
+import { drawMotionGraph, renderSegments } from './timeline.js';
+import { speedSync, syncLookUI, updateSpeedInfo, updateStabStatus } from './controls.js';
+import { scheduleSave } from './history.js';
+
+const $ = id => document.getElementById(id);
+let video, view;   // set in initBase()
+
+// ───────────── state ─────────────
+const state = {
+  clip: null, segments: [], sel: 0,
+  analysis: null, analysing: null,
+  stab: { on: false, level: 'medium', maxCrop: 0.22, rotation: true, zoom: true, roiMode: 'all', roi: null },
+  frame: { aspect: 'native', rot: 0, quarter: 0, zoom: 1, panX: 0, panY: 0 },
+  look: defaultLook(),
+  speed: 1, scope: 'part', smoothSlow: true,
+  exp: { res: 'source', fps: 'auto', audio: true, clean: false, focus: 'off' },
+  sound: { ...SOUND_DEFAULTS }, soundPrefs: { voice: true, hiss: 'low', bangs: 'auto' },
+  muted: false, playing: false, compare: false,
+  mediaTime: 0, plan: null, planRaw: null, previewInfo: null, tab: 'tab-trim',
+};
+// Plain-language strength levels → engine settings
+const LEVELS = {
+  mild: { mode: 'smooth', sigma: 0.35, maxCrop: 0.12, label: 'Mild', desc: 'Takes out the jitter and keeps your camera moves. Least zoom-in.' },
+  medium: { mode: 'smooth', sigma: 1.0, maxCrop: 0.22, label: 'Medium', desc: 'Smooth and steady, still follows where you point. Good default.' },
+  max: { mode: 'lock', sigma: 1.0, maxCrop: 0.35, label: 'Max', desc: 'Holds the shot as still as possible, like a tripod. Zooms in the most.' },
+};
+const STORE = 'macrocut.v5';
+const prefsJSON = () => JSON.stringify({ stab: state.stab, exp: state.exp, smoothSlow: state.smoothSlow, soundPrefs: state.soundPrefs });
+const persist = () => { scheduleSave(); try { localStorage.setItem(STORE, prefsJSON()); } catch (e) { /* ignore */ } };
+
+// ───────────── toast / progress ─────────────
+let toastTimer = null;
+function toast(msg, ms = 0) {
+  clearTimeout(toastTimer); const t = $('toast'); t.textContent = msg; t.style.display = 'block';
+  if (ms) toastTimer = setTimeout(() => { t.style.display = 'none'; }, ms);
+}
+const hideToast = () => { $('toast').style.display = 'none'; };
+const progress = p => { $('progressBar').style.width = p == null ? '0' : `${Math.round(p * 100)}%`; };
+
+// ───────────── renderer ─────────────
+let renderer;
+
+const fmt = s => { const m = Math.floor(s / 60); return `${String(m).padStart(2, '0')}:${(s % 60).toFixed(2).padStart(5, '0')}`; };
+const even = x => Math.max(2, Math.round(x / 2) * 2);
+const ASPECTS = { '9:16': 9 / 16, '4:5': 4 / 5, '1:1': 1, '16:9': 16 / 9 };
+
+function srcAspect() { return state.clip.dispW / state.clip.dispH; }
+function outAspect() {
+  const A = srcAspect();
+  if (state.frame.aspect === 'native') return state.frame.quarter & 1 ? 1 / A : A;
+  return ASPECTS[state.frame.aspect];
+}
+function outputDims(maxShort) {
+  const c = state.clip, odd = state.frame.quarter & 1;
+  const sw = odd ? c.dispH : c.dispW, sh = odd ? c.dispW : c.dispH, Ao = outAspect();
+  let w = sw, h = sw / Ao; if (h > sh) { h = sh; w = sh * Ao; }
+  const short = Math.min(w, h);
+  if (maxShort && short > maxShort) { const k = maxShort / short; w *= k; h *= k; }
+  return [even(w), even(h)];
+}
+const RES = { source: 2160, '1440': 1440, '1080': 1080, '720': 720 };
+// Export sizes named for where the video is going (short side; 'source' = full size, up to 4K).
+// maxBitrate: Reddit shrinks every upload to 1080p and re-encodes it, so a bigger file only makes the upload slower.
+const DEST = {
+  source: { name: h => (h >= 2160 ? 'YouTube 4K' : `Full size ${h}p`), hint: 'Sharpest, biggest file, slowest to make. Best for YouTube.' },
+  '1440': { name: () => 'YouTube fast · 1440p', hint: 'Quicker to make and still sharp on YouTube.' },
+  '1080': { name: () => 'Reddit · 1080p', hint: 'The size Reddit shows anyway (it shrinks bigger videos), and quick to upload.', maxBitrate: 20e6 },
+  '720': { name: () => 'Small · 720p', hint: 'Smallest and quickest, for messages.' },
+};
+// what the encoder is asked for (same rule as the engine), for the size estimate
+const targetBitrate = (w, h, fps, k) => Math.min((DEST[k] && DEST[k].maxBitrate) || 80e6, Math.max(6e6, Math.round(w * h * fps * 0.22)));
+function exportDims() { return outputDims(RES[state.exp.res] || 2160); }
+function previewDims() {
+  const [w, h] = outputDims(2160), k = Math.min(1, 1280 / Math.max(w, h));
+  return [even(w * k), even(h * k)];
+}
+
+function keptMask() {
+  const c = state.clip, m = new Uint8Array(c.times.length);
+  c.times.forEach((t, i) => { m[i] = state.segments.some(s => t >= s.start - 1e-4 && t <= s.end + 1e-4) ? 1 : 0; });
+  return m;
+}
+
+function planOpts(withStab) {
+  const st = state.stab, fr = state.frame, c = state.clip;
+  return {
+    C: withStab && state.analysis && st.on ? state.analysis.C : null,
+    times: c.times, kept: keptMask(), mode: LEVELS[st.level].mode, sigma: LEVELS[st.level].sigma, strength: 1,
+    rotation: st.rotation, zoom: st.zoom, maxCrop: st.maxCrop,
+    A: srcAspect(), Ao: outAspect(), quarter: fr.quarter, rot: fr.rot * Math.PI / 180,
+    zoomUser: fr.zoom, panX: fr.panX, panY: fr.panY,
+  };
+}
+
+let planDirty = false;
+function markPlanDirty() { planDirty = true; }
+function setRenderer(r) { renderer = r; }
+function recompute() {
+  if (!state.clip) return;
+  const [pw, ph] = previewDims();
+  renderer.setSize(pw, ph);
+  state.plan = computeStabilisation(planOpts(true));
+  state.planRaw = computeStabilisation(planOpts(false));
+  updateStabStatus(); updateStabChip(); drawMotionGraph();
+  planDirty = false;
+}
+function invalidate() { planDirty = true; requestDraw(); scheduleSave(); }
+
+let drawQueued = false;
+function requestDraw() {
+  if (drawQueued) return; drawQueued = true;
+  requestAnimationFrame(() => { drawQueued = false; draw(); });
+}
+function currentIndex() { return frameAt(state.clip.times, state.mediaTime); }
+// ── per-part settings: Look and Speed can differ per part of the timeline ──
+function partMode() { return state.scope === 'part' && state.segments.length > 1; }
+function activeSeg() { const k = segmentAt(state.segments, state.mediaTime); return k >= 0 ? k : Math.min(state.sel, state.segments.length - 1); }
+// Looks are stored as preset + tweaks; the renderer wants plain numbers.
+function resolvedLookAt(segs, base, t) {
+  return lookAt(segs.map(x => x.look ? { start: x.start, end: x.end, look: resolveLook(x.look) } : x), resolveLook(base), t);
+}
+function lookAtTime(t) { return resolvedLookAt(state.segments, state.look, t); }
+function effLook() { if (!partMode()) return state.look; const sg = state.segments[activeSeg()]; return (sg && sg.look) || state.look; }
+function editableLook() {
+  if (!partMode()) return state.look;
+  const sg = state.segments[activeSeg()];
+  if (!sg.look) { sg.look = cloneLook(state.look); renderSegments(); }
+  return sg.look;
+}
+function setEditableLook(L) {
+  if (!partMode()) { state.look = L; return; }
+  state.segments[activeSeg()].look = L; renderSegments();
+}
+function effSpeed() { if (!partMode()) return state.speed; const sg = state.segments[activeSeg()]; return sg && sg.speed != null ? sg.speed : state.speed; }
+function anySlow() { return state.segments.some(sg => Math.abs((sg.speed != null ? sg.speed : state.speed) - 1) > 1e-6); }
+function syncPartControls() { syncLookUI(); speedSync(); renderScope(); updateSpeedInfo(); }
+function renderScope() {
+  const multi = state.segments.length > 1, k = activeSeg(), sg = state.segments[k];
+  document.querySelectorAll('[data-scope-bar]').forEach(bar => {
+    bar.classList.toggle('show', multi);
+    bar.querySelectorAll('.pill-btn').forEach(b => b.classList.toggle('active', b.dataset.scope === state.scope));
+    const isLook = !!bar.closest('#tab-look'), own = sg && (isLook ? sg.look : sg.speed != null);
+    bar.querySelector('.scope-hint').textContent = state.scope === 'part'
+      ? `Editing part ${k + 1} of ${state.segments.length}: the one under the playhead. Move the playhead to edit another part.`
+      : `Editing the whole clip.${state.segments.some(x => isLook ? x.look : x.speed != null) ? ' Parts you changed separately keep their own settings.' : ''}`;
+    bar.querySelector('.scope-reset').style.display = state.scope === 'part' && own ? '' : 'none';
+  });
+}
+function applyPreviewRate() {
+  if (!state.clip) return;
+  const r = speedAt(state.segments, state.speed, video.currentTime);
+  if (Math.abs(video.playbackRate - r) > 1e-3) video.playbackRate = r;
+}
+function currentM() {
+  const i = currentIndex(), P = state.compare ? state.planRaw : state.plan;
+  return P.M.subarray(4 * i, 4 * i + 4);
+}
+function draw() {
+  if (!state.clip || !renderer || !renderer.srcInfo || (!state.plan && !planDirty)) return;
+  state.draws = (state.draws || 0) + 1;
+  if (planDirty) recompute();
+  const [, eh] = exportDims();
+  renderer.render(currentM(), lookAtTime(state.mediaTime), { raw: state.compare, pxScale: renderer.size[1] / eh });
+}
+
+export function initBase() {
+  video = $('video');
+  view = $('view');
+  try {
+    const s = JSON.parse(localStorage.getItem(STORE) || 'null');
+    if (s) {
+      Object.assign(state.stab, s.stab || {}, { roi: null, roiMode: 'all' });
+      Object.assign(state.exp, s.exp || {});
+      if (typeof s.smoothSlow === 'boolean') state.smoothSlow = s.smoothSlow;
+      if (s.soundPrefs) Object.assign(state.soundPrefs, s.soundPrefs);
+    }
+  } catch (e) { /* storage unavailable */ }
+  try { renderer = new Renderer(view); } catch (e) { toast('WebGL2 is not available in this browser: ' + e.message); }
+  document.querySelectorAll('[data-scope-bar]').forEach(bar => {
+    bar.querySelectorAll('.pill-btn').forEach(b => b.onclick = () => { state.scope = b.dataset.scope; syncPartControls(); });
+    bar.querySelector('.scope-reset').onclick = () => {
+      const sg = state.segments[activeSeg()];
+      if (bar.closest('#tab-look')) delete sg.look; else delete sg.speed;
+      renderSegments(); syncPartControls(); requestDraw(); applyPreviewRate();
+    };
+  });
+}
+
+export { $, DEST, LEVELS, RES, STORE, activeSeg, anySlow, applyPreviewRate, currentIndex, currentM, draw, editableLook, effLook, effSpeed, exportDims, fmt, hideToast, invalidate, keptMask, lookAtTime, markPlanDirty, outAspect, outputDims, partMode, persist, planDirty, prefsJSON, previewDims, progress, recompute, renderScope, renderer, requestDraw, setEditableLook, setRenderer, srcAspect, state, syncPartControls, targetBitrate, toast, video, view };

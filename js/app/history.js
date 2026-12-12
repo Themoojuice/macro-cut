@@ -1,0 +1,194 @@
+// MacroCut: Undo / redo, saving edits per clip, and saved looks.
+// Part of the app split out of js/app.js; js/app.js runs every part's init() in order.
+import { defaultLook, cloneLook, normLook } from '../look.js';
+import { saveProject, deleteProject, savedLooks, setSavedLooks } from '../store.js';
+import { SOUND_DEFAULTS } from '../sound.js';
+import { $, STORE, applyPreviewRate, effLook, invalidate, partMode, prefsJSON, setEditableLook, state, syncPartControls, toast } from './base.js';
+import { pause, seek, updateStabChip } from './clip.js';
+import { renderSegments } from './timeline.js';
+import { lookChanged, setStabOn, syncControls, syncLookUI } from './controls.js';
+import { refreshSound, renderSound } from './sound.js';
+import { clearUndo, undoSegs } from './stills.js';
+
+// ───────────── undo / redo ─────────────
+// Snapshots of the edit (cuts, per-part look/speed, framing, look, speed, stabilise settings). Every edit already
+// passes through scheduleSave(), so it notes a change; the snapshot is committed once the edit settles (no finger
+// down, ~0.45 s quiet), so one slider drag or pinch = one undo step. The shake measurement itself is never undone.
+const HIST_MAX = 100;
+let histCur = null, undoStack = [], redoStack = [], histTimer = null, restoring = false, fingersDown = 0;
+function editState() {
+  const st = state.stab;
+  return JSON.stringify({
+    segments: state.segments.map(x => ({ start: x.start, end: x.end, speed: x.speed, look: x.look })),
+    frame: state.frame, look: state.look, speed: state.speed, smoothSlow: state.smoothSlow,
+    stab: { on: st.on, level: st.level, maxCrop: st.maxCrop, rotation: st.rotation, zoom: st.zoom },
+    sound: state.sound,
+  });
+}
+function resetHistory() { clearTimeout(histTimer); undoStack = []; redoStack = []; histCur = state.clip ? editState() : null; updateUndoButtons(); }
+function noteEdit() {
+  if (restoring || !state.clip) return;
+  clearTimeout(histTimer); histTimer = setTimeout(commitEdit, 450);
+}
+function commitEdit() {
+  clearTimeout(histTimer);
+  if (!state.clip || histCur == null) return;
+  if (fingersDown) { histTimer = setTimeout(commitEdit, 250); return; }
+  const now = editState();
+  if (now === histCur) return;
+  undoStack.push(histCur); if (undoStack.length > HIST_MAX) undoStack.shift();
+  redoStack = []; histCur = now; updateUndoButtons();
+}
+function describeChange(a, b) {
+  const A = JSON.parse(a), B = JSON.parse(b), eq = k => JSON.stringify(A[k]) === JSON.stringify(B[k]), what = [];
+  if (!eq('segments')) {
+    const sa = A.segments, sb = B.segments, cuts = sa.length !== sb.length || sa.some((x, i) => x.start !== sb[i].start || x.end !== sb[i].end);
+    what.push(cuts ? 'trim' : sa.some((x, i) => JSON.stringify(x.look) !== JSON.stringify(sb[i].look)) ? 'look' : 'speed');
+  }
+  if (!eq('frame')) what.push('framing'); if (!eq('look')) what.push('look'); if (!eq('stab')) what.push('stabilise');
+  if (!eq('speed') || !eq('smoothSlow')) what.push('speed');
+  if (!eq('sound')) what.push('sound');
+  return [...new Set(what)].join(' + ') || 'edit';
+}
+function applyEditState(json) {
+  const p = JSON.parse(json), wasOn = state.stab.on;
+  restoring = true;
+  try {
+    state.segments = p.segments.map(x => { const o = { start: x.start, end: x.end }; if (x.speed != null) o.speed = x.speed; if (x.look) o.look = normLook(x.look); return o; });
+    state.sel = Math.min(state.sel, state.segments.length - 1);
+    state.frame = { ...p.frame }; state.look = normLook(p.look); state.speed = p.speed; state.smoothSlow = p.smoothSlow;
+    Object.assign(state.stab, p.stab);
+    state.sound = { ...SOUND_DEFAULTS, ...(p.sound || {}) }; renderSound(); refreshSound();
+    if (undoSegs) clearUndo();   // the auto-cut button's own one-shot undo is superseded
+    renderSegments(); syncControls(); syncPartControls(); applyPreviewRate();
+    if (state.stab.on !== wasOn) setStabOn(state.stab.on); else invalidate();
+    updateStabChip(); syncLookUI();
+    const t = state.mediaTime;
+    if (!state.segments.some(s => t >= s.start && t <= s.end)) seek(state.segments[0].start);
+  } finally { restoring = false; }
+  histCur = json;
+  try { localStorage.setItem(STORE, prefsJSON()); } catch (e) { /* ignore */ }
+  scheduleSave(); clearTimeout(histTimer);
+}
+function undo() {
+  commitEdit();   // bank any edit still settling, so it's the one undone
+  if (!undoStack.length) return toast('Nothing to undo', 1200);
+  const prev = undoStack.pop(), label = describeChange(prev, histCur);
+  redoStack.push(histCur); applyEditState(prev); updateUndoButtons();
+  toast(`↶ Undid ${label}`, 1400);
+}
+function redo() {
+  commitEdit();
+  if (!redoStack.length) return toast('Nothing to redo', 1200);
+  const next = redoStack.pop(), label = describeChange(histCur, next);
+  undoStack.push(histCur); applyEditState(next); updateUndoButtons();
+  toast(`↷ Redid ${label}`, 1400);
+}
+function updateUndoButtons() { $('btnUndo').disabled = !undoStack.length; $('btnRedo').disabled = !redoStack.length; }
+const fingerUp = () => { fingersDown = Math.max(0, fingersDown - 1); };
+
+// ───────────── saved edits ─────────────
+let saveTimer = null;
+function scheduleSave() {
+  noteEdit();
+  if (!state.clip || !state.key) return;
+  clearTimeout(saveTimer); saveTimer = setTimeout(doSave, 900);
+}
+function snapshot() {
+  const a = state.analysis;
+  let ana = null;
+  if (a) {
+    const C = new Float64Array(a.C.length * 4);
+    a.C.forEach((m, i) => C.set(m, 4 * i));
+    ana = { C, ok: a.ok, sharp: a.sharp, inliers: a.inliers, w: a.w, h: a.h };
+  }
+  const st = state.stab;
+  return {
+    v: 1, savedAt: Date.now(), name: state.clip.name,
+    segments: state.segments.map(x => ({ start: x.start, end: x.end, speed: x.speed, look: x.look ? cloneLook(x.look) : undefined })),
+    frame: { ...state.frame }, look: cloneLook(state.look), speed: state.speed,
+    stab: { on: st.on, level: st.level, maxCrop: st.maxCrop, rotation: st.rotation, zoom: st.zoom, roi: st.roi, roiMode: st.roiMode },
+    sound: { ...state.sound },
+    analysis: ana,
+  };
+}
+async function doSave() {
+  if (!state.clip || !state.key || state.analysing) { if (state.analysing) scheduleSave(); return; }
+  try {
+    await saveProject(state.key, snapshot());
+    $('saveState').textContent = `✓ Saved on this phone at ${new Date().toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}. Open the same clip again to carry on.`;
+  } catch (e) { $('saveState').textContent = `Couldn't save on this phone (${e.message}). Your edit still exports fine.`; }
+}
+function applyProject(p) {
+  const D = state.clip.duration;
+  const segs = (p.segments || []).filter(x => x.end > x.start && x.start < D).map(x => ({ ...x, end: Math.min(x.end, D) }));
+  if (segs.length) state.segments = segs;
+  for (const x of state.segments) { if (x.speed == null) delete x.speed; if (!x.look) delete x.look; else x.look = normLook(x.look); }
+  if (p.frame) state.frame = { ...state.frame, ...p.frame };
+  if (p.look) state.look = normLook(p.look);
+  if (typeof p.speed === 'number') state.speed = p.speed;
+  if (p.stab) Object.assign(state.stab, p.stab);
+  if (p.sound) state.sound = { ...SOUND_DEFAULTS, ...p.sound };
+  const a = p.analysis;
+  if (a && a.C && a.C.length === state.clip.times.length * 4) {
+    const C = []; for (let i = 0; i < a.C.length; i += 4) C.push([a.C[i], a.C[i + 1], a.C[i + 2], a.C[i + 3]]);
+    state.analysis = { C, ok: a.ok, sharp: a.sharp, inliers: a.inliers, w: a.w, h: a.h };
+  } else if (state.stab.on) state.stab.on = false;   // measurement missing: switch on again to re-measure
+}
+
+// ───────────── my looks ─────────────
+function renderMyLooks() {
+  const box = $('myLooks'); box.innerHTML = '';
+  for (const [n, item] of savedLooks().entries()) {
+    const b = document.createElement('button'); b.className = 'pill-btn'; b.textContent = item.name;
+    let held = false, timer = null;
+    b.onpointerdown = () => { held = false; timer = setTimeout(() => {
+      held = true; const list = savedLooks(); list.splice(n, 1); setSavedLooks(list); renderMyLooks(); toast(`Deleted "${item.name}"`, 1800);
+    }, 650); };
+    b.onpointerup = b.onpointerleave = b.onpointercancel = () => clearTimeout(timer);
+    b.onclick = () => {
+      if (held) return;
+      setEditableLook(normLook(item.look)); lookChanged();
+      toast(`Applied "${item.name}"${partMode() ? ' to this part' : ''}`, 1500);
+    };
+    box.appendChild(b);
+  }
+  const add = document.createElement('button'); add.className = 'pill-btn'; add.textContent = '＋ Save current look';
+  add.onclick = () => { $('saveLookRow').style.display = 'flex'; $('lookName').value = ''; $('lookName').focus(); };
+  box.appendChild(add);
+}
+
+export function initHistory() {
+  $('btnUndo').onclick = undo;   $('btnRedo').onclick = redo;
+  window.addEventListener('pointerdown', () => { fingersDown++; }, true);
+  window.addEventListener('pointerup', fingerUp, true);   window.addEventListener('pointercancel', fingerUp, true);
+  window.addEventListener('blur', () => { fingersDown = 0; });
+  window.addEventListener('keydown', e => {
+    if (!(e.ctrlKey || e.metaKey) || e.target.tagName === 'INPUT' && e.target.type === 'text') return;
+    const k = e.key.toLowerCase();
+    if (k === 'z' && !e.shiftKey) { e.preventDefault(); undo(); }
+    else if (k === 'y' || (k === 'z' && e.shiftKey)) { e.preventDefault(); redo(); }
+  });
+  $('btnStartOver').onclick = async () => {
+    if (!state.clip) return;
+    pause();
+    try { await deleteProject(state.key); } catch (e) { /* nothing saved */ }
+    state.segments = [{ start: 0, end: state.clip.duration }]; state.sel = 0; clearUndo();
+    state.frame = { aspect: 'native', rot: 0, quarter: 0, zoom: 1, panX: 0, panY: 0 };
+    state.look = defaultLook(); state.speed = 1; state.stab.on = false; state.stab.roi = null; state.stab.roiMode = 'all';
+    state.sound = { ...state.sound, on: false, teachAt: null, bangs: state.sound.bangs === 'teach' ? 'auto' : state.sound.bangs };
+    renderSegments(); syncControls(); updateStabChip(); invalidate(); renderSound(); refreshSound();
+    toast('Started over. The shake measurement is kept, so switching Stabilise on is instant.', 3500);
+  };
+  $('btnSaveLookGo').onclick = () => {
+    const name = $('lookName').value.trim() || `Look ${savedLooks().length + 1}`;
+    const list = savedLooks().filter(x => x.name !== name);
+    list.push({ name, look: { ...cloneLook(effLook()), off: false } }); setSavedLooks(list);
+    $('saveLookRow').style.display = 'none'; renderMyLooks();
+    toast(`Saved "${name}". Tap it on any clip to use it`, 2200);
+  };
+  $('lookName').addEventListener('keydown', e => { if (e.key === 'Enter') $('btnSaveLookGo').click(); });
+  renderMyLooks();
+}
+
+export { applyProject, resetHistory, scheduleSave };
