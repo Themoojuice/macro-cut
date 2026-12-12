@@ -1,4 +1,5 @@
-"""Preview survives the phone taking the video decoder away. Usage: stall.py clip.mp4
+"""Preview survives the phone taking the video decoder away. Usage: stall.py clip.mp4 (at least ~8 s long: playback has to
+still be running 7 s in, or check 1 fails on any code)
 1. decoder vanishes mid-playback -> playback resumes from the same spot by itself
 2. play then immediately pause -> no bogus 'Playback blocked' message
 3. decoder vanishes while paused -> pressing play brings it back"""

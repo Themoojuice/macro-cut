@@ -20,7 +20,7 @@ async def main():
         await pg.wait_for_function('document.getElementById("btnShotsSaveAll").style.display !== "none" || document.getElementById("shotsMsg").textContent.startsWith("Couldn")', timeout=3600000)
         print('shots:', await pg.inner_text('#shotsMsg'), flush=True)
         await pg.screenshot(path=OUT + '_shots.png')
-        async with pg.expect_download() as dl: await pg.click('.shot button')
+        async with pg.expect_download() as dl: await pg.click('.shot .shot-btns button:has-text("Save")')   # (first button is 📚 Stack since stacked stills)
         path = OUT + '_shot.png'; await (await dl.value).save_as(path)
         im = cv2.imread(path); print('saved still', im.shape)
         print('errors', errs); await b.close()
