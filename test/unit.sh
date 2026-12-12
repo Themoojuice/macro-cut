@@ -9,5 +9,5 @@ D=${1:-/tmp/macrocut-unit}; mkdir -p "$D"
 echo "== core";  node test/core.test.mjs "$D/hard"
 echo "== misc";  node test/misc.test.mjs "$D/synth"
 echo "== flow";  node test/flow.test.mjs "$D/hard"
-for t in focus look parts sound; do echo "== $t"; node test/$t.test.mjs; done
+for t in focus look parts sound stopwatch; do echo "== $t"; node test/$t.test.mjs; done
 echo "ALL UNIT TESTS PASSED"

@@ -5,6 +5,7 @@ import { decodeAudio } from './soundctl.js';
 import { Downscaler, Renderer, yieldNow } from './gpu.js';
 import { MotionTracker, frameSharpness, frameAt, fillGaps, denseFlow, buildPyramid, globalShift, chainField, grainSigma } from './core.js';
 import { FocusBuild } from './focus.js';
+import { Stopwatch } from './stopwatch.js';
 
 export function frameInfo(clip, f) {
   const odd = (clip.rotation / 90) & 1;
@@ -153,9 +154,12 @@ const AVC = ['avc1.640034', 'avc1.640033', 'avc1.640032', 'avc1.64002A', 'avc1.6
 const VP9 = ['vp09.00.51.08', 'vp09.00.41.08', 'vp09.00.10.08'];
 // The phone's video chip first: a software encoder is many times slower at 4K. Only if no H.264/VP9 setting works in
 // hardware do we let the browser fall back to software (still H.264 first).
-async function pickEncoder(w, h, fps, bitrate) {
-  const tryCfg = async (codec, hw) => {
+// bitrateMode 'constant' (strict size control) is tried first on each kind of encoder when asked for; the phone's
+// usual 'variable' mode overshoots the size it is given (4K60: ~100 Mbps for 80 asked).
+async function pickEncoder(w, h, fps, bitrate, bitrateMode = null) {
+  const tryCfg = async (codec, hw, mode) => {
     const cfg = { codec, width: w, height: h, bitrate, framerate: fps, latencyMode: 'quality' };
+    if (mode) cfg.bitrateMode = mode;
     if (codec.startsWith('avc')) cfg.avc = { format: 'avc' };
     if (hw) cfg.hardwareAcceleration = 'prefer-hardware';
     try { if ((await VideoEncoder.isConfigSupported(cfg)).supported) { delete cfg.hardwareAcceleration; return cfg; } } catch (e) { /* next */ }
@@ -164,10 +168,32 @@ async function pickEncoder(w, h, fps, bitrate) {
   // (configured without the hint: the browser still picks the hardware it just confirmed, and can fall back to
   // software instead of failing if the chip is taken away mid-export)
   for (const hw of [true, false]) {
-    for (const codec of AVC) { const cfg = await tryCfg(codec, hw); if (cfg) return { cfg, mux: 'avc', hw }; }
-    for (const codec of VP9) { const cfg = await tryCfg(codec, hw); if (cfg) return { cfg, mux: 'vp9', hw }; }
+    for (const mode of bitrateMode && bitrateMode !== 'variable' ? [bitrateMode, null] : [null]) {
+      for (const codec of AVC) { const cfg = await tryCfg(codec, hw, mode); if (cfg) return { cfg, mux: 'avc', hw, bitrateMode: mode || 'variable' }; }
+      for (const codec of VP9) { const cfg = await tryCfg(codec, hw, mode); if (cfg) return { cfg, mux: 'vp9', hw, bitrateMode: mode || 'variable' }; }
+    }
   }
   throw new Error(`No video encoder available for ${w}×${h}. Try a lower export resolution.`);
+}
+
+// What this phone's encoders could do for a w×h @ fps export (for the speed report; nothing is encoded):
+// hardware HEVC (H.265, smaller files), strict size control on the H.264 hardware encoder, AAC sound.
+export async function probeCaps(w, h, fps) {
+  const ok = async (Enc, cfg) => { try { return !!(await Enc.isConfigSupported(cfg)).supported; } catch (e) { return false; } };
+  const base = { width: w, height: h, framerate: fps, bitrate: 40e6, latencyMode: 'quality' };
+  const out = { hevc: 'no', hevcCodec: null, strictSize: false, aac: false, opus: false };
+  // Main profile; level 5.1 covers 4K60, then higher/lower levels
+  search: for (const hw of ['prefer-hardware', 'prefer-software']) {
+    for (const codec of ['hvc1.1.6.L153.B0', 'hvc1.1.6.L156.B0', 'hvc1.1.6.L183.B0', 'hvc1.1.6.L150.B0', 'hvc1.1.6.L123.B0']) {
+      if (await ok(VideoEncoder, { ...base, codec, hardwareAcceleration: hw })) { out.hevc = hw === 'prefer-hardware' ? 'hw' : 'sw'; out.hevcCodec = codec; break search; }
+    }
+  }
+  for (const codec of AVC) if (await ok(VideoEncoder, { ...base, codec, avc: { format: 'avc' }, hardwareAcceleration: 'prefer-hardware', bitrateMode: 'constant' })) { out.strictSize = true; break; }
+  if (typeof AudioEncoder !== 'undefined') {
+    out.aac = await ok(AudioEncoder, { codec: 'mp4a.40.2', sampleRate: 48000, numberOfChannels: 2, bitrate: 192000 });
+    out.opus = await ok(AudioEncoder, { codec: 'opus', sampleRate: 48000, numberOfChannels: 2, bitrate: 160000 });
+  }
+  return out;
 }
 
 // The MP4 as it is written. The first few hundred KB (file header + room reserved for the index, so the finished
@@ -294,13 +320,23 @@ export async function encodeSound(snd, segments, speed = 1) {
  *   (a few frames in flight) → hardware encoder → MP4 written as it goes.
  */
 export async function exportClip(clip, plan, opts = {}) {
-  try { return await exportOnce(clip, plan, opts, null); }
+  // the page frozen for 50 ms or more at a time (garbage collection, big copies, other work on the page)
+  const long = { n: 0, ms: 0 };
+  let obs = null;
+  try {
+    if (typeof PerformanceObserver !== 'undefined' && (PerformanceObserver.supportedEntryTypes || []).includes('longtask')) {
+      obs = new PerformanceObserver(l => { for (const e of l.getEntries()) { long.n++; long.ms += e.duration; } });
+      obs.observe({ type: 'longtask' });
+    }
+  } catch (e) { obs = null; }
+  const withLong = r => { if (r && r.timing && r.timing.clock) Object.assign(r.timing.clock.side, { longTasks: long.n, longTaskMs: long.ms }); return r; };
+  try { return withLong(await exportOnce(clip, plan, opts, null)); }
   catch (e) {
     // The GPU → encoder route is new; if a phone's encoder rejects its frames, render again the old way.
     if (!e || !e.retryCanvas) throw e;
     console.warn('export: GPU frame route failed at the start, using the canvas route instead', e);
-    return exportOnce(clip, plan, opts, 'canvas');
-  }
+    return withLong(await exportOnce(clip, plan, opts, 'canvas'));
+  } finally { if (obs) obs.disconnect(); }
 }
 
 async function exportOnce(clip, plan, { onProgress = () => {}, signal } = {}, route = null) {
@@ -314,9 +350,12 @@ async function exportOnce(clip, plan, { onProgress = () => {}, signal } = {}, ro
   }
   const betweens = k => { const b = byFrame.get(k); return b && b.between.length ? b.between : null; };
   const bitrate = Math.min(80e6, Math.max(6e6, Math.round(outW * outH * fps * 0.22)));
-  const enc = await pickEncoder(outW, outH, fps, bitrate);
+  const enc = await pickEncoder(outW, outH, fps, bitrate, plan.bitrateMode);
   const tStart = activeNow();
   const T = { upload: 0, render: 0, outWait: 0, encWait: 0, flowWait: 0, srcWait: 0, aheadWait: 0, analysis: 0 };
+  // SW: every moment of the export in exactly one bucket (they add up to the total); T: the older overlapping timers
+  const SW = new Stopwatch(activeNow);
+  SW.to('sound');
 
   // ── sound: read (or clean and encode) up front, it's small, so it can be written alongside the video as it goes ──
   const A = clip.audio;
@@ -360,6 +399,7 @@ async function exportOnce(clip, plan, { onProgress = () => {}, signal } = {}, ro
       i = j;
     }
   }
+  SW.to('setup');
   const lookFor = typeof plan.look === 'function' ? plan.look : () => plan.look;
   const sink = new MP4Sink();
   const muxer = new Mp4Muxer.Muxer({
@@ -402,7 +442,7 @@ async function exportOnce(clip, plan, { onProgress = () => {}, signal } = {}, ro
           encPoke(); return;
         }
         encOut++;
-        muxer.addVideoChunk(chunk, meta); addAudioUpTo(chunk.timestamp);
+        SW.sync('mux', () => { muxer.addVideoChunk(chunk, meta); addAudioUpTo(chunk.timestamp); });
       },
       error: e => { if (encoder !== mine) return; encErr = e; encPoke(); },
     });
@@ -423,15 +463,17 @@ async function exportOnce(clip, plan, { onProgress = () => {}, signal } = {}, ro
   const ENCQ = 5;   // frames waiting inside the encoder: enough to keep it busy, not so many they pile up in memory
   const encodeFrame = async (vf, key) => {
     if (canReopen()) await reopenEncoder();
-    const w0 = activeNow();
+    const w0 = activeNow(), was = SW.to('encodeWait');
     while (encoder.encodeQueueSize > ENCQ && !encErr) {
-      if (activeNow() - w0 > 20000) { vf.close(); throw new Error('The video encoder stopped responding'); }
+      if (activeNow() - w0 > 20000) { vf.close(); SW.to(was); throw new Error('The video encoder stopped responding'); }
       await new Promise(r => { encWake = r; setTimeout(r, 50); });
     }
+    SW.to(was);
     T.encWait += activeNow() - w0;
     if (canReopen()) await reopenEncoder();
     if (encErr) { vf.close(); throw encErr; }
-    encoder.encode(vf, { keyFrame: key || encFresh }); encFresh = false; vf.close(); encoded++;
+    SW.sync('encode', () => { encoder.encode(vf, { keyFrame: key || encFresh }); encFresh = false; vf.close(); });
+    encoded++;
   };
   // A graphics chip reset (phones do this to pages off screen) leaves nothing to read back: stop rather than
   // write blank frames into the video.
@@ -445,7 +487,7 @@ async function exportOnce(clip, plan, { onProgress = () => {}, signal } = {}, ro
   // canvas route (the browser converts and reads back each frame itself, waiting for the GPU) is the fallback. ──
   let yuvOut = false;
   try {
-    const mode = route || (() => { try { return localStorage.getItem('macrocut.out'); } catch (e) { return null; } })();
+    const mode = route || plan.route || (() => { try { return localStorage.getItem('macrocut.out'); } catch (e) { return null; } })();
     if (mode !== 'canvas') { new VideoFrame(new Uint8Array(16 * 16 * 3 / 2), { format: 'I420', codedWidth: 16, codedHeight: 16, timestamp: 0 }).close(); yuvOut = true; }
   } catch (e) { yuvOut = false; }
   const Y = yuvOut ? R.useYuvOutput(true) : null;
@@ -460,20 +502,20 @@ async function exportOnce(clip, plan, { onProgress = () => {}, signal } = {}, ro
   };
   const finishOldest = async () => {
     const s = inflight.shift();
-    const w0 = activeNow(); await R.waitFence(s.fence); s.fence = null; T.outWait += activeNow() - w0;
+    const w0 = activeNow(); await SW.wait('gpuWait', R.waitFence(s.fence)); s.fence = null; T.outWait += activeNow() - w0;
     if (R.gl.isContextLost()) throw gpuLost();
-    R.collect(s.pb, s.buf);
-    try { await encodeFrame(new VideoFrame(s.buf, { ...yuvInit, timestamp: s.ts }), s.key); }
+    SW.sync('readback', () => R.collect(s.pb, s.buf));
+    try { await encodeFrame(SW.sync('wrap', () => new VideoFrame(s.buf, { ...yuvInit, timestamp: s.ts })), s.key); }
     catch (e) { if (e && typeof e === 'object') e.fromYuv = true; throw e; }
   };
   const emit = async ts => {
     if (!encoder) openEncoder();
     const key = emitted % keyEvery === 0; emitted++;
     if (R.gl.isContextLost()) throw gpuLost();
-    if (!Y) { await encodeFrame(new VideoFrame(canvas, { timestamp: ts, duration: Math.round(1e6 / fps) }), key); return; }
+    if (!Y) { await encodeFrame(SW.sync('canvasFrame', () => new VideoFrame(canvas, { timestamp: ts, duration: Math.round(1e6 / fps) })), key); return; }
     if (inflight.length >= OUTQ) await finishOldest();
     const s = slots[slotI]; slotI = (slotI + 1) % OUTQ;
-    s.fence = R.readYuvAsync(s.pb); s.ts = ts; s.key = key;
+    s.fence = SW.sync('convert', () => R.readYuvAsync(s.pb)); s.ts = ts; s.key = key;
     inflight.push(s);
     while (inflight.length && R.fenceDone(inflight[0].fence)) await finishOldest();
   };
@@ -498,18 +540,24 @@ async function exportOnce(clip, plan, { onProgress = () => {}, signal } = {}, ro
   clip.times.forEach((t, i) => tsIndex.set(Math.round(t * 1e6), i));
   let last = performance.now(), salvaged = null;
   const progress = () => (dry ? 0.45 * readCount / Math.max(1, usedFrames.size) : (twoPass ? 0.45 : 0) + (twoPass ? 0.55 : 1) * emitted / ticks.length);
-  const maybeProgress = async () => { if (performance.now() - last > 150) { last = performance.now(); onProgress(progress()); await yieldNow(); } };
+  // main: called by the main line (its wait is timed as 'page'); callbacks just yield
+  const maybeProgress = async (main = false) => {
+    if (performance.now() - last > 150) {
+      last = performance.now(); SW.sync('page', () => onProgress(progress()));
+      await (main ? SW.wait('page', yieldNow()) : yieldNow());
+    }
+  };
   // draw one output frame and encode it (nothing on the first, "dry" pass of focus build-up)
-  const show = async (m, look, opts, ts) => { if (dry) return; const r0 = activeNow(); R.render(m, look, opts); T.render += activeNow() - r0; await emit(ts); };
+  const show = async (m, look, opts, ts) => { if (dry) return; const r0 = activeNow(); SW.sync('draw', () => R.render(m, look, opts)); T.render += activeNow() - r0; await emit(ts); };
   // focus build-up: add a frame to the canvas. On the dry pass nothing else paces the GPU (no frame is encoded), so
   // keep at most two frames of focus work queued: otherwise decoding races ahead and queues minutes of GPU work.
   const dryFences = [];
   const focusStep = async (k, tex, info) => {
-    if (!(fb && fb.step(k, tex, info))) return;
+    if (!(fb && SW.sync('draw', () => fb.step(k, tex, info)))) return;
     readCount++;
-    if (dry) { dryFences.push(R.gl.fenceSync(R.gl.SYNC_GPU_COMMANDS_COMPLETE, 0)); R.gl.flush(); if (dryFences.length > 2) await R.waitFence(dryFences.shift()); }
+    if (dry) { dryFences.push(R.gl.fenceSync(R.gl.SYNC_GPU_COMMANDS_COMPLETE, 0)); R.gl.flush(); if (dryFences.length > 2) await SW.wait('gpuWait', R.waitFence(dryFences.shift())); }
   };
-  const focusGrain = f => { if (fb && !fb.grainSet) { try { fb.setGrain(grainOfFrame(f)); } catch (e) { fb.grainSet = true; } } };
+  const focusGrain = f => { if (fb && !fb.grainSet) { try { fb.setGrain(SW.sync('grain', () => grainOfFrame(f))); } catch (e) { fb.grainSet = true; } } };
   const Mi = i => plan.M.subarray(4 * i, 4 * i + 4);
   const lerpM = (a, b, u) => [a[0] + u * (b[0] - a[0]), a[1] + u * (b[1] - a[1]), a[2] + u * (b[2] - a[2]), a[3] + u * (b[3] - a[3])];
   // In-between frames and Extra clean need a small greyscale copy of each frame to measure motion.
@@ -520,12 +568,12 @@ async function exportOnce(clip, plan, { onProgress = () => {}, signal } = {}, ro
   const lumaOf = (tex, info, hasMips) => {
     const a0 = activeNow();
     const pb = lumPool.pop() || R.makePackBuffer(aw * ah * 4);
-    const f = R.analysisAsync(tex, info, aw, ah, pb, hasMips);
+    const f = SW.sync('motionPrep', () => R.analysisAsync(tex, info, aw, ah, pb, hasMips));
     T.analysis += activeNow() - a0;
-    return (async () => { await R.waitFence(f); const out = new Uint8Array(aw * ah * 4); R.collect(pb, out); lumPool.push(pb); return out.buffer; })();
+    return (async () => { await R.waitFence(f); const out = new Uint8Array(aw * ah * 4); SW.sync('motionPrep', () => R.collect(pb, out)); lumPool.push(pb); return out.buffer; })();
   };
   const normFlow = (gw, gh, x, y) => { const d = new Float32Array(gw * gh * 2); for (let k = 0; k < gw * gh; k++) { d[2 * k] = x[k] / ah; d[2 * k + 1] = y[k] / ah; } return d; };
-  const awaitFlow = async p => { const w0 = activeNow(); try { return await p; } finally { T.flowWait += activeNow() - w0; } };
+  const awaitFlow = async p => { const w0 = activeNow(); try { return await SW.wait('motionWait', p); } finally { T.flowWait += activeNow() - w0; } };
 
   // ── Producer → consumer. The producer (decoder callback) uploads each needed frame and starts its motion
   // measurement; the consumer draws and encodes in order. The producer may run a few frames ahead, so the motion
@@ -538,8 +586,9 @@ async function exportOnce(clip, plan, { onProgress = () => {}, signal } = {}, ro
     const ctl = {
       // consumer side
       next: async () => {
-        const w0 = activeNow();
+        const w0 = activeNow(), was = SW.to('decodeWait');
         while (!queue.length && !ended && !(signal && signal.aborted)) await new Promise(r => { wakeC = r; setTimeout(r, 250); });
+        SW.to(was);
         T.srcWait += activeNow() - w0;
         return queue.length && !(signal && signal.aborted) ? queue.shift() : null;
       },
@@ -557,7 +606,7 @@ async function exportOnce(clip, plan, { onProgress = () => {}, signal } = {}, ro
     const consumer = consume(ctl).catch(e => { cErr = e; pokeP(); });
     let pErr = null;
     try {
-      const r = await decodeRange(clip, { fromUs, toUs, signal, onFrame: f => { if (cErr) { f.close(); throw cErr; } return produce(f, ctl); } });
+      const r = await decodeRange(clip, { fromUs, toUs, signal, clock: SW, onFrame: f => { if (cErr) { f.close(); throw cErr; } return produce(f, ctl); } });
       if (r) decRebuilt += r.rebuilt;
     } catch (e) { pErr = e; }
     ended = true; pokeC();
@@ -578,8 +627,7 @@ async function exportOnce(clip, plan, { onProgress = () => {}, signal } = {}, ro
       const mip = Math.hypot(m[0], m[1]) * info.dispH / outH > 1.25;
       const u0 = activeNow();
       const tex = texPool.pop() || R.makeTex();
-      R.uploadTex(tex, f);
-      if (mip) R.mipTex(tex);
+      SW.sync('upload', () => { R.uploadTex(tex, f); if (mip) R.mipTex(tex); });
       T.upload += activeNow() - u0;
       focusGrain(f);
       const needLum = motion && !dry && (betweens(k) || betweens(k - 1));
@@ -605,7 +653,7 @@ async function exportOnce(clip, plan, { onProgress = () => {}, signal } = {}, ro
           if (!F) { if (!dry) await holdFrames(prev, pb); }
           else {
             R.useSrc(prev.tex, prev.info, prev.mip); R.useSrcB(e.tex);
-            R.setFlow(F.gw, F.gh, normFlow(F.gw, F.gh, F.fx, F.fy));
+            SW.sync('draw', () => R.setFlow(F.gw, F.gh, normFlow(F.gw, F.gh, F.fx, F.fy)));
             const iA = prev.k, mA = Mi(iA), mB = Mi(iA + 1), tA = clip.times[iA], tB = clip.times[iA + 1];
             for (const [ts, u] of pb) await show(lerpM(mA, mB, u), lookFor(tA + u * (tB - tA)), { pxScale: 1, interp: u, focus: fo(iA, u, iA + 1) }, ts);
           }
@@ -616,7 +664,7 @@ async function exportOnce(clip, plan, { onProgress = () => {}, signal } = {}, ro
         const outs = byFrame.get(e.k);
         if (outs) for (const ts of outs.whole) await show(Mi(e.k), lookFor(clip.times[e.k]), { pxScale: 1, focus: fo(e.k) }, ts);
         prev = e;
-        await maybeProgress();
+        await maybeProgress(true);
       }
       // last frame still owes in-between frames (end of range): hold it
       if (prev && betweens(prev.k) && !(signal && signal.aborted)) await holdFrames(prev, betweens(prev.k));
@@ -657,10 +705,10 @@ async function exportOnce(clip, plan, { onProgress = () => {}, signal } = {}, ro
       await ctl.room();
       const info = frameInfo(clip, f), m = Mi(k);
       const mip = Math.hypot(m[0], m[1]) * info.dispH / outH > 1.25;
-      if (grainChecks === 0 || (k % 30 === 0 && grainChecks < 20)) measureGrain(f);
+      if (grainChecks === 0 || (k % 30 === 0 && grainChecks < 20)) SW.sync('grain', () => measureGrain(f));
       const u0 = activeNow();
       const tex = texPool.pop() || R.makeTex();
-      R.uploadTex(tex, f);
+      SW.sync('upload', () => R.uploadTex(tex, f));
       T.upload += activeNow() - u0;
       const lum = lumaOf(tex, info, false);
       f.close();
@@ -682,7 +730,7 @@ async function exportOnce(clip, plan, { onProgress = () => {}, signal } = {}, ro
       let flip = 0, lastK = -2, prevC = null, Hcur = H;
       const fwOf = async c => { const e = raw.get(c + 1); return e && e.flowPrev ? (await awaitFlow(e.flowPrev)).fw : null; };   // c → c+1
       const bwOf = async c => { const e = raw.get(c); return e && e.flowPrev && raw.has(c - 1) ? (await awaitFlow(e.flowPrev)).bw : null; };   // c → c−1
-      const flowTex = F => { const t = flowPool.pop() || R.makeTex(); R.setFlowTex(t, F.gw, F.gh, normFlow(F.gw, F.gh, F.x, F.y)); return t; };
+      const flowTex = F => { const t = flowPool.pop() || R.makeTex(); SW.sync('draw', () => R.setFlowTex(t, F.gw, F.gh, normFlow(F.gw, F.gh, F.x, F.y))); return t; };
       const holdPrev = async () => {
         const pb = prevC && betweens(prevC.c);
         if (pb && !prevC.betweenDone) {
@@ -696,7 +744,7 @@ async function exportOnce(clip, plan, { onProgress = () => {}, signal } = {}, ro
         const F = pb && prevC.c === c - 1 ? await fwOf(c - 1) : null;
         if (F) {
           R.useSrc(prevC.tex, prevC.info, prevC.mip); R.useSrcB(tex);
-          R.setFlow(F.gw, F.gh, normFlow(F.gw, F.gh, F.x, F.y));
+          SW.sync('draw', () => R.setFlow(F.gw, F.gh, normFlow(F.gw, F.gh, F.x, F.y)));
           const mA = Mi(c - 1), mB = Mi(c), tA = clip.times[c - 1], tB = clip.times[c];
           for (const [ts, u] of pb) await show(lerpM(mA, mB, u), lookFor(tA + u * (tB - tA)), { pxScale: 1, interp: u, focus: fo(c - 1, u, c) }, ts);
           prevC.betweenDone = true;
@@ -725,7 +773,7 @@ async function exportOnce(clip, plan, { onProgress = () => {}, signal } = {}, ro
         if (bwc && bw1) add(c - 2, chainField(bwc, bw1));
         if (!targets.length) for (let k = 0; k < 2; k++) targets.push(R.makeTarget(C.info.texW, C.info.texH));
         const tgt = targets[flip]; flip ^= 1;
-        R.denoise(C.tex, neigh, C.info, tgt, Hcur, C.mip);
+        SW.sync('draw', () => R.denoise(C.tex, neigh, C.info, tgt, Hcur, C.mip));
         flowPool.push(...used);
         await ready(c, tgt.t, C);
       };
@@ -738,7 +786,7 @@ async function exportOnce(clip, plan, { onProgress = () => {}, signal } = {}, ro
         raw.set(k, e);
         await finalize(k - D);
         evict(k - 2 * D);
-        await maybeProgress();
+        await maybeProgress(true);
       }
       if (!(signal && signal.aborted)) { await flushAll(); await holdPrev(); }
       evict(Infinity);
@@ -754,6 +802,7 @@ async function exportOnce(clip, plan, { onProgress = () => {}, signal } = {}, ro
   };
 
   const runPass = () => (plan.denoise ? runDenoised() : runPlain());
+  SW.to('other');
   try {
     if (twoPass) {
       // "sharp from the start": pass 1 builds each pose's canvas; pass 2 starts every pose from it
@@ -775,6 +824,7 @@ async function exportOnce(clip, plan, { onProgress = () => {}, signal } = {}, ro
       throw e;
     }
   }
+  SW.to('other');
   const nWorkers = motion ? motion.workers.length : 0;
   if (motion) motion.close();
   const focusInfo = fb ? { mode: fb.mode, frames: readCount, canvas: `${fb.geo.AW}×${fb.geo.AH}` } : null;
@@ -783,19 +833,22 @@ async function exportOnce(clip, plan, { onProgress = () => {}, signal } = {}, ro
   if (signal && signal.aborted) { closeEncoder(); return null; }
   if (!encoder) throw new Error('Nothing was rendered: the clip could not be read.');
   const f0 = activeNow();
+  SW.to('flush');
   // taken back after its last frame was written: there's nothing left for it to finish
   const allOut = () => encErr && reclaimed(encErr) && !encErr.mismatch && encOut === encoded;
   if (!allOut()) { try { await encoder.flush(); } catch (e) { if (!encErr) encErr = e; } }
   T.encWait += activeNow() - f0;
   if (encErr && !allOut()) throw encErr;
+  SW.to('finish');
   closeEncoder();
   addAudioUpTo(Infinity);
   muxer.finalize();
-  onProgress(1);
-  const total = activeNow() - tStart;
-  const timing = { total, ...T, outMode: Y ? 'yuv' : 'canvas', encoderHw: enc.hw, workers: nWorkers };
-  console.info('MacroCut timing ' + JSON.stringify(Object.fromEntries(Object.entries(timing).map(([k, v]) => [k, typeof v === 'number' ? Math.round(v) : v]))));
-  return { blob: sink.blob('video/mp4'), codec: enc.cfg.codec, hardware: enc.hw, frames: emitted, hasAudio: withAudio, soundCleaned: !!cleanEnc && cleaned, slowSilent, soundCodec: cleanEnc ? cleanEnc.mux : withAudio ? 'aac' : null, soundNote, duration, interpolated: interpCount, cleaned: !!plan.denoise, focus: focusInfo,
+  const blob = sink.blob('video/mp4');
+  SW.sync('page', () => onProgress(1));
+  const total = activeNow() - tStart, clock = SW.read();
+  const timing = { total, ...T, outMode: Y ? 'yuv' : 'canvas', encoderHw: enc.hw, workers: nWorkers, clock };
+  console.info('MacroCut timing ' + JSON.stringify({ total: Math.round(clock.total), ms: Object.fromEntries(Object.entries(clock.ms).map(([k, v]) => [k, Math.round(v)])), side: clock.side, outMode: timing.outMode, encoderHw: enc.hw }));
+  return { blob, codec: enc.cfg.codec, hardware: enc.hw, bitrate, bitrateMode: enc.bitrateMode, route: Y ? 'gpu' : 'canvas', frames: emitted, hasAudio: withAudio, soundCleaned: !!cleanEnc && cleaned, slowSilent, soundCodec: cleanEnc ? cleanEnc.mux : withAudio ? 'aac' : null, soundNote, duration, interpolated: interpCount, cleaned: !!plan.denoise, focus: focusInfo,
     shortBy: salvaged ? Math.max(0, (ticks.length - emitted) / fps) : 0,
     rebuilt: { decoder: decRebuilt, encoder: encRebuilt },
     timing };

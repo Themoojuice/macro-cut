@@ -2,7 +2,8 @@ import { openClip, decodeRange, withTimeout } from './media.js';
 import { Renderer } from './gpu.js';
 import { KEYS, LIMITS, PRESETS, baseOf, defaultLook, cloneLook, normLook, resolveLook, applyAdj, oneSided, hasTweaks } from './look.js';
 import { computeStabilisation, clampPan, frameAt, suggestCuts, lookAt, speedAt, segmentAt } from './core.js';
-import { analyseClip, exportClip, frameInfo, stackStill } from './engine.js';
+import { analyseClip, exportClip, frameInfo, stackStill, probeCaps } from './engine.js';
+import { BUCKET_WORDS } from './stopwatch.js';
 import { clipKey, loadProject, saveProject, deleteProject, savedLooks, setSavedLooks, saveLastExport, loadLastExport, safeCopy } from './store.js';
 import { wasHidden, resetHidden } from './media.js';
 import { SOUND_DEFAULTS } from './sound.js';
@@ -45,6 +46,7 @@ const persist = () => { scheduleSave(); try { localStorage.setItem(STORE, prefsJ
 
 // ───────────── toast / progress ─────────────
 let toastTimer = null;
+let lastDiag = null, testShown = false;   // speed report of the last export; hidden speed test settings shown
 function toast(msg, ms = 0) {
   clearTimeout(toastTimer); const t = $('toast'); t.textContent = msg; t.style.display = 'block';
   if (ms) toastTimer = setTimeout(() => { t.style.display = 'none'; }, ms);
@@ -1290,7 +1292,8 @@ function renderExportOptions() {
   $('expAudio').disabled = !state.clip.audio;
   const total = state.segments.reduce((s, x) => s + (x.end - x.start) / (x.speed != null ? x.speed : state.speed), 0);
   const speeds = new Set(state.segments.map(x => x.speed != null ? x.speed : state.speed));
-  $('exportSummary').textContent = `${total.toFixed(1)} s · ${exportFps()} fps · ${state.analysis && state.stab.on ? `steadied (${LEVELS[state.stab.level].label})` : 'not steadied'} · ${state.exp.clean ? 'extra clean · ' : ''}${state.clip.audio && state.exp.audio ? `${state.sound.on ? 'clean sound' : 'sound'}${anySlow() ? ' (slowed parts silent)' : ''} · ` : 'no sound · '}${state.exp.focus !== 'off' ? `focus ${state.exp.focus === 'full' ? 'sharp from the start' : 'build-up'} · ` : ''}${speeds.size > 1 ? 'mixed speeds' : speedLabel([...speeds][0]) + ' speed'}${state.segments.some(x => x.look) ? ' · per-part looks' : ''}`;
+  $('exportSummary').textContent = `${total.toFixed(1)} s · ${exportFps()} fps · ${state.analysis && state.stab.on ? `steadied (${LEVELS[state.stab.level].label})` : 'not steadied'} · ${state.exp.clean ? 'extra clean · ' : ''}${state.clip.audio && state.exp.audio ? `${state.sound.on ? 'clean sound' : 'sound'}${anySlow() ? ' (slowed parts silent)' : ''} · ` : 'no sound · '}${state.exp.focus !== 'off' ? `focus ${state.exp.focus === 'full' ? 'sharp from the start' : 'build-up'} · ` : ''}${speeds.size > 1 ? 'mixed speeds' : speedLabel([...speeds][0]) + ' speed'}${state.segments.some(x => x.look) ? ' · per-part looks' : ''}${testOn() ? ' · speed test settings on' : ''}`;
+  renderTestSettings();
 }
 document.querySelectorAll('#fpsGroup .pill-btn').forEach(b => b.onclick = () => { state.exp.fps = b.dataset.fps; persist(); renderExportOptions(); });
 document.querySelectorAll('#focusGroup .pill-btn').forEach(b => b.onclick = () => { state.exp.focus = b.dataset.focus; persist(); renderExportOptions(); });
@@ -1346,6 +1349,7 @@ function setExportUI(mode) {
   $('btnSave').style.display = mode === 'done' ? '' : 'none';
   $('btnShare').style.display = mode === 'done' && navigator.canShare ? '' : 'none';
   $('btnExportCancel').textContent = mode === 'running' ? 'Cancel' : 'Close';
+  $('btnDiag').style.display = (mode === 'done' || mode === 'error') && lastDiag ? '' : 'none';
 }
 $('btnExport').onclick = () => {
   if (!state.clip) return;
@@ -1382,6 +1386,8 @@ $('btnExportGo').onclick = async () => {
   exportAbort = new AbortController();
   const t0 = performance.now();
   let shownAt = -Infinity;
+  lastDiag = null;
+  const test = { route: testRoute(), size: testSize() };
   const resume = await parkVideo();
   const awake = await keepAwake();
   try {
@@ -1392,6 +1398,7 @@ $('btnExportGo').onclick = async () => {
       segments: expSegs, speed: state.speed, fps, outW: w, outH: h,
       M: state.plan.M, look: t => lookAt(expSegs, baseLook, t), audio: state.exp.audio, sound, interp: state.smoothSlow, denoise: !!state.exp.clean,
       focus, C: focus && state.analysis ? state.analysis.C : null,
+      route: test.route === 'canvas' ? 'canvas' : undefined, bitrateMode: test.size === 'constant' ? 'constant' : undefined,
     }, {
       signal: exportAbort.signal,
       onProgress: p => {
@@ -1411,15 +1418,15 @@ $('btnExportGo').onclick = async () => {
     lastExport = { blob: res.blob, name, at: Date.now() };
     saveLastExport(lastExport).catch(e => console.warn('could not keep last export', e));
     download(res.blob, name);   // save straight away: no extra tap needed
-    const secs = (performance.now() - t0) / 1000, T = res.timing;
+    const secs = (performance.now() - t0) / 1000, C = res.timing && res.timing.clock;
     let where = '';
-    if (T && T.total > 3000) {
-      // where the time went, in words: what the drawing/encoding mostly waited for
-      const pct = v => Math.round(100 * v / T.total);
-      const parts = [['drawing (graphics chip)', T.outWait], ['the video encoder', T.encWait], ['reading the clip', T.srcWait], ['measuring motion', T.flowWait]]
-        .filter(([, v]) => pct(v) >= 5).sort((a, b) => b[1] - a[1]).map(([n, v]) => `${n} ${pct(v)}%`);
-      where = ` Speed: ${(res.frames / (T.total / 1000)).toFixed(1)} frames a second, ${res.hardware ? 'hardware' : 'software'} encoder${parts.length ? `; mostly waiting on ${parts.join(', ')}` : ''}.`;
+    if (C && C.total > 3000) {
+      // where the time went, in words: the three biggest shares (every moment of the export is in exactly one)
+      const pct = v => Math.round(100 * v / C.total);
+      const parts = Object.entries(C.ms).filter(([, v]) => pct(v) >= 5).sort((a, b) => b[1] - a[1]).slice(0, 3).map(([k, v]) => `${BUCKET_WORDS[k] || k} ${pct(v)}%`);
+      where = ` Speed: ${(res.frames / (C.total / 1000)).toFixed(1)} frames a second, ${res.hardware ? 'hardware' : 'software'} encoder${parts.length ? `; time went on ${parts.join(', ')}` : ''}.`;
     }
+    lastDiag = speedReport(res, { w, h, fps, secs, test });
     $('exportMsg').innerHTML = `<b>✓ Saved to your phone's Downloads</b> as ${name}. Done in ${secs < 90 ? `${secs.toFixed(0)} s` : `${(secs / 60).toFixed(1)} min`}: ${(res.blob.size / 1e6).toFixed(1)} MB, ${res.frames} frames, ${res.codec.startsWith('avc') ? 'H.264' : 'VP9'}${res.hasAudio ? (res.soundCleaned ? ` + cleaned sound (${res.soundCodec === 'opus' ? 'Opus' : 'AAC'})` : ' + audio') + (res.slowSilent ? ' (slowed parts silent)' : '') : ''}${res.interpolated ? `, ${res.interpolated} in-between frames created` : ''}${res.cleaned ? ', extra clean' : ''}${res.focus ? `, focus ${res.focus.mode === 'full' ? 'sharp from the start' : 'build-up'}` : ''}.${res.soundNote ? ` Note: ${res.soundNote}.` : ''}${res.shortBy ? ` The phone stopped reading the clip near the end, so it finishes ${res.shortBy < 1 ? 'a moment' : `${res.shortBy.toFixed(1)} s`} early.` : ''}${res.rebuilt && (res.rebuilt.decoder || res.rebuilt.encoder) ? ' The phone took the video hardware back partway (MacroCut was probably off screen); it picked up where it left off.' : ''} If it isn't in Downloads, tap Save again; it also stays under Export until your next video.${where}`;
     setExportUI('done');
     finishedAlert(true, `${name} is saved to Downloads.`);
@@ -1431,6 +1438,7 @@ $('btnExportGo').onclick = async () => {
       : away
       ? `Export stopped while MacroCut was off screen: ${e && e.gpuLost ? 'the phone reset the graphics chip' : `the phone took the video hardware back (${e.message || e})`}. Tap Close, then Render again and keep MacroCut on screen; the phone can lie face-down, the screen stays on by itself.`
       : 'Export failed: ' + (e.message || e);
+    lastDiag = speedReport(null, { w, h, fps, secs: (performance.now() - t0) / 1000, test, error: String((e && (e.name + ': ' + e.message)) || e) });
     setExportUI('error');
     finishedAlert(false, away ? 'Stopped while MacroCut was in the background. Open it and tap Render again.' : 'Export failed.');
   }
@@ -1439,6 +1447,79 @@ $('btnExportGo').onclick = async () => {
 };
 $('exportSheet').addEventListener('click', e => { if (e.target === $('exportSheet') && !exportAbort) $('exportSheet').classList.remove('open'); });
 $('btnSave').onclick = () => exportResult && download(exportResult.blob, exportResult.name);
+
+// ───────────── speed test settings + speed report ─────────────
+// Hidden settings for working out what limits export speed on the phone (hold the word "Export" to show them), and
+// a one-line report of an export (copied to paste back to Claude). Nothing here changes a normal export.
+function testGet(k) { try { return localStorage.getItem(k); } catch (e) { return null; } }
+function testSet(k, v) { try { if (v == null) localStorage.removeItem(k); else localStorage.setItem(k, v); } catch (e) { /* storage blocked */ } }
+function testRoute() { return testGet('macrocut.out') === 'canvas' ? 'canvas' : 'gpu'; }
+function testSize() { return testGet('macrocut.brmode') === 'constant' ? 'constant' : 'variable'; }
+function testOn() { return testRoute() !== 'gpu' || testSize() !== 'variable'; }
+function renderTestSettings() {
+  if (!$('testSettings')) return;
+  $('testSettings').style.display = testShown || testOn() ? 'flex' : 'none';
+  pills('routeGroup', 'route', testRoute()); pills('sizeGroup', 'size', testSize());
+}
+document.querySelectorAll('#routeGroup .pill-btn').forEach(b => b.onclick = () => { testSet('macrocut.out', b.dataset.route === 'canvas' ? 'canvas' : null); renderExportOptions(); });
+document.querySelectorAll('#sizeGroup .pill-btn').forEach(b => b.onclick = () => { testSet('macrocut.brmode', b.dataset.size === 'constant' ? 'constant' : null); renderExportOptions(); });
+{
+  let hold = null;
+  const title = $('exportTitle'), stop = () => { clearTimeout(hold); hold = null; };
+  title.addEventListener('pointerdown', () => { stop(); hold = setTimeout(() => { hold = null; testShown = !testShown; renderTestSettings(); if (navigator.vibrate) navigator.vibrate(15); }, 700); });
+  for (const ev of ['pointerup', 'pointerleave', 'pointercancel']) title.addEventListener(ev, stop);
+  title.addEventListener('contextmenu', e => e.preventDefault());
+}
+const round = (v, d = 1) => (v == null || !isFinite(v) ? null : Math.round(v * 10 ** d) / 10 ** d);
+// screen refresh rate (60 / 120 Hz changes how fast Chrome lets the decoder run), from a few animation frames
+const screenHz = () => new Promise(res => {
+  if (document.visibilityState === 'hidden') return res(null);
+  const ts = []; let n = 0;
+  const step = t => { ts.push(t); if (++n < 31) requestAnimationFrame(step); else { const d = ts.slice(1).map((x, i) => x - ts[i]).sort((a, b) => a - b); res(Math.round(1000 / d[d.length >> 1])); } };
+  requestAnimationFrame(step); setTimeout(() => res(null), 2000);
+});
+// One export as one line of JSON: what was made, how fast, where every moment went (shares add up to 100), what
+// this phone's encoders could do instead. Built in the background; the button waits for it.
+function speedReport(res, { w, h, fps, secs, test, error = null }) {
+  const clip = state.clip, C = res && res.timing && res.timing.clock;
+  const ver = (navigator.userAgentData && navigator.userAgentData.brands || []).find(b => /Chrome|Chromium/.test(b.brand));
+  return (async () => {
+    const [caps, hz, cache] = await Promise.all([
+      probeCaps(w, h, fps).catch(e => ({ error: String(e) })), screenHz(),
+      (self.caches ? caches.keys() : Promise.resolve([])).then(k => k.find(x => x.startsWith('macrocut-')) || null).catch(() => null)]);
+    const outSecs = res ? res.frames / fps : null;
+    const r = {
+      report: 'macrocut-speed-1', app: cache, at: new Date().toISOString(),
+      chrome: ver ? ver.version : ((navigator.userAgent.match(/Chrome\/(\d+)/) || [])[1] || null),
+      cores: navigator.hardwareConcurrency || null, memGB: navigator.deviceMemory || null, screenHz: hz,
+      clip: clip && { w: clip.dispW, h: clip.dispH, fps: round(clip.fps), codec: clip.codec, secs: round(clip.duration), mbps: round(clip.file.size * 8 / clip.duration / 1e6) },
+      asked: { w, h, fps, route: test.route, size: test.size, steadied: !!(state.analysis && state.stab.on), level: state.stab.level, clean: !!state.exp.clean, focus: state.exp.focus, inBetween: !!state.smoothSlow, sound: !!(state.exp.audio && clip && clip.audio), soundCleaned: !!(state.sound.on && state.exp.audio) },
+      wallS: round(secs),
+    };
+    if (res) {
+      Object.assign(r, {
+        out: { frames: res.frames, secs: round(outSecs, 2), codec: res.codec, hw: res.hardware, route: res.route, size: res.bitrateMode, targetMbps: round(res.bitrate / 1e6), mbps: round(res.blob.size * 8 / outSecs / 1e6), MB: round(res.blob.size / 1e6), sound: !res.hasAudio ? 'none' : res.soundCodec === 'opus' ? 'opus' : res.soundCleaned || res.slowSilent ? 'aac' : 'copied', rebuilt: res.rebuilt },
+        fps: C ? round(res.frames / (C.total / 1000)) : null,
+        pct: C ? Object.fromEntries(Object.entries(C.ms).sort((a, b) => b[1] - a[1]).map(([k, v]) => [k, round(100 * v / C.total)])) : null,
+        ms: C ? Object.fromEntries(Object.entries(C.ms).map(([k, v]) => [k, Math.round(v)])) : null,
+        side: C ? Object.fromEntries(Object.entries(C.side).map(([k, v]) => [k, round(v)])) : null,
+      });
+    }
+    r.caps = caps;
+    if (error) r.error = error;
+    return r;
+  })();
+}
+$('btnDiag').onclick = async () => {
+  if (!lastDiag) return;
+  const text = JSON.stringify(await lastDiag);
+  try { await navigator.clipboard.writeText(text); toast('Speed report copied: paste it to Claude', 2500); }
+  catch (e) {   // no clipboard: show it to copy by hand
+    let ta = $('diagText');
+    if (!ta) { ta = Object.assign(document.createElement('textarea'), { id: 'diagText', readOnly: true }); ta.style.cssText = 'width:100%;height:90px;font-size:11px'; $('btnDiag').after(ta); }
+    ta.value = text; ta.focus(); ta.select(); toast('Copy the text in the box', 3000);
+  }
+};
 $('btnShare').onclick = () => exportResult && shareVideo(exportResult.blob, exportResult.name);
 
 // ───────────── undo / redo ─────────────
