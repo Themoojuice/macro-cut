@@ -1,6 +1,9 @@
 // Network-first (new commits show up immediately), falling back to cache so the app also works offline in the field.
-const CACHE = 'macrocut-v23';
-const SHELL = ['./', './index.html', './css/app.css?v=20', './js/app.js?v=20', './js/core.js', './js/gpu.js', './js/media.js', './js/engine.js', './js/track-worker.js', './js/motion-worker.js', './js/store.js', './js/look.js', './js/focus.js', './js/sound.js', './js/sound-worker.js', './js/soundctl.js',
+// Every file is checked with the server (cache: 'no-cache'), and handed to the page marked "check again next time":
+// GitHub Pages lets browsers reuse files for 10 minutes without asking (the page itself keeps them in memory across a
+// reload too), so straight after an update the page could run a new app.js with an old engine.js.
+const CACHE = 'macrocut-v24';
+const SHELL = ['./', './index.html', './css/app.css?v=21', './js/app.js?v=21', './js/core.js', './js/gpu.js', './js/media.js', './js/engine.js', './js/track-worker.js', './js/motion-worker.js', './js/store.js', './js/look.js', './js/focus.js', './js/sound.js', './js/sound-worker.js', './js/soundctl.js',
   './vendor/mp4box.all.min.js', './vendor/mp4-muxer.js', './manifest.json'];
 
 self.addEventListener('install', e => {
@@ -9,14 +12,21 @@ self.addEventListener('install', e => {
 self.addEventListener('activate', e => {
   e.waitUntil(caches.keys().then(keys => Promise.all(keys.filter(k => k !== CACHE).map(k => caches.delete(k)))).then(() => self.clients.claim()));
 });
+const checkAgain = res => {
+  if (!res || res.type === 'opaque' || !res.body) return res;
+  const h = new Headers(res.headers); h.set('Cache-Control', 'no-cache');
+  return new Response(res.body, { status: res.status, statusText: res.statusText, headers: h });
+};
 self.addEventListener('fetch', e => {
   const req = e.request;
   if (req.method !== 'GET' || new URL(req.url).origin !== self.location.origin) return;
+  // (a page load can't be copied with new options, so it is asked for again by its address)
+  const fresh = req.mode === 'navigate' ? new Request(req.url, { cache: 'no-cache', credentials: 'same-origin' }) : new Request(req, { cache: 'no-cache' });
   e.respondWith(
-    fetch(req).then(res => {
+    fetch(fresh).then(res => {
       if (res.ok) { const copy = res.clone(); caches.open(CACHE).then(c => c.put(req, copy)); }
-      return res;
-    }).catch(() => caches.match(req, { ignoreSearch: false }).then(r => r || caches.match(req, { ignoreSearch: true })))
+      return checkAgain(res);
+    }).catch(() => caches.match(req, { ignoreSearch: false }).then(r => r || caches.match(req, { ignoreSearch: true })).then(checkAgain))
   );
 });
 // Tapping the "video ready" notification brings MacroCut back to the front.
