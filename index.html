@@ -6,7 +6,7 @@
   <meta name="theme-color" content="#0b0d10" />
   <title>MacroCut</title>
   <link rel="manifest" href="manifest.json" />
-  <link rel="stylesheet" href="css/app.css?v=27" />
+  <link rel="stylesheet" href="css/app.css?v=28" />
   <script src="vendor/mp4box.all.min.js"></script>
   <script src="vendor/mp4-muxer.js"></script>
 </head>
@@ -33,6 +33,7 @@
     <canvas id="view" width="640" height="360"></canvas>
     <div id="reticle"></div>
     <div class="compare-tag" id="compareTag">ORIGINAL</div>
+    <div id="splitLine" style="display:none"><span class="split-tag left">WITHOUT LOOK</span><span class="split-tag right">WITH LOOK</span><div class="split-grip">⇔</div></div>
     <div class="empty-state" id="emptyState">
       <div class="big">🕷️</div>
       <h1>MacroCut</h1>
@@ -49,6 +50,7 @@
       <button class="icon-btn step-btn" id="btnNext" title="Forward one frame" aria-label="Forward one frame" disabled>+1</button>
     </div>
     <div class="transport-right">
+      <button class="icon-btn" id="btnSplitView" title="Split: without / with your look" aria-label="Split view" disabled>◧</button>
       <button class="icon-btn" id="btnCompare" title="Tap: before/after. Hold: peek at original">❖</button>
     </div>
   </div>
@@ -311,6 +313,6 @@
   </div>
 
   <video id="video" playsinline muted preload="auto" style="position:fixed;left:-9999px;top:-9999px;width:2px;height:2px;opacity:0;pointer-events:none"></video>
-  <script type="module" src="js/app.js?v=27"></script>
+  <script type="module" src="js/app.js?v=28"></script>
 </body>
 </html>

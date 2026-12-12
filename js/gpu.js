@@ -1012,6 +1012,14 @@ export class Renderer extends Base {
     gl.uniform1f(u.u_shadows, L.shadows); gl.uniform1f(u.u_highlights, L.highlights);
     gl.uniform1f(u.u_sat, 1 + L.saturation); gl.uniform1f(u.u_vib, L.vibrance);
     gl.uniform1f(u.u_warm, L.warmth); gl.uniform1f(u.u_tint, L.tint);
-    this.draw(this.outFB, w, h);
+    // opts.split (0..1): the left part without the look (same framing), the rest with it, for comparing
+    const split = opts.split;
+    if (!raw && split > 0 && split < 1) {
+      const xs = Math.round(w * split);
+      gl.enable(gl.SCISSOR_TEST);
+      gl.scissor(0, 0, xs, h); gl.uniform1i(u.u_raw, 1); this.draw(this.outFB, w, h);
+      gl.scissor(xs, 0, w - xs, h); gl.uniform1i(u.u_raw, 0); this.draw(this.outFB, w, h);
+      gl.disable(gl.SCISSOR_TEST);
+    } else this.draw(this.outFB, w, h);
   }
 }
