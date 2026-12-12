@@ -10,10 +10,47 @@ import { scheduleSave } from './history.js';
 // ───────────── timeline ─────────────
 let segEl, track, playhead;   // set in initTimeline()
 let lastActiveKey = '';
-function updatePlayhead() {
+// ── Zoom: pinch the timeline (ctrl + wheel on a computer) to spread a few seconds of a long clip across it; two
+// fingers also slide it along. Everything on the timeline maps time ↔ position through the visible window.
+const ZOOM_MIN_S = 1;
+const win = { clip: null, t0: 0, t1: 0 };   // visible part of the clip, in seconds (t1 = 0: all of it)
+function span() {
+  if (win.clip !== state.clip) { win.clip = state.clip; win.t0 = win.t1 = 0; }   // new clip: see all of it
+  const D = state.clip ? state.clip.duration : 0;
+  return win.t1 > win.t0 ? [win.t0, win.t1] : [0, D];
+}
+const frac = t => { const [a, b] = span(); return (t - a) / ((b - a) || 1); };    // time → 0..1 across the track
+const timeAt = f => { const [a, b] = span(); return a + f * (b - a); };
+const zoomed = () => { span(); return win.t1 > win.t0; };
+function setWindow(t0, t1) {
+  const D = state.clip.duration, len = Math.max(Math.min(D, ZOOM_MIN_S), Math.min(D, t1 - t0));
+  span();
+  if (len >= D * 0.999) win.t0 = win.t1 = 0;
+  else { win.t0 = Math.max(0, Math.min(D - len, t0)); win.t1 = win.t0 + len; }
+  redrawWindow();
+}
+function redrawWindow() {
+  layoutSegments(); updatePlayhead(true);
+  if (state.analysis) drawHeatmap(); else clearHeatmap();
+  drawMotionGraph(); renderZoomInfo();
+}
+function renderZoomInfo() {
+  const b = $('zoomInfo'); if (!b) return;
+  if (!state.clip || !zoomed()) { b.style.display = 'none'; return; }
+  b.style.display = '';
+  b.textContent = `🔍 ${(win.t1 - win.t0).toFixed(1)} s of ${fmt(state.clip.duration)} · see all`;
+}
+let lastHeadT = -1;
+function updatePlayhead(windowMoved = false) {
   if (!state.clip) return;
-  const pct = `${Math.max(0, Math.min(100, (state.mediaTime / state.clip.duration) * 100))}%`;
-  playhead.style.left = pct; $('graphHead').style.left = pct;
+  // the playhead moved (playing, seeking) past the edge of a zoomed-in view: turn the page so it stays in sight.
+  // (Not when the fingers moved the view away from it.)
+  const moved = state.mediaTime !== lastHeadT; lastHeadT = state.mediaTime;
+  if (!windowMoved && moved && zoomed() && !trimDrag && !pinch && (state.mediaTime < win.t0 || state.mediaTime > win.t1)) {
+    const len = win.t1 - win.t0; setWindow(state.mediaTime - 0.1 * len, state.mediaTime + 0.9 * len); return;
+  }
+  const f = frac(state.mediaTime), pct = `${Math.max(0, Math.min(100, f * 100))}%`, vis = f >= 0 && f <= 1 ? '' : 'none';
+  playhead.style.left = pct; $('graphHead').style.left = pct; playhead.style.display = vis; $('graphHead').style.display = vis;
   const k = segmentAt(state.segments, state.mediaTime), key = `${k}/${state.segments.length}`;
   if (k >= 0 && key !== lastActiveKey && !trimDrag) { lastActiveKey = key; state.sel = k; renderSegments(); syncPartControls(); }
   $('curTime').textContent = fmt(state.mediaTime);
@@ -34,7 +71,7 @@ function renderSegments() {
     if (tags.length) { const bd = document.createElement('span'); bd.className = 'seg-badge'; bd.textContent = tags.join(' '); el.appendChild(bd); }
     segEl.appendChild(el);
   });
-  layoutSegments();
+  layoutSegments(); renderZoomInfo();
   renderScope();
 }
 // Position the segment boxes without rebuilding them (rebuilding mid-drag used to drop the finger's handle).
@@ -42,8 +79,8 @@ function layoutSegments() {
   const D = state.clip ? state.clip.duration : 0; if (!D) return;
   [...segEl.children].forEach((el, idx) => {
     const seg = state.segments[idx]; if (!seg) return;
-    el.style.left = `${(seg.start / D) * 100}%`;
-    el.style.width = `${Math.max(((seg.end - seg.start) / D) * 100, 0.6)}%`;
+    el.style.left = `${frac(seg.start) * 100}%`;
+    el.style.width = `${Math.max((frac(seg.end) - frac(seg.start)) * 100, 0.6)}%`;
     el.classList.toggle('selected', idx === state.sel);
   });
 }
@@ -51,9 +88,27 @@ function layoutSegments() {
 // ── Trim by dragging: grab near any segment edge (no need to hit the small tab exactly). The edge follows the
 // finger; slide the finger up off the timeline for fine control (up to 10× finer). The video shows the frame at
 // the edge, and a bubble shows the time. Lifting the finger is one undo step.
-const EDGE_GRAB_PX = 26, MIN_LEN = 0.15;
+const EDGE_GRAB_PX = 26, MIN_LEN = 0.15, SNAP_PX = 12;
+// Once the shake measurement has scored every frame for sharpness (the coloured strip), a dragged edge snaps to where
+// focus arrives (start edges) or leaves (end edges): the ends of runs of sharp frames, with a tick. Not while sliding
+// up for fine control, so exact placing still works.
+function focusEdges(left) {
+  const a = state.analysis, T = state.clip.times, D = state.clip.duration;
+  if (!a || !a.sharp || !a.ok) return [];
+  const n = a.sharp.length, sorted = Array.from(a.sharp).sort((p, q) => p - q), ref = sorted[Math.floor(n * 0.9)] || 1;
+  const good = i => a.ok[i] && a.sharp[i] / ref > 0.7;   // the strip's green
+  const out = [];
+  for (let i = 0; i < n;) {
+    if (!good(i)) { i++; continue; }
+    let j = i; while (j + 1 < n && good(j + 1)) j++;
+    const s = T[i], e = j + 1 < n ? T[j + 1] : D;
+    if (e - s >= 0.3) out.push(left ? s : e);
+    i = j + 1;
+  }
+  return out;
+}
 function edgeNear(clientX) {
-  const rect = track.getBoundingClientRect(), D = state.clip.duration, px = t => rect.left + (t / D) * rect.width;
+  const rect = track.getBoundingClientRect(), px = t => rect.left + frac(t) * rect.width;
   let best = null;
   state.segments.forEach((sg, idx) => {
     for (const left of [true, false]) {
@@ -69,11 +124,12 @@ let trimDrag = null, trimSeekQueued = false;
 function trimBubble(show) {
   const b = $('trimBubble');
   if (!show || !trimDrag) { b.style.display = 'none'; return; }
-  const sg = state.segments[trimDrag.idx], t = trimDrag.left ? sg.start : sg.end, D = state.clip.duration;
+  const sg = state.segments[trimDrag.idx], t = trimDrag.left ? sg.start : sg.end;
   const r = track.getBoundingClientRect(), sec = track.parentElement.getBoundingClientRect();
   b.style.display = 'block';
-  b.innerHTML = `${trimDrag.left ? 'Start' : 'End'} <b>${fmt(t)}</b> · part ${(sg.end - sg.start).toFixed(1)} s${trimDrag.fine > 1.5 ? ` · fine ×${Math.round(trimDrag.fine)}` : '<br><span>slide up for fine control</span>'}`;
-  const x = r.left - sec.left + (t / D) * r.width, half = b.offsetWidth / 2 + 6;
+  const snapNote = trimDrag.snapAt != null ? ` · <b>${trimDrag.left ? 'sharp from here' : 'sharp until here'}</b>` : '';
+  b.innerHTML = `${trimDrag.left ? 'Start' : 'End'} <b>${fmt(t)}</b> · part ${(sg.end - sg.start).toFixed(1)} s${snapNote}${trimDrag.fine > 1.5 ? ` · fine ×${Math.round(trimDrag.fine)}` : '<br><span>slide up for fine control</span>'}`;
+  const x = r.left - sec.left + frac(t) * r.width, half = b.offsetWidth / 2 + 6;
   b.style.left = `${Math.max(half, Math.min(sec.width - half, x))}px`;
   segEl.querySelectorAll('.seg-handle.active').forEach(h => h.classList.remove('active'));
   const el = segEl.children[trimDrag.idx]; if (el) el.querySelector(trimDrag.left ? '.seg-handle.left' : '.seg-handle.right').classList.add('active');
@@ -82,7 +138,7 @@ function startTrim(ev, hit) {
   ev.preventDefault(); pause();
   const sg = state.segments[hit.idx];
   state.sel = hit.idx; layoutSegments(); syncPartControls();
-  trimDrag = { id: ev.pointerId, idx: hit.idx, left: hit.left, x0: ev.clientX, y0: ev.clientY, t0: hit.left ? sg.start : sg.end, lastX: ev.clientX, t: hit.left ? sg.start : sg.end, fine: 1, atLimit: false };
+  trimDrag = { id: ev.pointerId, idx: hit.idx, left: hit.left, x0: ev.clientX, y0: ev.clientY, t0: hit.left ? sg.start : sg.end, lastX: ev.clientX, t: hit.left ? sg.start : sg.end, fine: 1, atLimit: false, snaps: focusEdges(hit.left), snapAt: null };
   track.classList.add('trimming');
   try { track.setPointerCapture(ev.pointerId); } catch (e) { /* fine */ }
   try { navigator.vibrate && navigator.vibrate(8); } catch (e) { /* not allowed */ }
@@ -90,7 +146,7 @@ function startTrim(ev, hit) {
 }
 function moveTrim(e) {
   const d = trimDrag; if (!d || e.pointerId !== d.id) return;
-  const rect = track.getBoundingClientRect(), D = state.clip.duration, perPx = D / rect.width;
+  const rect = track.getBoundingClientRect(), D = state.clip.duration, [a0, a1] = span(), perPx = (a1 - a0) / rect.width;
   // fine control: the further above the timeline the finger is, the slower the edge moves
   const up = Math.max(0, rect.top - e.clientY);
   d.fine = Math.min(10, 1 + up / 30);
@@ -102,7 +158,11 @@ function moveTrim(e) {
   const t = Math.max(lo, Math.min(hi, d.t)), hit = t !== d.t;
   if (hit && !d.atLimit) { try { navigator.vibrate && navigator.vibrate(15); } catch (er) { /* not allowed */ } }
   d.atLimit = hit; d.t = t;
-  if (d.left) sg.start = t; else sg.end = t;
+  let snap = null;
+  if (d.fine <= 1.5) for (const s of d.snaps) if (s >= lo && s <= hi && Math.abs(s - t) / perPx <= SNAP_PX && (snap == null || Math.abs(s - t) < Math.abs(snap - t))) snap = s;
+  if (snap !== d.snapAt) { if (snap != null) { try { navigator.vibrate && navigator.vibrate(10); } catch (er) { /* not allowed */ } } d.snapAt = snap; }
+  const v = snap != null ? snap : t;
+  if (d.left) sg.start = v; else sg.end = v;
   layoutSegments(); trimBubble(true);
   if (!trimSeekQueued) { trimSeekQueued = true; requestAnimationFrame(() => { trimSeekQueued = false; if (trimDrag) { const s2 = state.segments[trimDrag.idx]; seek(trimDrag.left ? s2.start : s2.end - 0.01); } }); }
 }
@@ -148,13 +208,28 @@ function drawMotionGraph() {
     const span = Math.max(hi - lo, 0.01), Y = v => top + 4 + (1 - (v - lo) / span) * (hh - 8);
     const line = (arr, col, w) => {
       x.beginPath(); x.strokeStyle = col; x.lineWidth = w;
-      for (let i = 0; i < arr.length; i++) { const px = T[i] / D * W, py = Y(arr[i]); i ? x.lineTo(px, py) : x.moveTo(px, py); }
+      for (let i = 0; i < arr.length; i++) { const px = frac(T[i]) * W, py = Y(arr[i]); i ? x.lineTo(px, py) : x.moveTo(px, py); }
       x.stroke();
     };
     line(raw, '#6b7585', 1.5); line(sm, '#00d2d3', 2.5);
     x.fillStyle = '#8b95a5'; x.font = '18px sans-serif'; x.fillText(r ? '↕' : '↔', 6, top + 22);
   });
   x.strokeStyle = '#232934'; x.beginPath(); x.moveTo(0, H / 2); x.lineTo(W, H / 2); x.stroke();
+}
+
+// pinch: the time under the fingers' midpoint stays under it; the window scales with the fingers' spread
+const touches = new Map();   // pointerId → x of fingers on the timeline
+let pinch = null;
+function startPinch() {
+  const [x1, x2] = [...touches.values()], rect = track.getBoundingClientRect(), [a, b] = span();
+  const f = ((x1 + x2) / 2 - rect.left) / rect.width;
+  pinch = { dist: Math.max(20, Math.abs(x2 - x1)), len: b - a, at: a + f * (b - a) };
+  pause();
+}
+function movePinch() {
+  const [x1, x2] = [...touches.values()], rect = track.getBoundingClientRect();
+  const f = ((x1 + x2) / 2 - rect.left) / rect.width, len = pinch.len * pinch.dist / Math.max(20, Math.abs(x2 - x1));
+  setWindow(pinch.at - f * len, pinch.at - f * len + len);
 }
 
 function clearHeatmap() { const c = $('heatmap'); c.getContext('2d').clearRect(0, 0, c.width, c.height); }
@@ -166,7 +241,8 @@ function drawHeatmap() {
   for (let i = 0; i < n; i++) {
     const v = Math.min(1, a.sharp[i] / ref);
     x.fillStyle = !a.ok[i] ? '#ff4757' : v > 0.7 ? '#2ed573' : v > 0.45 ? '#ffa502' : '#ff4757';
-    const x0 = (T[i] / D) * c.width, x1 = ((i + 1 < n ? T[i + 1] : D) / D) * c.width, hh = Math.max(3, v * c.height);
+    const x0 = frac(T[i]) * c.width, x1 = frac(i + 1 < n ? T[i + 1] : D) * c.width, hh = Math.max(3, v * c.height);
+    if (x1 < 0 || x0 > c.width) continue;
     x.fillRect(x0, c.height - hh, Math.max(1, x1 - x0), hh);
   }
 }
@@ -176,16 +252,34 @@ export function initTimeline() {
   segEl = $('segments');
   track = $('track');
   playhead = $('playhead');
+  // two fingers on the timeline: pinch to zoom, slide to move along (runs before the one-finger handler below)
   track.addEventListener('pointerdown', ev => {
-    if (!state.clip) return;
+    if (!state.clip || ev.pointerType === 'mouse') return;
+    touches.set(ev.pointerId, ev.clientX);
+    if (touches.size === 2) { if (trimDrag) endTrim(); startPinch(); }
+  }, true);
+  track.addEventListener('pointermove', ev => { if (!touches.has(ev.pointerId)) return; touches.set(ev.pointerId, ev.clientX); if (pinch) movePinch(); }, true);
+  const lift = ev => { touches.delete(ev.pointerId); if (touches.size < 2) pinch = null; };
+  track.addEventListener('pointerup', lift, true); track.addEventListener('pointercancel', lift, true);
+  track.addEventListener('wheel', ev => {   // computer: ctrl + wheel (or a trackpad pinch) zooms, shift + wheel slides
+    if (!state.clip || !(ev.ctrlKey || ev.shiftKey)) return;
+    ev.preventDefault();
+    const [a, b] = span(), rect = track.getBoundingClientRect(), f = (ev.clientX - rect.left) / rect.width, at = a + f * (b - a);
+    if (ev.shiftKey && !ev.ctrlKey) { const dt = (ev.deltaY || ev.deltaX) / rect.width * (b - a); setWindow(a + dt, b + dt); return; }
+    const len = (b - a) * Math.exp(ev.deltaY * 0.004);
+    setWindow(at - f * len, at - f * len + len);
+  }, { passive: false });
+  $('zoomInfo').onclick = () => { if (state.clip) setWindow(0, state.clip.duration); };
+  track.addEventListener('pointerdown', ev => {
+    if (!state.clip || pinch) return;
     const hit = edgeNear(ev.clientX);
     if (hit) return startTrim(ev, hit);
     pause();
     const rect = track.getBoundingClientRect();
-    const scrub = x => seek(Math.max(0, Math.min(1, (x - rect.left) / rect.width)) * state.clip.duration);
+    const scrub = x => { if (!pinch) seek(timeAt(Math.max(0, Math.min(1, (x - rect.left) / rect.width)))); };
     scrub(ev.clientX);
     track.setPointerCapture(ev.pointerId);
-    const move = e => scrub(e.clientX);
+    const move = e => { if (e.pointerId === ev.pointerId) scrub(e.clientX); };
     const up = () => { track.removeEventListener('pointermove', move); track.removeEventListener('pointerup', up); track.removeEventListener('pointercancel', up); };
     track.addEventListener('pointermove', move); track.addEventListener('pointerup', up); track.addEventListener('pointercancel', up);
   });
