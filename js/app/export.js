@@ -14,7 +14,7 @@ import { download, ensureAnalysis, stem } from './stills.js';
 
 // ───────────── export ─────────────
 let lastDiag = null, testShown = false;   // speed report of the last export; hidden speed test settings shown
-let exportAbort = null, exportResult = null;
+let exportAbort = null, exportResult = null, madeLast = null;   // madeLast: the size the video just made was made for
 const FOCUS_HINT = {
   off: 'For a still spider filmed while you lean in and out: every part that comes into focus can stay sharp.',
   build: '<b>Build up:</b> as the focus moves through the spider, each part stays sharp once it has been in focus. Anything that moves (palps, legs, a head turn) shows as filmed, so nothing ghosts. Export takes longer.',
@@ -104,6 +104,18 @@ function setExportUI(mode) {
   $('btnShare').style.display = mode === 'done' && navigator.canShare ? '' : 'none';
   $('btnExportCancel').textContent = mode === 'running' ? 'Cancel' : 'Close';
   $('btnDiag').style.display = (mode === 'done' || mode === 'error') && lastDiag ? '' : 'none';
+  // one tap to the Reddit size after a bigger export (not offered when the clip is no bigger than Reddit's size)
+  const reddit = mode === 'done' && madeLast !== '1080' && redditSmaller();
+  $('btnReddit').style.display = reddit ? '' : 'none';
+  if (reddit) {
+    const [w, h] = outputDims(RES['1080']), secs = state.segments.reduce((s, x) => s + (x.end - x.start) / (x.speed != null ? x.speed : state.speed), 0);
+    const mb = targetBitrate(w, h, exportFps(), '1080') * secs / 8e6;
+    $('btnReddit').textContent = `Also make a Reddit copy (1080p, about ${mb < 10 ? mb.toFixed(1) : Math.round(mb)} MB)`;
+  }
+}
+function redditSmaller() {
+  const [w, h] = outputDims(RES['1080']), [sw, sh] = outputDims(RES.source);
+  return w * h < sw * sh;
 }
 
 // ───────────── speed test settings + speed report ─────────────
@@ -129,7 +141,7 @@ const screenHz = () => new Promise(res => {
 });
 // One export as one line of JSON: what was made, how fast, where every moment went (shares add up to 100), what
 // this phone's encoders could do instead. Built in the background; the button waits for it.
-function speedReport(res, { w, h, fps, secs, test, error = null }) {
+function speedReport(res, { w, h, fps, secs, test, made = state.exp.res, error = null }) {
   const clip = state.clip, C = res && res.timing && res.timing.clock;
   const ver = (navigator.userAgentData && navigator.userAgentData.brands || []).find(b => /Chrome|Chromium/.test(b.brand));
   return (async () => {
@@ -142,7 +154,7 @@ function speedReport(res, { w, h, fps, secs, test, error = null }) {
       chrome: ver ? ver.version : ((navigator.userAgent.match(/Chrome\/(\d+)/) || [])[1] || null),
       cores: navigator.hardwareConcurrency || null, memGB: navigator.deviceMemory || null, screenHz: hz,
       clip: clip && { w: clip.dispW, h: clip.dispH, fps: round(clip.fps), codec: clip.codec, secs: round(clip.duration), mbps: round(clip.file.size * 8 / clip.duration / 1e6) },
-      asked: { w, h, fps, made: state.exp.res, route: test.route, size: test.size, steadied: !!(state.analysis && state.stab.on), level: state.stab.level, clean: !!state.exp.clean, focus: state.exp.focus, inBetween: !!state.smoothSlow, sound: !!(state.exp.audio && clip && clip.audio), soundCleaned: !!(state.sound.on && state.exp.audio) },
+      asked: { w, h, fps, made, route: test.route, size: test.size, steadied: !!(state.analysis && state.stab.on), level: state.stab.level, clean: !!state.exp.clean, focus: state.exp.focus, inBetween: !!state.smoothSlow, sound: !!(state.exp.audio && clip && clip.audio), soundCleaned: !!(state.sound.on && state.exp.audio) },
       wallS: round(secs),
     };
     if (res) {
@@ -179,8 +191,12 @@ export function initExport() {
     if (exportAbort) { exportAbort.abort(); return; }
     $('exportSheet').classList.remove('open');
   };
-  $('btnExportGo').onclick = async () => {
-    const [w, h] = exportDims(), fps = exportFps();
+  $('btnExportGo').onclick = () => runExport(state.exp.res);
+  // after a bigger export: the same edit again at Reddit's size, without changing the size chosen for next time
+  $('btnReddit').onclick = () => runExport('1080');
+  async function runExport(k) {
+    if (!RES[k]) k = 'source';
+    const dest = DEST[k] || {}, [w, h] = outputDims(RES[k]), fps = exportFps();
     setExportUI('running'); $('exportBar').style.width = '0';
     $('exportMsg').textContent = `Rendering ${w}×${h} @ ${fps} fps…`;
     prepareAlerts(); resetHidden();
@@ -220,10 +236,10 @@ export function initExport() {
       if (window.__macrocutTest && window.__macrocutTest.afterCopy) await window.__macrocutTest.afterCopy(src);   // tests: lose files here
       $('exportMsg').textContent = `Rendering ${w}×${h} @ ${fps} fps…`;
       const res = await exportClip(clipX, {
-        segments: expSegs, speed: state.speed, fps, outW: w, outH: h, maxBitrate: DEST[state.exp.res] && DEST[state.exp.res].maxBitrate,
+        segments: expSegs, speed: state.speed, fps, outW: w, outH: h, maxBitrate: dest.maxBitrate,
         M: state.plan.M, look: t => lookAt(expSegs, baseLook, t), audio: state.exp.audio, sound, interp: state.smoothSlow, denoise: !!state.exp.clean,
         focus, C: focus && state.analysis ? state.analysis.C : null,
-        route: test.route === 'canvas' ? 'canvas' : undefined, bitrateMode: test.size === 'constant' ? 'constant' : undefined,
+        route: test.route === 'canvas' ? 'canvas' : undefined, bitrateMode: test.size === 'constant' ? 'constant' : dest.bitrateMode,
       }, {
         signal: exportAbort.signal,
         onProgress: p => {
@@ -238,7 +254,7 @@ export function initExport() {
       });
       if (!res) { setExportUI('options'); exportAbort = null; awake(); await resume(); return; }
       const d = new Date(), p2 = n => String(n).padStart(2, '0');
-      const name = `MacroCut_${stem()}_${d.getFullYear()}${p2(d.getMonth() + 1)}${p2(d.getDate())}-${p2(d.getHours())}${p2(d.getMinutes())}.mp4`;
+      const name = `MacroCut_${stem()}_${d.getFullYear()}${p2(d.getMonth() + 1)}${p2(d.getDate())}-${p2(d.getHours())}${p2(d.getMinutes())}${dest.tag ? `_${dest.tag}` : ''}.mp4`;
       exportResult = { blob: res.blob, name };
       lastExport = { blob: res.blob, name, at: Date.now() };
       saveLastExport(lastExport).catch(e => console.warn('could not keep last export', e));
@@ -251,8 +267,9 @@ export function initExport() {
         const parts = Object.entries(C.ms).filter(([, v]) => pct(v) >= 5).sort((a, b) => b[1] - a[1]).slice(0, 3).map(([k, v]) => `${BUCKET_WORDS[k] || k} ${pct(v)}%`);
         where = ` Speed: ${(res.frames / (C.total / 1000)).toFixed(1)} frames a second, ${res.hardware ? 'hardware' : 'software'} encoder${parts.length ? `; time went on ${parts.join(', ')}` : ''}.`;
       }
-      lastDiag = speedReport(res, { w, h, fps, secs, test });
+      lastDiag = speedReport(res, { w, h, fps, secs, test, made: k });
       $('exportMsg').innerHTML = `<b>✓ Saved to your phone's Downloads</b> as ${name}. Done in ${secs < 90 ? `${secs.toFixed(0)} s` : `${(secs / 60).toFixed(1)} min`}: ${(res.blob.size / 1e6).toFixed(1)} MB, ${res.frames} frames, ${res.codec.startsWith('avc') ? 'H.264' : 'VP9'}${res.hasAudio ? (res.soundCleaned ? ` + cleaned sound (${res.soundCodec === 'opus' ? 'Opus' : 'AAC'})` : ' + audio') + (res.slowSilent ? ' (slowed parts silent)' : '') : ''}${res.interpolated ? `, ${res.interpolated} in-between frames created` : ''}${res.cleaned ? ', extra clean' : ''}${res.focus ? `, focus ${res.focus.mode === 'full' ? 'sharp from the start' : 'build-up'}` : ''}.${res.soundNote ? ` Note: ${res.soundNote}.` : ''}${res.shortBy ? ` The phone stopped reading the clip near the end, so it finishes ${res.shortBy < 1 ? 'a moment' : `${res.shortBy.toFixed(1)} s`} early.` : ''}${res.rebuilt && (res.rebuilt.decoder || res.rebuilt.encoder) ? ' The phone took the video hardware back partway (MacroCut was probably off screen); it picked up where it left off.' : ''} If it isn't in Downloads, tap Save again; it also stays under Export until your next video.${where}`;
+      madeLast = k;
       setExportUI('done');
       finishedAlert(true, `${name} is saved to Downloads.`);
     } catch (e) {
@@ -263,13 +280,13 @@ export function initExport() {
         : away
         ? `Export stopped while MacroCut was off screen: ${e && e.gpuLost ? 'the phone reset the graphics chip' : `the phone took the video hardware back (${e.message || e})`}. Tap Close, then Render again and keep MacroCut on screen; the phone can lie face-down, the screen stays on by itself.`
         : 'Export failed: ' + (e.message || e);
-      lastDiag = speedReport(null, { w, h, fps, secs: (performance.now() - t0) / 1000, test, error: String((e && (e.name + ': ' + e.message)) || e) });
+      lastDiag = speedReport(null, { w, h, fps, secs: (performance.now() - t0) / 1000, test, made: k, error: String((e && (e.name + ': ' + e.message)) || e) });
       setExportUI('error');
       finishedAlert(false, away ? 'Stopped while MacroCut was in the background. Open it and tap Render again.' : 'Export failed.');
     }
     exportAbort = null; awake();
     await resume();
-  };
+  }
   $('exportSheet').addEventListener('click', e => { if (e.target === $('exportSheet') && !exportAbort) $('exportSheet').classList.remove('open'); });
   $('btnSave').onclick = () => exportResult && download(exportResult.blob, exportResult.name);
   document.querySelectorAll('#routeGroup .pill-btn').forEach(b => b.onclick = () => { testSet('macrocut.out', b.dataset.route === 'canvas' ? 'canvas' : null); renderExportOptions(); });
