@@ -33,36 +33,65 @@ const LAST = '__last_export__';
 export const saveLastExport = item => tx('readwrite', s => s.put(item, LAST));
 export const loadLastExport = () => tx('readonly', s => s.get(LAST));
 
-// Working copy of the opened clip in the browser's private storage. Android only lends the browser read access
-// to a picked file, and that access can lapse mid-export ("The requested file could not be read"). Reading
-// from our own copy never lapses. Only the current clip is kept; older copies are deleted to free space.
-export async function safeCopy(file, onProgress = () => {}) {
-  if (!navigator.storage || !navigator.storage.getDirectory) return file;
-  try { navigator.storage.persist && navigator.storage.persist().catch(() => {}); } catch (e) { /* ask the browser not to clear it under space pressure */ }
+// Working copy, made only for an export and only of the part of the clip it needs. Android lends the browser read
+// access to a picked file, and that access can lapse mid-export ("The requested file could not be read"); reading
+// our own copy never lapses. Copying the whole clip on open (a 4-minute 4K clip is ~4.4 GB) made opening slow and
+// filled the phone, so: the clip is read where it is while editing, and an export first copies just the bytes
+// between its first and last frame (a few hundred MB at most for a typical edit). Only one copy is kept.
+async function clipsDir() {
+  if (!navigator.storage || !navigator.storage.getDirectory) return null;
   const root = await navigator.storage.getDirectory();
-  const dir = await root.getDirectoryHandle('clips', { create: true });
-  const name = `${file.size}_${file.lastModified || 0}_${file.name}`.replace(/[^\w.\-]+/g, '_').slice(-120);
-  for await (const [n] of dir.entries()) if (n !== name) await dir.removeEntry(n).catch(() => {});
-  try {   // same clip opened again: reuse the copy if it's complete
-    const h = await dir.getFileHandle(name), f = await h.getFile();
-    if (f.size === file.size) return new File([f], file.name, { type: file.type, lastModified: file.lastModified });
-  } catch (e) { /* no copy yet */ }
+  return root.getDirectoryHandle('clips', { create: true });
+}
+// Delete every working copy (e.g. whole-clip copies left by older versions of MacroCut).
+export async function dropClipCopies(keep = null) {
   try {
+    const dir = await clipsDir(); if (!dir) return 0;
+    const names = []; for await (const [n] of dir.entries()) if (n !== keep) names.push(n);
+    for (const n of names) await dir.removeEntry(n).catch(() => {});
+    return names.length;
+  } catch (e) { return 0; }
+}
+// A file that reads bytes [start, end) of `file` from our copy and anything else from `file` itself. Same size and
+// offsets as the original, so readers can't tell the difference.
+class RangeFile {
+  constructor(file, copy, start, end) { Object.assign(this, { original: file, copy, start, end, size: file.size, name: file.name, type: file.type, lastModified: file.lastModified }); }
+  slice(a, b = this.size) {
+    const inside = a >= this.start && b <= this.end;
+    return inside ? this.copy.slice(a - this.start, b - this.start) : this.original.slice(a, b);
+  }
+}
+// Copy bytes [start, end) of the clip; returns a RangeFile, or the clip itself if there's no private storage or room.
+export async function copyRange(file, start, end, onProgress = () => {}) {
+  start = Math.max(0, Math.floor(start)); end = Math.min(file.size, Math.ceil(end));
+  try {
+    const dir = await clipsDir(); if (!dir || end <= start) return file;
+    try { navigator.storage.persist && navigator.storage.persist().catch(() => {}); } catch (e) { /* ask not to be cleared */ }
+    const name = `${file.size}_${file.lastModified || 0}_${start}_${end}_${file.name}`.replace(/[^\w.\-]+/g, '_').slice(-140);
+    await dropClipCopies(name);
+    try {   // the same part copied before (exporting again): reuse it
+      const f = await (await dir.getFileHandle(name)).getFile();
+      if (f.size === end - start) return new RangeFile(file, f, start, end);
+    } catch (e) { /* no copy yet */ }
     const est = navigator.storage.estimate ? await navigator.storage.estimate() : null;
-    if (est && est.quota && est.quota - (est.usage || 0) < file.size * 1.1) return file;   // no room: use the original
+    if (est && est.quota && est.quota - (est.usage || 0) < (end - start) * 1.1) return file;   // no room: read the clip itself
     const h = await dir.getFileHandle(name, { create: true }), w = await h.createWritable();
-    const reader = file.stream().getReader();
-    let done = 0, last = 0;
+    const reader = file.slice(start, end).stream().getReader();
+    let done = 0, last = -1;
     try {
       while (true) {
-        const { value, done: end } = await reader.read();
-        if (end) break;
+        const { value, done: fin } = await reader.read();
+        if (fin) break;
         await w.write(value); done += value.length;
-        const p = Math.floor(100 * done / file.size); if (p !== last) { last = p; onProgress(p); }
+        const p = Math.floor(100 * done / (end - start)); if (p !== last) { last = p; onProgress(p); }
       }
       await w.close();
     } catch (e) { await w.abort().catch(() => {}); await dir.removeEntry(name).catch(() => {}); throw e; }
     const f = await h.getFile();
-    return new File([f], file.name, { type: file.type, lastModified: file.lastModified });
-  } catch (e) { console.warn('working copy failed, reading the original', e); return file; }
+    return f.size === end - start ? new RangeFile(file, f, start, end) : file;
+  } catch (e) {
+    if (e && /NotReadable|NotFound/.test(e.name)) throw e;   // the clip itself can't be read: the caller says so
+    console.warn('working copy failed, reading the clip itself', e);
+    return file;
+  }
 }

@@ -3,7 +3,7 @@
 import { baseOf, resolveLook, oneSided, hasTweaks } from '../look.js';
 import { clampPan } from '../core.js';
 import { analyseClip } from '../engine.js';
-import { $, LEVELS, activeSeg, anySlow, applyPreviewRate, currentIndex, draw, editableLook, effLook, effSpeed, invalidate, outAspect, partMode, persist, progress, recompute, renderScope, requestDraw, srcAspect, state, toast, view } from './base.js';
+import { $, LEVELS, LOST_ACCESS, activeSeg, anySlow, applyPreviewRate, currentIndex, draw, editableLook, effLook, effSpeed, invalidate, lostAccess, outAspect, partMode, persist, progress, recompute, renderScope, requestDraw, srcAspect, state, toast, view } from './base.js';
 import { keepAwake, parkVideo, updateStabChip } from './clip.js';
 import { drawHeatmap, drawMotionGraph, renderSegments } from './timeline.js';
 import { renderSound } from './sound.js';
@@ -76,7 +76,7 @@ async function analyse() {
       toast(state.stab.on ? `✓ Steadied (${((performance.now() - t0) / 1000).toFixed(0)} s). Tap ❖ to compare before/after` : `✓ Clip measured (${((performance.now() - t0) / 1000).toFixed(0)} s)`, 3500);
     } else if (state.stab.on && !state.analysis) { state.stab.on = false; }
   } catch (e) {
-    console.error(e); toast('Couldn\'t measure the shake: ' + e.message, 6000);
+    console.error(e); toast(lostAccess(e) ? LOST_ACCESS : 'Couldn\'t measure the shake: ' + e.message, 6000);
     if (!state.analysis) state.stab.on = false;
   }
   state.analysing = null; progress(null); awake();

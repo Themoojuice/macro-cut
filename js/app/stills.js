@@ -4,7 +4,7 @@ import { decodeRange } from '../media.js';
 import { Renderer } from '../gpu.js';
 import { suggestCuts } from '../core.js';
 import { frameInfo, stackStill } from '../engine.js';
-import { $, currentIndex, currentM, fmt, invalidate, keptMask, lookAtTime, outputDims, planDirty, recompute, state, toast, video } from './base.js';
+import { $, LOST_ACCESS, currentIndex, currentM, fmt, invalidate, keptMask, lookAtTime, lostAccess, outputDims, planDirty, recompute, state, toast, video } from './base.js';
 import { keepAwake, parkVideo, pause, seek } from './clip.js';
 import { renderSegments } from './timeline.js';
 import { analyse } from './controls.js';
@@ -81,7 +81,7 @@ async function stackShot(shot) {
     await renderShotCard(shot, true);
     $('btnShotsSaveAll').style.display = '';
     msg.textContent = `Stacked ${res.frames} frames into one ${w}×${h} still. Tap the picture to compare with the single frame.`;
-  } catch (e) { console.error(e); msg.textContent = 'Couldn\'t stack: ' + e.message; if (prog) prog.remove(); }
+  } catch (e) { console.error(e); msg.textContent = lostAccess(e) ? LOST_ACCESS : 'Couldn\'t stack: ' + e.message; if (prog) prog.remove(); }
   finally { awake(); await resume(); shotsBusy = false; }
 }
 
@@ -154,7 +154,7 @@ export function initStills() {
       } finally { R.dispose(); awake(); await resume(); }
       msg.textContent = shots.length ? `${shots.length} sharpest moments (${w}×${h}). Tap a picture to jump to it; 📚 Stack combines nearby frames for more in focus.` : 'No frames found.';
       if (shots.length) $('btnShotsSaveAll').style.display = '';
-    } catch (e) { console.error(e); msg.textContent = 'Couldn\'t make the stills: ' + e.message; }
+    } catch (e) { console.error(e); msg.textContent = lostAccess(e) ? LOST_ACCESS : 'Couldn\'t make the stills: ' + e.message; }
     finally { shotsBusy = false; }
   };
   $('btnStackHere').onclick = () => {

@@ -4,8 +4,8 @@ import { openClip, decodeRange, withTimeout } from '../media.js';
 import { Renderer } from '../gpu.js';
 import { defaultLook } from '../look.js';
 import { frameInfo } from '../engine.js';
-import { clipKey, loadProject, safeCopy } from '../store.js';
-import { $, LEVELS, applyPreviewRate, currentIndex, draw, fmt, hideToast, markPlanDirty, previewDims, recompute, renderer, setRenderer, state, toast, video, view } from './base.js';
+import { clipKey, loadProject, dropClipCopies } from '../store.js';
+import { $, LEVELS, LOST_ACCESS, applyPreviewRate, currentIndex, draw, fmt, hideToast, markPlanDirty, previewDims, recompute, renderer, setRenderer, state, toast, video, view } from './base.js';
 import { clearHeatmap, drawHeatmap, renderSegments, updatePlayhead } from './timeline.js';
 import { syncControls, updateSpeedInfo } from './controls.js';
 import { player, refreshSound, renderSound, resetSoundFor, syncSound } from './sound.js';
@@ -35,10 +35,10 @@ async function loadFile(file) {
     state.previewInfo = null; state.clip = null; state.plan = state.planRaw = null; state.analysis = null;
     video.removeAttribute('src'); video.load();
     const original = file;
-    step('copying', 'Getting the clip ready…');
-    file = await safeCopy(original, p => toast(`Getting the clip ready… ${p}%`));
+    // read the clip where it is (no copy on opening: a 4-min 4K clip is ~4.4 GB); an export copies just the part
+    // it needs. Free the space of any earlier working copy (older versions copied whole clips).
+    dropClipCopies().catch(() => {});
     const clip = await openClip(file, msg => toast(msg));
-    if (file !== original) clip.original = original;   // read the picked file if our working copy goes missing
     state.analysis = null; state.stab.roi = null; state.stab.on = false;
     state.segments = [{ start: 0, end: clip.duration }]; state.sel = 0; clearUndo();
     state.look = defaultLook();   // every new clip starts at Natural with all sliders at 0
@@ -140,16 +140,9 @@ async function parkVideo() {
     video.src = videoURL;
     try { await waitVideo('loadeddata', 15000); video.currentTime = t; await waitVideo('seeked', 3000).catch(() => {}); }
     catch (e) {
-      // our working copy may have been cleared by the browser: show the picked file instead
-      const orig = state.clip && state.clip.original;
-      let ok = false;
-      if (orig) {
-        try {
-          URL.revokeObjectURL(videoURL); videoURL = URL.createObjectURL(orig); video.src = videoURL;
-          await waitVideo('loadeddata', 15000); video.currentTime = t; await waitVideo('seeked', 3000).catch(() => {}); ok = true;
-        } catch (e2) { /* fall through */ }
-      }
-      if (!ok) toast('Preview reload failed: ' + e.message, 4000);
+      // usually the phone took back access to the clip: say how to get it back
+      const gone = video.error && video.error.code === 4 || /NotReadable|NotFound|could not/i.test(String(e && (e.name + e.message)));
+      toast(gone ? LOST_ACCESS : 'Preview reload failed: ' + e.message, 6000);
     }
     finally { parked = Math.max(0, parked - 1); }
   };
