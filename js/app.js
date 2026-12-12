@@ -76,7 +76,17 @@ function outputDims(maxShort) {
   if (maxShort && short > maxShort) { const k = maxShort / short; w *= k; h *= k; }
   return [even(w), even(h)];
 }
-const RES = { source: 2160, '1080': 1080, '720': 720 };
+const RES = { source: 2160, '1440': 1440, '1080': 1080, '720': 720 };
+// Export sizes named for where the video is going (short side; 'source' = full size, up to 4K).
+// maxBitrate: Reddit shrinks every upload to 1080p and re-encodes it, so a bigger file only makes the upload slower.
+const DEST = {
+  source: { name: h => (h >= 2160 ? 'YouTube 4K' : `Full size ${h}p`), hint: 'Sharpest, biggest file, slowest to make. Best for YouTube.' },
+  '1440': { name: () => 'YouTube fast · 1440p', hint: 'Quicker to make and still sharp on YouTube.' },
+  '1080': { name: () => 'Reddit · 1080p', hint: 'The size Reddit shows anyway (it shrinks bigger videos), and quick to upload.', maxBitrate: 20e6 },
+  '720': { name: () => 'Small · 720p', hint: 'Smallest and quickest, for messages.' },
+};
+// what the encoder is asked for (same rule as the engine), for the size estimate
+const targetBitrate = (w, h, fps, k) => Math.min((DEST[k] && DEST[k].maxBitrate) || 80e6, Math.max(6e6, Math.round(w * h * fps * 0.22)));
 function exportDims() { return outputDims(RES[state.exp.res] || 2160); }
 function previewDims() {
   const [w, h] = outputDims(2160), k = Math.min(1, 1280 / Math.max(w, h));
@@ -1274,14 +1284,20 @@ function exportFps() {
 function renderExportOptions() {
   const g = $('resGroup'); g.innerHTML = '';
   const seen = new Set();
-  for (const k of ['source', '1080', '720']) {
+  if (!RES[state.exp.res]) state.exp.res = 'source';
+  for (const k of ['source', '1440', '1080', '720']) {
     const [w, h] = outputDims(RES[k]);
     if (seen.has(`${w}x${h}`)) { if (state.exp.res === k) state.exp.res = 'source'; continue; }
     seen.add(`${w}x${h}`);
     const b = document.createElement('button'); b.className = 'pill-btn' + (state.exp.res === k ? ' active' : '');
-    b.textContent = k === 'source' ? `Full ${w}×${h}` : `${w}×${h}`;
+    b.dataset.res = k; b.title = `${w}×${h}`;
+    b.textContent = DEST[k].name(Math.min(w, h));
     b.onclick = () => { state.exp.res = k; persist(); renderExportOptions(); };
     g.appendChild(b);
+  }
+  {
+    const [w, h] = exportDims(), mbps = targetBitrate(w, h, exportFps(), state.exp.res) / 1e6;
+    $('resHint').textContent = `${DEST[state.exp.res].hint} ${w}×${h}, about ${Math.round(mbps * 60 / 8 / 10) * 10 || Math.round(mbps * 60 / 8)} MB a minute.`;
   }
   pills('fpsGroup', 'fps', state.exp.fps);
   $('expAudio').checked = state.exp.audio;
@@ -1395,7 +1411,7 @@ $('btnExportGo').onclick = async () => {
     const expSegs = state.segments.slice().sort((a, b) => a.start - b.start).map(x => ({ ...x, look: x.look ? resolveLook(x.look) : undefined }));
     const baseLook = resolveLook(state.look);
     const res = await exportClip(state.clip, {
-      segments: expSegs, speed: state.speed, fps, outW: w, outH: h,
+      segments: expSegs, speed: state.speed, fps, outW: w, outH: h, maxBitrate: DEST[state.exp.res] && DEST[state.exp.res].maxBitrate,
       M: state.plan.M, look: t => lookAt(expSegs, baseLook, t), audio: state.exp.audio, sound, interp: state.smoothSlow, denoise: !!state.exp.clean,
       focus, C: focus && state.analysis ? state.analysis.C : null,
       route: test.route === 'canvas' ? 'canvas' : undefined, bitrateMode: test.size === 'constant' ? 'constant' : undefined,
@@ -1493,7 +1509,7 @@ function speedReport(res, { w, h, fps, secs, test, error = null }) {
       chrome: ver ? ver.version : ((navigator.userAgent.match(/Chrome\/(\d+)/) || [])[1] || null),
       cores: navigator.hardwareConcurrency || null, memGB: navigator.deviceMemory || null, screenHz: hz,
       clip: clip && { w: clip.dispW, h: clip.dispH, fps: round(clip.fps), codec: clip.codec, secs: round(clip.duration), mbps: round(clip.file.size * 8 / clip.duration / 1e6) },
-      asked: { w, h, fps, route: test.route, size: test.size, steadied: !!(state.analysis && state.stab.on), level: state.stab.level, clean: !!state.exp.clean, focus: state.exp.focus, inBetween: !!state.smoothSlow, sound: !!(state.exp.audio && clip && clip.audio), soundCleaned: !!(state.sound.on && state.exp.audio) },
+      asked: { w, h, fps, made: state.exp.res, route: test.route, size: test.size, steadied: !!(state.analysis && state.stab.on), level: state.stab.level, clean: !!state.exp.clean, focus: state.exp.focus, inBetween: !!state.smoothSlow, sound: !!(state.exp.audio && clip && clip.audio), soundCleaned: !!(state.sound.on && state.exp.audio) },
       wallS: round(secs),
     };
     if (res) {

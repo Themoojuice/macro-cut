@@ -6,7 +6,7 @@
   <meta name="theme-color" content="#0b0d10" />
   <title>MacroCut</title>
   <link rel="manifest" href="manifest.json" />
-  <link rel="stylesheet" href="css/app.css?v=22" />
+  <link rel="stylesheet" href="css/app.css?v=23" />
   <script src="vendor/mp4box.all.min.js"></script>
   <script src="vendor/mp4-muxer.js"></script>
 </head>
@@ -245,8 +245,9 @@
     <div class="sheet">
       <h2 id="exportTitle" style="-webkit-user-select:none;user-select:none;-webkit-touch-callout:none">Export</h2>
       <div id="exportOptions" style="display:flex;flex-direction:column;gap:10px">
-        <div class="section-label">Resolution</div>
+        <div class="section-label">Made for</div>
         <div class="pill-group" id="resGroup"></div>
+        <div class="hint" id="resHint"></div>
         <div class="section-label">Frame rate</div>
         <div class="pill-group" id="fpsGroup">
           <button class="pill-btn" data-fps="auto">Auto</button>
@@ -298,6 +299,6 @@
   </div>
 
   <video id="video" playsinline muted preload="auto" style="position:fixed;left:-9999px;top:-9999px;width:2px;height:2px;opacity:0;pointer-events:none"></video>
-  <script type="module" src="js/app.js?v=22"></script>
+  <script type="module" src="js/app.js?v=23"></script>
 </body>
 </html>
