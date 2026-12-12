@@ -247,6 +247,12 @@
       <div id="exportOptions" style="display:flex;flex-direction:column;gap:10px">
         <div class="section-label">Resolution</div>
         <div class="pill-group" id="resGroup"></div>
+        <div class="section-label">File size</div>
+        <div class="pill-group" id="sizeGroup">
+          <button class="pill-btn" data-size="best">Best quality</button>
+          <button class="pill-btn" data-size="small">Smaller file</button>
+        </div>
+        <div class="hint">YouTube: Full + Best quality. Quicker for YouTube: 2560×1440 (a little over half the pixels to make). Reddit and sharing: 1920×1080 + Smaller file (about 1–1.5 MB a second).</div>
         <div class="section-label">Frame rate</div>
         <div class="pill-group" id="fpsGroup">
           <button class="pill-btn" data-fps="auto">Auto</button>
@@ -261,7 +267,7 @@
           <button class="pill-btn" data-focus="full">Sharp from the start</button>
         </div>
         <div class="hint" id="focusHint"></div>
-        <label class="toggle"><input type="checkbox" id="expAudio" /> Keep sound (only at normal speed)</label>
+        <label class="toggle"><input type="checkbox" id="expAudio" /> Keep sound</label>
         <div class="hint" id="exportSummary"></div>
         <details class="speedtest" id="speedTest">
           <summary>Speed test</summary>

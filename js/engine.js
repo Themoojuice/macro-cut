@@ -314,7 +314,10 @@ async function exportOnce(clip, plan, { onProgress = () => {}, signal } = {}, ro
     if (u > 0) byFrame.get(fi).between.push([ts, u]); else byFrame.get(fi).whole.push(ts);
   }
   const betweens = k => { const b = byFrame.get(k); return b && b.between.length ? b.between : null; };
-  const bitrate = Math.min(80e6, Math.max(6e6, Math.round(outW * outH * fps * 0.22)));
+  // Best quality: 0.22 bits per pixel (4K60 hits the 80 Mbps cap, about YouTube's ceiling). Smaller file (Reddit,
+  // sharing): 0.075, so 1080p60 is ~9 Mbps.
+  const bitrate = plan.size === 'small' ? Math.min(40e6, Math.max(3e6, Math.round(outW * outH * fps * 0.075)))
+    : Math.min(80e6, Math.max(6e6, Math.round(outW * outH * fps * 0.22)));
   // speed test (Export → Speed test): 'constant' asks the encoder to hold the bitrate strictly
   const rateWanted = (() => { try { return localStorage.getItem('macrocut.rate'); } catch (e) { return null; } })() === 'constant' ? 'constant' : null;
   let enc = rateWanted ? await pickEncoder(outW, outH, fps, bitrate, 'constant').catch(() => null) : null;

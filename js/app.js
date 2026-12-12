@@ -19,7 +19,7 @@ const state = {
   frame: { aspect: 'native', rot: 0, quarter: 0, zoom: 1, panX: 0, panY: 0 },
   look: defaultLook(),
   speed: 1, scope: 'part', smoothSlow: true,
-  exp: { res: 'source', fps: 'auto', audio: true, clean: false, focus: 'off' },
+  exp: { res: 'source', fps: 'auto', audio: true, clean: false, focus: 'off', size: 'best' },
   sound: { ...SOUND_DEFAULTS }, soundPrefs: { voice: true, hiss: 'low', bangs: 'auto' },
   muted: false, playing: false, compare: false,
   mediaTime: 0, plan: null, planRaw: null, previewInfo: null, tab: 'tab-trim',
@@ -74,7 +74,7 @@ function outputDims(maxShort) {
   if (maxShort && short > maxShort) { const k = maxShort / short; w *= k; h *= k; }
   return [even(w), even(h)];
 }
-const RES = { source: 2160, '1080': 1080, '720': 720 };
+const RES = { source: 2160, '1440': 1440, '1080': 1080, '720': 720 };
 function exportDims() { return outputDims(RES[state.exp.res] || 2160); }
 function previewDims() {
   const [w, h] = outputDims(2160), k = Math.min(1, 1280 / Math.max(w, h));
@@ -1272,7 +1272,7 @@ function exportFps() {
 function renderExportOptions() {
   const g = $('resGroup'); g.innerHTML = '';
   const seen = new Set();
-  for (const k of ['source', '1080', '720']) {
+  for (const k of ['source', '1440', '1080', '720']) {
     const [w, h] = outputDims(RES[k]);
     if (seen.has(`${w}x${h}`)) { if (state.exp.res === k) state.exp.res = 'source'; continue; }
     seen.add(`${w}x${h}`);
@@ -1282,6 +1282,8 @@ function renderExportOptions() {
     g.appendChild(b);
   }
   pills('fpsGroup', 'fps', state.exp.fps);
+  if (state.exp.size !== 'small') state.exp.size = 'best';
+  pills('sizeGroup', 'size', state.exp.size);
   $('expAudio').checked = state.exp.audio;
   $('expClean').checked = !!state.exp.clean;
   if (!FOCUS_HINT[state.exp.focus]) state.exp.focus = 'off';
@@ -1290,9 +1292,10 @@ function renderExportOptions() {
   $('expAudio').disabled = !state.clip.audio;
   const total = state.segments.reduce((s, x) => s + (x.end - x.start) / (x.speed != null ? x.speed : state.speed), 0);
   const speeds = new Set(state.segments.map(x => x.speed != null ? x.speed : state.speed));
-  $('exportSummary').textContent = `${total.toFixed(1)} s · ${exportFps()} fps · ${state.analysis && state.stab.on ? `steadied (${LEVELS[state.stab.level].label})` : 'not steadied'} · ${state.exp.clean ? 'extra clean · ' : ''}${state.clip.audio && state.exp.audio ? `${state.sound.on ? 'clean sound' : 'sound'}${anySlow() ? ' (slowed parts silent)' : ''} · ` : 'no sound · '}${state.exp.focus !== 'off' ? `focus ${state.exp.focus === 'full' ? 'sharp from the start' : 'build-up'} · ` : ''}${speeds.size > 1 ? 'mixed speeds' : speedLabel([...speeds][0]) + ' speed'}${state.segments.some(x => x.look) ? ' · per-part looks' : ''}`;
+  $('exportSummary').textContent = `${total.toFixed(1)} s · ${exportFps()} fps · ${state.analysis && state.stab.on ? `steadied (${LEVELS[state.stab.level].label})` : 'not steadied'} · ${state.exp.size === 'small' ? 'smaller file · ' : ''}${state.exp.clean ? 'extra clean · ' : ''}${state.clip.audio && state.exp.audio ? `${state.sound.on ? 'clean sound' : 'sound'}${anySlow() ? ' (slowed parts silent)' : ''} · ` : 'no sound · '}${state.exp.focus !== 'off' ? `focus ${state.exp.focus === 'full' ? 'sharp from the start' : 'build-up'} · ` : ''}${speeds.size > 1 ? 'mixed speeds' : speedLabel([...speeds][0]) + ' speed'}${state.segments.some(x => x.look) ? ' · per-part looks' : ''}`;
 }
 document.querySelectorAll('#fpsGroup .pill-btn').forEach(b => b.onclick = () => { state.exp.fps = b.dataset.fps; persist(); renderExportOptions(); });
+document.querySelectorAll('#sizeGroup .pill-btn').forEach(b => b.onclick = () => { state.exp.size = b.dataset.size; persist(); renderExportOptions(); });
 // Speed test (export sheet): A/B the way frames reach the encoder, and strict file-size control. Kept on this phone.
 const lsGet = k => { try { return localStorage.getItem(k) || ''; } catch (e) { return ''; } };
 const lsSet = (k, v) => { try { if (v) localStorage.setItem(k, v); else localStorage.removeItem(k); } catch (e) { /* private mode */ } };
@@ -1450,7 +1453,7 @@ $('btnExportGo').onclick = async () => {
     const baseLook = resolveLook(state.look);
     const res = await exportClip(state.clip, {
       segments: expSegs, speed: state.speed, fps, outW: w, outH: h,
-      M: state.plan.M, look: t => lookAt(expSegs, baseLook, t), audio: state.exp.audio, sound, interp: state.smoothSlow, denoise: !!state.exp.clean,
+      M: state.plan.M, look: t => lookAt(expSegs, baseLook, t), audio: state.exp.audio, sound, interp: state.smoothSlow, denoise: !!state.exp.clean, size: state.exp.size,
       focus, C: focus && state.analysis ? state.analysis.C : null,
     }, {
       signal: exportAbort.signal,
