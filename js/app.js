@@ -5,6 +5,8 @@ import { computeStabilisation, clampPan, frameAt, suggestCuts, lookAt, speedAt, 
 import { analyseClip, exportClip, frameInfo, stackStill } from './engine.js';
 import { clipKey, loadProject, saveProject, deleteProject, savedLooks, setSavedLooks, saveLastExport, loadLastExport, safeCopy } from './store.js';
 import { wasHidden, resetHidden } from './media.js';
+import { SOUND_DEFAULTS } from './sound.js';
+import { SoundCleaner, CleanPlayer } from './soundctl.js';
 
 const $ = id => document.getElementById(id);
 const video = $('video'), view = $('view');
@@ -18,6 +20,7 @@ const state = {
   look: defaultLook(),
   speed: 1, scope: 'part', smoothSlow: true,
   exp: { res: 'source', fps: 'auto', audio: true, clean: false, focus: 'off' },
+  sound: { ...SOUND_DEFAULTS }, soundPrefs: { voice: true, hiss: 'low', bangs: 'auto' },
   muted: false, playing: false, compare: false,
   mediaTime: 0, plan: null, planRaw: null, previewInfo: null, tab: 'tab-trim',
 };
@@ -34,9 +37,11 @@ try {
     Object.assign(state.stab, s.stab || {}, { roi: null, roiMode: 'all' });
     Object.assign(state.exp, s.exp || {});
     if (typeof s.smoothSlow === 'boolean') state.smoothSlow = s.smoothSlow;
+    if (s.soundPrefs) Object.assign(state.soundPrefs, s.soundPrefs);
   }
 } catch (e) { /* storage unavailable */ }
-const persist = () => { scheduleSave(); try { localStorage.setItem(STORE, JSON.stringify({ stab: state.stab, exp: state.exp, smoothSlow: state.smoothSlow })); } catch (e) { /* ignore */ } };
+const prefsJSON = () => JSON.stringify({ stab: state.stab, exp: state.exp, smoothSlow: state.smoothSlow, soundPrefs: state.soundPrefs });
+const persist = () => { scheduleSave(); try { localStorage.setItem(STORE, prefsJSON()); } catch (e) { /* ignore */ } };
 
 // ───────────── toast / progress ─────────────
 let toastTimer = null;
@@ -200,6 +205,7 @@ async function loadFile(file) {
     state.analysis = null; state.stab.roi = null; state.stab.on = false;
     state.segments = [{ start: 0, end: clip.duration }]; state.sel = 0; clearUndo();
     state.look = defaultLook();   // every new clip starts at Natural with all sliders at 0
+    resetSoundFor(clip);
     $('shotsGrid').innerHTML = ''; $('btnShotsSaveAll').style.display = 'none';
     state.frame = { aspect: 'native', rot: 0, quarter: 0, zoom: 1, panX: 0, panY: 0 };
     // 1. reference thumbnail from the decoder (only needed for rotated or HDR clips), before <video> exists
@@ -221,8 +227,7 @@ async function loadFile(file) {
     // 3. match the preview's colour/orientation handling to the decoder's
     step('matching colour', 'Matching preview colour…');
     state.previewInfo = probe ? matchPreview(clip, probe) : defaultPreview(clip);
-    video.muted = state.muted;
-    state.clip = clip;
+    state.clip = clip; syncSound();
     state.key = clipKey(original);
     let restored = null;
     try { restored = await withTimeout(loadProject(state.key), 4000, 'saved edit'); } catch (e) { console.warn('no saved edit', e); }
@@ -231,7 +236,7 @@ async function loadFile(file) {
     $('durTime').textContent = fmt(clip.duration);
     for (const id of ['btnPlay', 'btnPrev', 'btnNext', 'btnExport', 'btnStill']) $(id).disabled = false;
     clearHeatmap(); recompute(); renderSegments(); syncControls(); updateSpeedInfo();
-    uploadVideo(); draw(); resetHistory();
+    uploadVideo(); draw(); resetHistory(); renderSound(); refreshSound();
     if (state.analysis) drawHeatmap();
     hideToast();
     if (restored) toast(`Welcome back: your edit from ${new Date(restored.savedAt).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' })} is restored. (Trim → Start this clip over to reset.)`, 5000);
@@ -327,7 +332,7 @@ function reviveVideo(why) {
   reviving = (async () => {
     try {
       video.pause(); video.removeAttribute('src'); video.load();
-      video.src = videoURL; video.muted = state.muted;
+      video.src = videoURL; syncSound();
       await waitVideo('loadeddata', 15000);
       video.currentTime = t; await waitVideo('seeked', 4000).catch(() => {});
       showFrame(video.currentTime);
@@ -415,6 +420,7 @@ function checkSegmentBounds() {
 }
 function play() {
   if (!state.clip) return;
+  player.unlock();
   const t = video.currentTime;
   if (!state.segments.some(s => t >= s.start && t < s.end - 0.05)) video.currentTime = state.segments[0].start;
   applyPreviewRate();
@@ -425,10 +431,10 @@ function play() {
     state.playing = false; $('btnPlay').textContent = '▶'; toast('Playback blocked: ' + e.message, 3000);
   });
   state.playing = true; $('btnPlay').textContent = '⏸';
-  const tickLoop = () => { if (!state.playing) return; if (!reviving) checkSegmentBounds(); applyPreviewRate(); watchPlayback(); requestAnimationFrame(tickLoop); };
+  const tickLoop = () => { if (!state.playing) return; if (!reviving) checkSegmentBounds(); applyPreviewRate(); watchPlayback(); syncSound(); requestAnimationFrame(tickLoop); };
   requestAnimationFrame(tickLoop);
 }
-function pause() { video.pause(); state.playing = false; $('btnPlay').textContent = '▶'; }
+function pause() { video.pause(); state.playing = false; $('btnPlay').textContent = '▶'; syncSound(); }
 $('btnPlay').onclick = () => (state.playing ? pause() : play());
 video.addEventListener('ended', pause);
 function step(d) {
@@ -440,12 +446,12 @@ $('btnPrev').onclick = () => step(-1);
 $('btnNext').onclick = () => step(1);
 
 $('btnMute').onclick = () => {
-  state.muted = !state.muted; video.muted = state.muted;
+  state.muted = !state.muted; syncSound();
   $('btnMute').classList.toggle('muted', state.muted);
   $('muteIcon').textContent = state.muted ? '🔇' : '🔊'; $('muteLabel').textContent = state.muted ? 'Muted' : 'Audio';
 };
 const cmp = $('btnCompare');
-const setCompare = v => { state.compare = v; cmp.classList.toggle('held', v); updateStabChip(); draw(); };
+const setCompare = v => { state.compare = v; cmp.classList.toggle('held', v); updateStabChip(); draw(); syncSound(); };
 // tap = toggle before/after, press-and-hold = peek at the original while held
 let cmpDown = 0, cmpWas = false;
 cmp.addEventListener('pointerdown', e => { e.preventDefault(); cmpDown = performance.now(); cmpWas = state.compare; setCompare(true); });
@@ -669,6 +675,7 @@ document.querySelectorAll('.dock-item').forEach(b => b.onclick = () => {
   document.querySelectorAll('.dock-item').forEach(x => x.classList.toggle('active', x === b));
   document.querySelectorAll('.tab-pane').forEach(p => p.classList.toggle('active', p.id === b.dataset.tab));
   state.tab = b.dataset.tab; updateReticle();
+  if (state.tab === 'tab-sound') renderSound();
 });
 
 // ───────────── stabilise controls ─────────────
@@ -938,6 +945,122 @@ function updateSpeedInfo() {
 }
 
 // ───────────── open ─────────────
+// ───────────── sound clean-up ─────────────
+// Settings live in state.sound (saved with the edit, undoable). The clip's sound is read once on a background
+// thread; each settings change re-runs the clean-up there (latest wins). The preview then plays the cleaned sound
+// in step with the picture, and the export encodes it in place of the original.
+const cleaner = new SoundCleaner(), player = new CleanPlayer();
+const snd = { status: 'idle', readyKey: null, info: null, p: 0, err: null, run: null, timer: null };
+function soundOpts() {
+  const S = state.sound;
+  return { voice: !!S.voice, hiss: S.hiss, bangs: S.bangs === 'teach' ? 'off' : S.bangs, teachAt: S.bangs === 'teach' ? S.teachAt : null };
+}
+const soundKey = () => JSON.stringify(soundOpts());
+function resetSoundFor(clip) {
+  cleaner.reset(); player.setSound(null);
+  clearTimeout(snd.timer); Object.assign(snd, { status: 'idle', readyKey: null, info: null, p: 0, err: null, run: null });
+  state.sound = { ...SOUND_DEFAULTS, ...state.soundPrefs, on: false, teachAt: null };
+  if (!clip || !clip.audio) state.sound.on = false;
+}
+// The video plays its own sound only when the cleaned one isn't playing instead.
+function syncSound() {
+  const rate1 = Math.abs(video.playbackRate - 1) < 1e-3;
+  const useClean = !!(state.clip && state.sound.on && player.ready && !state.compare && rate1);
+  video.muted = state.muted || useClean;
+  player.sync(useClean && state.playing && !state.muted && !reviving && !parked && !video.paused && video.readyState >= 3, video.currentTime);
+}
+function refreshSound(now) {
+  clearTimeout(snd.timer);
+  if (!state.clip || !state.clip.audio || !state.sound.on) { renderSound(); syncSound(); return; }
+  if (snd.readyKey === soundKey() && snd.status === 'ready') { renderSound(); syncSound(); return; }
+  snd.timer = setTimeout(runSound, now ? 0 : 250);   // a burst of taps runs once
+}
+function runSound() {
+  const clip = state.clip, key = soundKey(), opts = soundOpts();
+  const job = (async () => {
+    try {
+      if (cleaner.clip !== clip || !cleaner.loading) { snd.status = 'reading'; snd.p = 0; renderSound(); }
+      await cleaner.prepare(clip, p => { if (snd.status === 'reading') { snd.p = 0.35 * p; renderSound(); } });
+      if (state.clip !== clip) return;
+      snd.status = 'cleaning'; snd.p = 0.35; renderSound();
+      const r = await cleaner.run(opts, p => { if (snd.status === 'cleaning') { snd.p = 0.35 + 0.65 * p; renderSound(); } });
+      if (r.stale || state.clip !== clip) return;
+      player.setSound(r.out, r.sr);
+      Object.assign(snd, { status: 'ready', readyKey: key, info: r.info, err: null });
+    } catch (e) {
+      console.error('sound clean-up', e);
+      if (state.clip === clip) Object.assign(snd, { status: 'error', err: e.message || String(e) });
+    }
+    if (state.clip === clip) { renderSound(); syncSound(); }
+  })();
+  snd.run = job;
+  return job;
+}
+// Export waits for the clean-up of the current settings; returns the cleaned sound or null.
+async function cleanedForExport(onWait) {
+  if (!state.clip || !state.clip.audio || !state.sound.on) return null;
+  const key = soundKey();
+  for (let i = 0; i < 3 && !(snd.status === 'ready' && snd.readyKey === key); i++) {
+    onWait(); clearTimeout(snd.timer);
+    await (snd.status === 'reading' || snd.status === 'cleaning' ? snd.run : runSound());
+    if (snd.status === 'error') return null;
+  }
+  return snd.status === 'ready' && snd.readyKey === key ? { chans: player.channels(), sr: player.buf.sampleRate } : null;
+}
+function soundChanged() {
+  const S = state.sound;
+  state.soundPrefs = { voice: S.voice, hiss: S.hiss, bangs: S.bangs === 'teach' ? 'auto' : S.bangs };
+  persist(); renderSound(); refreshSound();
+}
+function soundStatusText() {
+  const S = state.sound, I = snd.info, c = state.clip;
+  if (!c) return '';
+  if (!c.audio) return 'This clip has no sound.';
+  if (!S.on) return '';
+  if (snd.status === 'reading') return `Reading the clip's sound… ${Math.round(snd.p * 100)}%`;
+  if (snd.status === 'cleaning') return `Cleaning up… ${Math.round(snd.p * 100)}%${snd.readyKey ? ' (playing the previous version meanwhile)' : ''}`;
+  if (snd.status === 'error') return `Couldn't clean up the sound: ${snd.err}. The original sound is kept.`;
+  if (!I) return '';
+  const lines = [];
+  if (I.mic && I.mic.use !== 'both') lines.push(`🎙 Using the ${I.mic.use} mic only: the other one just hears hiss (often a lens clip covers it).`);
+  const B = I.bangs || {};
+  if (S.bangs === 'teach') {
+    lines.push(B.teach && B.teach.found >= 3 ? `🔨 Took out ${B.removed} bangs like the one at ${fmt(B.teach.seedT)}.`
+      : B.teach && B.teach.found ? `🔨 Found only ${B.teach.found} hit${B.teach.found > 1 ? 's' : ''} like that one, too few to learn from. Pause just after a clear bang and try again.`
+      : '🔨 No bang just before that spot. Play, pause right after you hear one, and tap 👆 again.');
+  } else if (S.bangs === 'auto') {
+    lines.push(B.removed ? `🔨 Found and took out ${B.removed} bangs or knocks.` : '🔨 No repeating bangs found. If you hear some, pause just after one and tap 👆.');
+  }
+  if (S.hiss !== 'off') lines.push(`🌫 Steady hiss and hum turned ${S.hiss === 'high' ? 'well' : 'a little'} down.`);
+  if (I.level) lines.push(`🗣 Voice evened out and brought ${I.level.gainDb >= 0 ? 'up' : 'down'} to a standard loudness (${I.level.inLUFS} → ${I.level.outLUFS} LUFS).`);
+  if (anySlow()) lines.push('Note: a part is slowed down, and sound is only exported when everything plays at normal speed.');
+  return lines.join('<br>');
+}
+function renderSound() {
+  const S = state.sound, c = state.clip, has = !!(c && c.audio);
+  $('soundOn').checked = !!S.on; $('soundOn').disabled = !has;
+  pills('bangsGroup', 'bangs', S.bangs); pills('hissGroup', 'hiss', S.hiss);
+  $('bangsTeachPill').style.display = S.teachAt != null ? '' : 'none';
+  if (S.teachAt != null) $('bangsTeachPill').textContent = `Like the one at ${fmt(S.teachAt)}`;
+  $('soundVoice').checked = !!S.voice;
+  for (const id of ['btnTeach', 'soundVoice']) $(id).disabled = !has;
+  document.querySelectorAll('#bangsGroup .pill-btn, #hissGroup .pill-btn').forEach(b => { b.disabled = !has; });
+  const busy = snd.status === 'reading' || snd.status === 'cleaning';
+  $('soundSub').textContent = !has ? 'No sound in this clip' : !S.on ? 'Off' : busy ? 'Working…' : snd.status === 'error' ? 'Original kept' : state.compare ? 'On · hearing the original (❖)' : 'On';
+  $('soundStatus').innerHTML = soundStatusText();
+}
+$('soundOn').onchange = e => { player.unlock(); state.sound.on = e.target.checked; soundChanged(); };
+document.querySelectorAll('#bangsGroup .pill-btn').forEach(b => b.onclick = () => { player.unlock(); state.sound.bangs = b.dataset.bangs; state.sound.on = true; soundChanged(); });
+document.querySelectorAll('#hissGroup .pill-btn').forEach(b => b.onclick = () => { player.unlock(); state.sound.hiss = b.dataset.hiss; state.sound.on = true; soundChanged(); });
+$('soundVoice').onchange = e => { player.unlock(); state.sound.voice = e.target.checked; soundChanged(); };
+$('btnTeach').onclick = () => {
+  if (!state.clip || !state.clip.audio) return;
+  player.unlock(); pause();
+  state.sound.teachAt = +video.currentTime.toFixed(2); state.sound.bangs = 'teach'; state.sound.on = true;
+  soundChanged();
+  toast(`Learning the bang just before ${fmt(state.sound.teachAt)}…`, 1800);
+};
+
 const pick = () => { $('fileInput').value = ''; $('fileInput').click(); };
 $('btnOpen').onclick = pick; $('btnOpen2').onclick = pick;
 $('fileInput').onchange = e => loadFile(e.target.files && e.target.files[0]);
@@ -1151,7 +1274,7 @@ function renderExportOptions() {
   $('expAudio').disabled = anySlow() || !state.clip.audio;
   const total = state.segments.reduce((s, x) => s + (x.end - x.start) / (x.speed != null ? x.speed : state.speed), 0);
   const speeds = new Set(state.segments.map(x => x.speed != null ? x.speed : state.speed));
-  $('exportSummary').textContent = `${total.toFixed(1)} s · ${exportFps()} fps · ${state.analysis && state.stab.on ? `steadied (${LEVELS[state.stab.level].label})` : 'not steadied'} · ${state.exp.clean ? 'extra clean · ' : ''}${state.exp.focus !== 'off' ? `focus ${state.exp.focus === 'full' ? 'sharp from the start' : 'build-up'} · ` : ''}${speeds.size > 1 ? 'mixed speeds' : speedLabel([...speeds][0]) + ' speed'}${state.segments.some(x => x.look) ? ' · per-part looks' : ''}`;
+  $('exportSummary').textContent = `${total.toFixed(1)} s · ${exportFps()} fps · ${state.analysis && state.stab.on ? `steadied (${LEVELS[state.stab.level].label})` : 'not steadied'} · ${state.exp.clean ? 'extra clean · ' : ''}${state.sound.on && state.clip.audio && state.exp.audio && !anySlow() ? 'clean sound · ' : ''}${state.exp.focus !== 'off' ? `focus ${state.exp.focus === 'full' ? 'sharp from the start' : 'build-up'} · ` : ''}${speeds.size > 1 ? 'mixed speeds' : speedLabel([...speeds][0]) + ' speed'}${state.segments.some(x => x.look) ? ' · per-part looks' : ''}`;
 }
 document.querySelectorAll('#fpsGroup .pill-btn').forEach(b => b.onclick = () => { state.exp.fps = b.dataset.fps; persist(); renderExportOptions(); });
 document.querySelectorAll('#focusGroup .pill-btn').forEach(b => b.onclick = () => { state.exp.focus = b.dataset.focus; persist(); renderExportOptions(); });
@@ -1233,6 +1356,13 @@ $('btnExportGo').onclick = async () => {
       setExportUI('error'); return;
     }
   }
+  // cleaned sound: wait for the clean-up of the current settings (usually long done)
+  let sound = null;
+  if (state.sound.on && state.clip.audio && state.exp.audio && !anySlow()) {
+    sound = await cleanedForExport(() => { $('exportMsg').textContent = 'Cleaning up the sound first…'; });
+    if (!sound) toast('Sound clean-up didn\'t finish, so this video keeps the original sound.', 4000);
+    $('exportMsg').textContent = `Rendering ${w}×${h} @ ${fps} fps…`;
+  }
   exportAbort = new AbortController();
   const t0 = performance.now();
   const resume = await parkVideo();
@@ -1243,7 +1373,7 @@ $('btnExportGo').onclick = async () => {
     const baseLook = resolveLook(state.look);
     const res = await exportClip(state.clip, {
       segments: expSegs, speed: state.speed, fps, outW: w, outH: h,
-      M: state.plan.M, look: t => lookAt(expSegs, baseLook, t), audio: state.exp.audio, interp: state.smoothSlow, denoise: !!state.exp.clean,
+      M: state.plan.M, look: t => lookAt(expSegs, baseLook, t), audio: state.exp.audio, sound, interp: state.smoothSlow, denoise: !!state.exp.clean,
       focus, C: focus && state.analysis ? state.analysis.C : null,
     }, {
       signal: exportAbort.signal,
@@ -1269,7 +1399,7 @@ $('btnExportGo').onclick = async () => {
         .filter(([, v]) => pct(v) >= 5).sort((a, b) => b[1] - a[1]).map(([n, v]) => `${n} ${pct(v)}%`);
       where = ` Speed: ${(res.frames / (T.total / 1000)).toFixed(1)} frames a second, ${res.hardware ? 'hardware' : 'software'} encoder${parts.length ? `; mostly waiting on ${parts.join(', ')}` : ''}.`;
     }
-    $('exportMsg').innerHTML = `<b>✓ Saved to your phone's Downloads</b> as ${name}. Done in ${secs < 90 ? `${secs.toFixed(0)} s` : `${(secs / 60).toFixed(1)} min`}: ${(res.blob.size / 1e6).toFixed(1)} MB, ${res.frames} frames, ${res.codec.startsWith('avc') ? 'H.264' : 'VP9'}${res.hasAudio ? ' + audio' : ''}${res.interpolated ? `, ${res.interpolated} in-between frames created` : ''}${res.cleaned ? ', extra clean' : ''}${res.focus ? `, focus ${res.focus.mode === 'full' ? 'sharp from the start' : 'build-up'}` : ''}.${res.shortBy ? ` The phone stopped reading the clip near the end, so it finishes ${res.shortBy < 1 ? 'a moment' : `${res.shortBy.toFixed(1)} s`} early.` : ''} If it isn't in Downloads, tap Save again; it also stays under Export until your next video.${where}`;
+    $('exportMsg').innerHTML = `<b>✓ Saved to your phone's Downloads</b> as ${name}. Done in ${secs < 90 ? `${secs.toFixed(0)} s` : `${(secs / 60).toFixed(1)} min`}: ${(res.blob.size / 1e6).toFixed(1)} MB, ${res.frames} frames, ${res.codec.startsWith('avc') ? 'H.264' : 'VP9'}${res.hasAudio ? (res.soundCleaned ? ` + cleaned sound (${res.soundCodec === 'opus' ? 'Opus' : 'AAC'})` : ' + audio') : ''}${res.interpolated ? `, ${res.interpolated} in-between frames created` : ''}${res.cleaned ? ', extra clean' : ''}${res.focus ? `, focus ${res.focus.mode === 'full' ? 'sharp from the start' : 'build-up'}` : ''}.${res.soundNote ? ` Note: ${res.soundNote}.` : ''}${res.shortBy ? ` The phone stopped reading the clip near the end, so it finishes ${res.shortBy < 1 ? 'a moment' : `${res.shortBy.toFixed(1)} s`} early.` : ''} If it isn't in Downloads, tap Save again; it also stays under Export until your next video.${where}`;
     setExportUI('done');
     finishedAlert(true, `${name} is saved to Downloads.`);
   } catch (e) {
@@ -1302,6 +1432,7 @@ function editState() {
     segments: state.segments.map(x => ({ start: x.start, end: x.end, speed: x.speed, look: x.look })),
     frame: state.frame, look: state.look, speed: state.speed, smoothSlow: state.smoothSlow,
     stab: { on: st.on, level: st.level, maxCrop: st.maxCrop, rotation: st.rotation, zoom: st.zoom },
+    sound: state.sound,
   });
 }
 function resetHistory() { clearTimeout(histTimer); undoStack = []; redoStack = []; histCur = state.clip ? editState() : null; updateUndoButtons(); }
@@ -1326,6 +1457,7 @@ function describeChange(a, b) {
   }
   if (!eq('frame')) what.push('framing'); if (!eq('look')) what.push('look'); if (!eq('stab')) what.push('stabilise');
   if (!eq('speed') || !eq('smoothSlow')) what.push('speed');
+  if (!eq('sound')) what.push('sound');
   return [...new Set(what)].join(' + ') || 'edit';
 }
 function applyEditState(json) {
@@ -1336,6 +1468,7 @@ function applyEditState(json) {
     state.sel = Math.min(state.sel, state.segments.length - 1);
     state.frame = { ...p.frame }; state.look = normLook(p.look); state.speed = p.speed; state.smoothSlow = p.smoothSlow;
     Object.assign(state.stab, p.stab);
+    state.sound = { ...SOUND_DEFAULTS, ...(p.sound || {}) }; renderSound(); refreshSound();
     if (undoSegs) clearUndo();   // the auto-cut button's own one-shot undo is superseded
     renderSegments(); syncControls(); syncPartControls(); applyPreviewRate();
     if (state.stab.on !== wasOn) setStabOn(state.stab.on); else invalidate();
@@ -1344,7 +1477,7 @@ function applyEditState(json) {
     if (!state.segments.some(s => t >= s.start && t <= s.end)) seek(state.segments[0].start);
   } finally { restoring = false; }
   histCur = json;
-  try { localStorage.setItem(STORE, JSON.stringify({ stab: state.stab, exp: state.exp, smoothSlow: state.smoothSlow })); } catch (e) { /* ignore */ }
+  try { localStorage.setItem(STORE, prefsJSON()); } catch (e) { /* ignore */ }
   scheduleSave(); clearTimeout(histTimer);
 }
 function undo() {
@@ -1395,6 +1528,7 @@ function snapshot() {
     segments: state.segments.map(x => ({ start: x.start, end: x.end, speed: x.speed, look: x.look ? cloneLook(x.look) : undefined })),
     frame: { ...state.frame }, look: cloneLook(state.look), speed: state.speed,
     stab: { on: st.on, level: st.level, maxCrop: st.maxCrop, rotation: st.rotation, zoom: st.zoom, roi: st.roi, roiMode: st.roiMode },
+    sound: { ...state.sound },
     analysis: ana,
   };
 }
@@ -1414,6 +1548,7 @@ function applyProject(p) {
   if (p.look) state.look = normLook(p.look);
   if (typeof p.speed === 'number') state.speed = p.speed;
   if (p.stab) Object.assign(state.stab, p.stab);
+  if (p.sound) state.sound = { ...SOUND_DEFAULTS, ...p.sound };
   const a = p.analysis;
   if (a && a.C && a.C.length === state.clip.times.length * 4) {
     const C = []; for (let i = 0; i < a.C.length; i += 4) C.push([a.C[i], a.C[i + 1], a.C[i + 2], a.C[i + 3]]);
@@ -1427,7 +1562,8 @@ $('btnStartOver').onclick = async () => {
   state.segments = [{ start: 0, end: state.clip.duration }]; state.sel = 0; clearUndo();
   state.frame = { aspect: 'native', rot: 0, quarter: 0, zoom: 1, panX: 0, panY: 0 };
   state.look = defaultLook(); state.speed = 1; state.stab.on = false; state.stab.roi = null; state.stab.roiMode = 'all';
-  renderSegments(); syncControls(); updateStabChip(); invalidate();
+  state.sound = { ...state.sound, on: false, teachAt: null, bangs: state.sound.bangs === 'teach' ? 'auto' : state.sound.bangs };
+  renderSegments(); syncControls(); updateStabChip(); invalidate(); renderSound(); refreshSound();
   toast('Started over. The shake measurement is kept, so switching Stabilise on is instant.', 3500);
 };
 
@@ -1468,4 +1604,5 @@ updateSpeedInfo();
 if (!('VideoDecoder' in window)) toast('This browser lacks WebCodecs. Use Chrome on Android/desktop.', 8000);
 window.addEventListener('resize', () => updateReticle());
 if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});
-window.__macrocut = { state, loadFile, recompute, setStabOn, setSpeed, seek, video, lookNow: () => lookAtTime(state.mediaTime) }; // debugging / tests
+window.__macrocut = { state, loadFile, recompute, setStabOn, setSpeed, seek, video, lookNow: () => lookAtTime(state.mediaTime),
+  sound: () => ({ status: snd.status, info: snd.info, ready: snd.readyKey === soundKey(), playing: !!player.src, ctx: player.ctx && player.ctx.state, heard: player.heardAt(), vt: video.currentTime, lat: player.latency(), videoMuted: video.muted }) }; // debugging / tests
