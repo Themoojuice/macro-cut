@@ -1293,6 +1293,30 @@ function renderExportOptions() {
   $('exportSummary').textContent = `${total.toFixed(1)} s · ${exportFps()} fps · ${state.analysis && state.stab.on ? `steadied (${LEVELS[state.stab.level].label})` : 'not steadied'} · ${state.exp.clean ? 'extra clean · ' : ''}${state.clip.audio && state.exp.audio ? `${state.sound.on ? 'clean sound' : 'sound'}${anySlow() ? ' (slowed parts silent)' : ''} · ` : 'no sound · '}${state.exp.focus !== 'off' ? `focus ${state.exp.focus === 'full' ? 'sharp from the start' : 'build-up'} · ` : ''}${speeds.size > 1 ? 'mixed speeds' : speedLabel([...speeds][0]) + ' speed'}${state.segments.some(x => x.look) ? ' · per-part looks' : ''}`;
 }
 document.querySelectorAll('#fpsGroup .pill-btn').forEach(b => b.onclick = () => { state.exp.fps = b.dataset.fps; persist(); renderExportOptions(); });
+// Speed test (export sheet): A/B the way frames reach the encoder, and strict file-size control. Kept on this phone.
+const lsGet = k => { try { return localStorage.getItem(k) || ''; } catch (e) { return ''; } };
+const lsSet = (k, v) => { try { if (v) localStorage.setItem(k, v); else localStorage.removeItem(k); } catch (e) { /* private mode */ } };
+function renderSpeedTest() {
+  const route = lsGet('macrocut.out'), rate = lsGet('macrocut.rate');
+  document.querySelectorAll('#routeGroup .pill-btn').forEach(b => b.classList.toggle('active', b.dataset.route === route));
+  document.querySelectorAll('#rateGroup .pill-btn').forEach(b => b.classList.toggle('active', b.dataset.rate === rate));
+  if (route || rate) $('speedTest').open = true;   // a test setting is on: show it
+}
+document.querySelectorAll('#routeGroup .pill-btn').forEach(b => b.onclick = () => { lsSet('macrocut.out', b.dataset.route); renderSpeedTest(); });
+document.querySelectorAll('#rateGroup .pill-btn').forEach(b => b.onclick = () => { lsSet('macrocut.rate', b.dataset.rate); renderSpeedTest(); });
+// the screen's refresh rate (60 or 120 times a second): a Chrome bug may slow decoding on fast screens
+function screenHz() {
+  return Promise.race([new Promise(res => {
+    const t = [];
+    const f = ts => { t.push(ts); if (t.length < 14) requestAnimationFrame(f); else res(Math.round(10000 / (t[13] - t[3]))); };
+    requestAnimationFrame(f);
+  }), new Promise(res => setTimeout(() => res(null), 600))]);
+}
+let exportDetails = '';
+$('btnCopyDetails').onclick = async () => {
+  try { await navigator.clipboard.writeText(exportDetails); toast('Details copied: paste them to Claude', 2500); }
+  catch (e) { prompt('Copy these details:', exportDetails); }
+};
 document.querySelectorAll('#focusGroup .pill-btn').forEach(b => b.onclick = () => { state.exp.focus = b.dataset.focus; persist(); renderExportOptions(); });
 $('expAudio').onchange = e => { state.exp.audio = e.target.checked; persist(); };
 $('expClean').onchange = e => { state.exp.clean = e.target.checked; persist(); renderExportOptions(); };
@@ -1338,6 +1362,38 @@ function finishedAlert(ok, msg) {
   } catch (e) { /* not supported */ }
 }
 
+// Where the export's time went, in plain words. Work on the page's own thread is timed piece by piece (only one
+// runs at once); whatever is left over is waiting (for the graphics chip, the decoder or the encoder) or untimed.
+function timeWords(res) {
+  const T = res.timing, pct = v => Math.round(100 * v / T.total);
+  const work = [['getting frames onto the graphics chip', T.upload], ['drawing', T.render], ['copying finished frames off the graphics chip', T.copyOff],
+    ['handing frames to the encoder', T.wrap], ['writing the file', T.mux], ['motion and focus work', (T.analysis || 0) + (T.focus || 0)], ['preparing the sound', T.soundPrep]];
+  const busy = work.reduce((a, [, v]) => a + (v || 0), 0), rest = Math.max(0, 100 - pct(busy));
+  const shown = work.filter(([, v]) => pct(v || 0) >= 5).sort((a, b) => b[1] - a[1]).map(([n, v]) => `${n} ${pct(v)}%`);
+  const waits = [['the graphics chip', T.outWait], ['the decoder (reading the clip)', T.srcWait], ['the encoder', T.encWait], ['motion measuring', T.flowWait]].sort((a, b) => b[1] - a[1]);
+  const mb = T.videoBitrate ? ` Video ${(T.videoBitrate / 1e6).toFixed(0)} Mbps (aimed at ${(T.targetBitrate / 1e6).toFixed(0)}).` : '';
+  return `Speed: ${(res.frames / (T.total / 1000)).toFixed(1)} frames a second, ${res.hardware ? 'hardware' : 'software'} encoder.${mb} Time went on: ${shown.length ? shown.join(', ') : 'nothing in particular'}; the other ${rest}% was waiting${pct(waits[0][1]) >= 5 ? `, mostly for ${waits[0][0]}` : ''} or untimed. Tap Copy details to send me the numbers.`;
+}
+// One copyable line with everything needed to judge an export on this phone (numbers in ms).
+async function detailsLine(res, secs, hz, err) {
+  const c = state.clip, ua = navigator.userAgent, chrome = (ua.match(/Chrome\/(\d+)/) || [])[1], android = (ua.match(/Android (\d+)/) || [])[1];
+  let ver = '?';
+  try { ver = ((await caches.keys()).find(k => /^macrocut-v/.test(k)) || '?').replace('macrocut-', ''); } catch (e) { /* no cache */ }
+  const parts = [`MacroCut ${ver}`, new Date().toISOString().slice(0, 16), `Chrome ${chrome || '?'} Android ${android || '?'}`, hz ? `screen ${hz} Hz` : 'screen ?',
+    c ? `clip ${c.codedW}x${c.codedH} ${c.codec || (c.decoderConfig && c.decoderConfig.codec) || ""}${c.hdr ? " " + c.hdr : ""} ${c.duration ? c.duration.toFixed(1) + 's' : ''}` : '',
+    `stab ${state.analysis && state.stab.on ? state.stab.level : 'off'}`, `clean ${state.exp.clean ? 'on' : 'off'}`, `focus ${state.exp.focus}`, `sound-tab ${state.sound.on ? 'on' : 'off'}`,
+    `test route ${lsGet('macrocut.out') || 'A'} rate ${lsGet('macrocut.rate') || 'usual'}`, `${secs.toFixed(1)}s`];
+  if (err) parts.push(`FAILED: ${(err.name || '') + ' ' + (err.message || err)}`.slice(0, 200));
+  if (res && res.timing) {
+    const T = res.timing, r = v => Math.round(v || 0);
+    parts.push(`out ${T.outW}x${T.outH}@${T.fps} ${res.frames}f ${(res.frames / (T.total / 1000)).toFixed(1)}fps`, `${res.codec} ${T.encoderHw ? 'HW' : 'SW'} ${T.outMode}`,
+      `rate ${T.rateMode} target ${(T.targetBitrate / 1e6).toFixed(1)} actual ${(T.videoBitrate / 1e6).toFixed(1)} Mbps`, `file ${(res.blob.size / 1e6).toFixed(1)}MB`,
+      `inflight-max ${T.maxInflight}`, `sound ${T.soundRoute}`, `interp ${res.interpolated || 0}`, `workers ${T.workers}`,
+      'ms ' + ['total', 'upload', 'render', 'copyOff', 'wrap', 'mux', 'analysis', 'focus', 'soundPrep', 'outWait', 'encWait', 'srcWait', 'flowWait', 'aheadWait'].map(k => `${k}=${r(T[k])}`).join(' '));
+    if (res.rebuilt && (res.rebuilt.decoder || res.rebuilt.encoder)) parts.push(`rebuilt dec ${res.rebuilt.decoder} enc ${res.rebuilt.encoder}`);
+  }
+  return parts.filter(Boolean).join(' | ');
+}
 function setExportUI(mode) {
   if (mode === 'options') renderLastExport(); else $('lastExport').style.display = 'none';
   $('exportOptions').style.display = mode === 'options' ? 'flex' : 'none';
@@ -1345,6 +1401,8 @@ function setExportUI(mode) {
   $('btnExportGo').style.display = mode === 'options' ? '' : 'none';
   $('btnSave').style.display = mode === 'done' ? '' : 'none';
   $('btnShare').style.display = mode === 'done' && navigator.canShare ? '' : 'none';
+  $('btnCopyDetails').style.display = (mode === 'done' || mode === 'error') && exportDetails ? '' : 'none';
+  if (mode === 'options') renderSpeedTest();
   $('btnExportCancel').textContent = mode === 'running' ? 'Cancel' : 'Close';
 }
 $('btnExport').onclick = () => {
@@ -1380,6 +1438,8 @@ $('btnExportGo').onclick = async () => {
     $('exportMsg').textContent = `Rendering ${w}×${h} @ ${fps} fps…`;
   }
   exportAbort = new AbortController();
+  exportDetails = '';
+  const hz = await screenHz();
   const t0 = performance.now();
   let shownAt = -Infinity;
   const resume = await parkVideo();
@@ -1413,12 +1473,9 @@ $('btnExportGo').onclick = async () => {
     download(res.blob, name);   // save straight away: no extra tap needed
     const secs = (performance.now() - t0) / 1000, T = res.timing;
     let where = '';
-    if (T && T.total > 3000) {
-      // where the time went, in words: what the drawing/encoding mostly waited for
-      const pct = v => Math.round(100 * v / T.total);
-      const parts = [['drawing (graphics chip)', T.outWait], ['the video encoder', T.encWait], ['reading the clip', T.srcWait], ['measuring motion', T.flowWait]]
-        .filter(([, v]) => pct(v) >= 5).sort((a, b) => b[1] - a[1]).map(([n, v]) => `${n} ${pct(v)}%`);
-      where = ` Speed: ${(res.frames / (T.total / 1000)).toFixed(1)} frames a second, ${res.hardware ? 'hardware' : 'software'} encoder${parts.length ? `; mostly waiting on ${parts.join(', ')}` : ''}.`;
+    if (T) {
+      exportDetails = await detailsLine(res, secs, hz);
+      if (T.total > 3000) where = ' ' + timeWords(res);
     }
     $('exportMsg').innerHTML = `<b>✓ Saved to your phone's Downloads</b> as ${name}. Done in ${secs < 90 ? `${secs.toFixed(0)} s` : `${(secs / 60).toFixed(1)} min`}: ${(res.blob.size / 1e6).toFixed(1)} MB, ${res.frames} frames, ${res.codec.startsWith('avc') ? 'H.264' : 'VP9'}${res.hasAudio ? (res.soundCleaned ? ` + cleaned sound (${res.soundCodec === 'opus' ? 'Opus' : 'AAC'})` : ' + audio') + (res.slowSilent ? ' (slowed parts silent)' : '') : ''}${res.interpolated ? `, ${res.interpolated} in-between frames created` : ''}${res.cleaned ? ', extra clean' : ''}${res.focus ? `, focus ${res.focus.mode === 'full' ? 'sharp from the start' : 'build-up'}` : ''}.${res.soundNote ? ` Note: ${res.soundNote}.` : ''}${res.shortBy ? ` The phone stopped reading the clip near the end, so it finishes ${res.shortBy < 1 ? 'a moment' : `${res.shortBy.toFixed(1)} s`} early.` : ''}${res.rebuilt && (res.rebuilt.decoder || res.rebuilt.encoder) ? ' The phone took the video hardware back partway (MacroCut was probably off screen); it picked up where it left off.' : ''} If it isn't in Downloads, tap Save again; it also stays under Export until your next video.${where}`;
     setExportUI('done');
@@ -1431,6 +1488,7 @@ $('btnExportGo').onclick = async () => {
       : away
       ? `Export stopped while MacroCut was off screen: ${e && e.gpuLost ? 'the phone reset the graphics chip' : `the phone took the video hardware back (${e.message || e})`}. Tap Close, then Render again and keep MacroCut on screen; the phone can lie face-down, the screen stays on by itself.`
       : 'Export failed: ' + (e.message || e);
+    exportDetails = await detailsLine(null, (performance.now() - t0) / 1000, hz, e).catch(() => '');
     setExportUI('error');
     finishedAlert(false, away ? 'Stopped while MacroCut was in the background. Open it and tap Render again.' : 'Export failed.');
   }

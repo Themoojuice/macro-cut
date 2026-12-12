@@ -251,3 +251,7 @@ details#stabMore summary { font-size: 13px; color: var(--text-muted); cursor: po
 }
 .trim-bubble b { color: var(--accent); }
 .trim-bubble span { color: var(--text-muted); font-size: 11px; }
+
+.speedtest { border-top: 1px solid var(--line); padding-top: 8px; }
+.speedtest summary { cursor: pointer; color: var(--text-muted); font-size: 13px; }
+.speedtest[open] { display: flex; flex-direction: column; gap: 8px; }

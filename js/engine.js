@@ -153,9 +153,10 @@ const AVC = ['avc1.640034', 'avc1.640033', 'avc1.640032', 'avc1.64002A', 'avc1.6
 const VP9 = ['vp09.00.51.08', 'vp09.00.41.08', 'vp09.00.10.08'];
 // The phone's video chip first: a software encoder is many times slower at 4K. Only if no H.264/VP9 setting works in
 // hardware do we let the browser fall back to software (still H.264 first).
-async function pickEncoder(w, h, fps, bitrate) {
+async function pickEncoder(w, h, fps, bitrate, rateMode = null) {
   const tryCfg = async (codec, hw) => {
     const cfg = { codec, width: w, height: h, bitrate, framerate: fps, latencyMode: 'quality' };
+    if (rateMode) cfg.bitrateMode = rateMode;
     if (codec.startsWith('avc')) cfg.avc = { format: 'avc' };
     if (hw) cfg.hardwareAcceleration = 'prefer-hardware';
     try { if ((await VideoEncoder.isConfigSupported(cfg)).supported) { delete cfg.hardwareAcceleration; return cfg; } } catch (e) { /* next */ }
@@ -314,9 +315,21 @@ async function exportOnce(clip, plan, { onProgress = () => {}, signal } = {}, ro
   }
   const betweens = k => { const b = byFrame.get(k); return b && b.between.length ? b.between : null; };
   const bitrate = Math.min(80e6, Math.max(6e6, Math.round(outW * outH * fps * 0.22)));
-  const enc = await pickEncoder(outW, outH, fps, bitrate);
+  // speed test (Export → Speed test): 'constant' asks the encoder to hold the bitrate strictly
+  const rateWanted = (() => { try { return localStorage.getItem('macrocut.rate'); } catch (e) { return null; } })() === 'constant' ? 'constant' : null;
+  let enc = rateWanted ? await pickEncoder(outW, outH, fps, bitrate, 'constant').catch(() => null) : null;
+  const rateMode = enc ? 'constant' : 'variable';
+  if (!enc) enc = await pickEncoder(outW, outH, fps, bitrate);
   const tStart = activeNow();
-  const T = { upload: 0, render: 0, outWait: 0, encWait: 0, flowWait: 0, srcWait: 0, aheadWait: 0, analysis: 0 };
+  // Where the time goes. Main-thread work (each its own slice of the time, as only one runs at once): upload (frame
+  // onto the graphics chip), render (drawing commands), copyOff (finished frame copied off the graphics chip), wrap
+  // (frame handed to the encoder), mux (writing the file), analysis + focus (motion and focus build-up work),
+  // soundPrep (sound read/cleaned/encoded up front). Waits of the drawing/encoding side (one at a time): srcWait
+  // (next decoded frame), outWait (graphics chip finishing), encWait (encoder busy), flowWait (motion measuring);
+  // aheadWait: the reading side waiting for room.
+  const T = { upload: 0, render: 0, copyOff: 0, wrap: 0, mux: 0, analysis: 0, focus: 0, soundPrep: 0, outWait: 0, encWait: 0, flowWait: 0, srcWait: 0, aheadWait: 0 };
+  let encBytes = 0, maxInflight = 0;
+  const s0 = activeNow();
 
   // ── sound: read (or clean and encode) up front, it's small, so it can be written alongside the video as it goes ──
   const A = clip.audio;
@@ -335,6 +348,7 @@ async function exportOnce(clip, plan, { onProgress = () => {}, signal } = {}, ro
       soundNote = 'this phone couldn\'t make a sound track around the slowed parts, so the video is silent';
   }
   const withAudio = !!(plan.audio && (cleanEnc || (allNormal && A && A.description)));
+  const soundRoute = !withAudio ? 'none' : cleanEnc ? `${cleanEnc.mux} (re-encoded)` : 'aac (passed through)';
   const audioQ = cleanEnc ? cleanEnc.chunks.map(c => ({ chunk: c, ts: c.timestamp })) : [];
   if (withAudio && !cleanEnc) {
     let outT = 0;
@@ -360,6 +374,7 @@ async function exportOnce(clip, plan, { onProgress = () => {}, signal } = {}, ro
       i = j;
     }
   }
+  T.soundPrep = activeNow() - s0;
   const lookFor = typeof plan.look === 'function' ? plan.look : () => plan.look;
   const sink = new MP4Sink();
   const muxer = new Mp4Muxer.Muxer({
@@ -401,8 +416,10 @@ async function exportOnce(clip, plan, { onProgress = () => {}, signal } = {}, ro
           if (!encErr) encErr = Object.assign(new Error('The phone\'s replacement video encoder set itself up differently from the first one, so the video couldn\'t be continued'), { mismatch: true });
           encPoke(); return;
         }
-        encOut++;
+        encOut++; encBytes += chunk.byteLength;
+        const m0 = activeNow();
         muxer.addVideoChunk(chunk, meta); addAudioUpTo(chunk.timestamp);
+        T.mux += activeNow() - m0;
       },
       error: e => { if (encoder !== mine) return; encErr = e; encPoke(); },
     });
@@ -431,7 +448,10 @@ async function exportOnce(clip, plan, { onProgress = () => {}, signal } = {}, ro
     T.encWait += activeNow() - w0;
     if (canReopen()) await reopenEncoder();
     if (encErr) { vf.close(); throw encErr; }
+    const e0 = activeNow();
     encoder.encode(vf, { keyFrame: key || encFresh }); encFresh = false; vf.close(); encoded++;
+    T.wrap += activeNow() - e0;
+    if (encoded - encOut > maxInflight) maxInflight = encoded - encOut;
   };
   // A graphics chip reset (phones do this to pages off screen) leaves nothing to read back: stop rather than
   // write blank frames into the video.
@@ -462,15 +482,19 @@ async function exportOnce(clip, plan, { onProgress = () => {}, signal } = {}, ro
     const s = inflight.shift();
     const w0 = activeNow(); await R.waitFence(s.fence); s.fence = null; T.outWait += activeNow() - w0;
     if (R.gl.isContextLost()) throw gpuLost();
+    const c0 = activeNow();
     R.collect(s.pb, s.buf);
-    try { await encodeFrame(new VideoFrame(s.buf, { ...yuvInit, timestamp: s.ts }), s.key); }
+    const c1 = activeNow(); T.copyOff += c1 - c0;
+    const vf = new VideoFrame(s.buf, { ...yuvInit, timestamp: s.ts });
+    T.wrap += activeNow() - c1;
+    try { await encodeFrame(vf, s.key); }
     catch (e) { if (e && typeof e === 'object') e.fromYuv = true; throw e; }
   };
   const emit = async ts => {
     if (!encoder) openEncoder();
     const key = emitted % keyEvery === 0; emitted++;
     if (R.gl.isContextLost()) throw gpuLost();
-    if (!Y) { await encodeFrame(new VideoFrame(canvas, { timestamp: ts, duration: Math.round(1e6 / fps) }), key); return; }
+    if (!Y) { const w0 = activeNow(); const vf = new VideoFrame(canvas, { timestamp: ts, duration: Math.round(1e6 / fps) }); T.wrap += activeNow() - w0; await encodeFrame(vf, key); return; }
     if (inflight.length >= OUTQ) await finishOldest();
     const s = slots[slotI]; slotI = (slotI + 1) % OUTQ;
     s.fence = R.readYuvAsync(s.pb); s.ts = ts; s.key = key;
@@ -505,7 +529,10 @@ async function exportOnce(clip, plan, { onProgress = () => {}, signal } = {}, ro
   // keep at most two frames of focus work queued: otherwise decoding races ahead and queues minutes of GPU work.
   const dryFences = [];
   const focusStep = async (k, tex, info) => {
-    if (!(fb && fb.step(k, tex, info))) return;
+    if (!fb) return;
+    const f0 = activeNow(), stepped = fb.step(k, tex, info);
+    T.focus += activeNow() - f0;
+    if (!stepped) return;
     readCount++;
     if (dry) { dryFences.push(R.gl.fenceSync(R.gl.SYNC_GPU_COMMANDS_COMPLETE, 0)); R.gl.flush(); if (dryFences.length > 2) await R.waitFence(dryFences.shift()); }
   };
@@ -793,7 +820,8 @@ async function exportOnce(clip, plan, { onProgress = () => {}, signal } = {}, ro
   muxer.finalize();
   onProgress(1);
   const total = activeNow() - tStart;
-  const timing = { total, ...T, outMode: Y ? 'yuv' : 'canvas', encoderHw: enc.hw, workers: nWorkers };
+  const timing = { total, ...T, outMode: Y ? 'yuv' : 'canvas', encoderHw: enc.hw, workers: nWorkers, rateMode, targetBitrate: bitrate,
+    videoBitrate: emitted ? Math.round(encBytes * 8 / (emitted / fps)) : 0, maxInflight, soundRoute, outW, outH, fps };
   console.info('MacroCut timing ' + JSON.stringify(Object.fromEntries(Object.entries(timing).map(([k, v]) => [k, typeof v === 'number' ? Math.round(v) : v]))));
   return { blob: sink.blob('video/mp4'), codec: enc.cfg.codec, hardware: enc.hw, frames: emitted, hasAudio: withAudio, soundCleaned: !!cleanEnc && cleaned, slowSilent, soundCodec: cleanEnc ? cleanEnc.mux : withAudio ? 'aac' : null, soundNote, duration, interpolated: interpCount, cleaned: !!plan.denoise, focus: focusInfo,
     shortBy: salvaged ? Math.max(0, (ticks.length - emitted) / fps) : 0,
