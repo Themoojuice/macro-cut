@@ -3,8 +3,9 @@
   the export's own total; the done message names the biggest shares in plain words.
 - 📋 Copy speed report copies one line of JSON: what was made (size asked vs got), where the time went, what the
   phone's encoders could do instead (HEVC, strict size, AAC).
-- Hidden speed test settings (hold the word "Export"): frames route B and strict file size are used by the next export
-  and show in its report; while either is on the summary says so; back to A + usual hides that note.
+- Strict file size (constant bitrate) is the normal setting.
+- Hidden speed test settings (hold the word "Export"): frames route B and loose file size are used by the next export
+  and show in its report; while either is on the summary says so; back to A + strict hides that note.
 - A failed export still gets a report, with the error.
 usage: speed_report.py clip.mp4 [app_url]"""
 import asyncio, json, os, sys
@@ -57,7 +58,7 @@ async def main():
         check('file reads counted', r['side'].get('fileReads', 0) >= 1 and r['side'].get('fileReadMB', 0) > 0, str(r['side']))
         o = r['out']
         check('size asked vs got', o['targetMbps'] > 0 and o['mbps'] > 0 and o['MB'] > 0, f"{o['mbps']} of {o['targetMbps']} Mbps, {o['MB']} MB")
-        check('normal settings: route A, usual size, sound copied', o['route'] == 'gpu' and o['size'] == 'variable' and o['sound'] == 'copied' and r['asked']['route'] == 'gpu', f"{o['route']} {o['size']} {o['sound']}")
+        check('normal settings: route A, strict size, sound copied', o['route'] == 'gpu' and o['size'] == 'constant' and r['asked']['size'] == 'constant' and o['sound'] == 'copied' and r['asked']['route'] == 'gpu', f"{o['route']} {o['size']} {o['sound']}")
         c = r['caps']
         check('encoder abilities checked', all(k in c for k in ('hevc', 'strictSize', 'aac', 'opus')), str(c))
         check('clip described', r['clip']['w'] == 1280 and r['clip']['mbps'] > 0, str(r['clip']))
@@ -69,13 +70,13 @@ async def main():
         check('speed test settings hidden at first', not await pg.is_visible('#testSettings'))
         await pg.hover('#exportTitle'); await pg.mouse.down(); await pg.wait_for_timeout(900); await pg.mouse.up()
         check('holding "Export" shows them', await pg.is_visible('#testSettings'))
-        await pg.click('#routeGroup .pill-btn[data-route="canvas"]'); await pg.click('#sizeGroup .pill-btn[data-size="constant"]')
+        await pg.click('#routeGroup .pill-btn[data-route="canvas"]'); await pg.click('#sizeGroup .pill-btn[data-size="variable"]')
         summ = await pg.inner_text('#exportSummary')
         check('summary says test settings are on', 'speed test settings on' in summ, summ)
         await pg.click('#btnExportCancel'); await pg.wait_for_timeout(200)
         msg, r2 = await export(pg)
         check('route B used and reported', r2['out']['route'] == 'canvas' and r2['asked']['route'] == 'canvas' and 'canvasFrame' in r2['ms'], str(r2['out']))
-        check('strict size asked and reported', r2['asked']['size'] == 'constant' and r2['out']['size'] in ('constant', 'variable'), f"used {r2['out']['size']}")
+        check('loose size asked and reported', r2['asked']['size'] == 'variable' and r2['out']['size'] == 'variable', f"used {r2['out']['size']}")
         print(f"  route B: {r2['fps']} fps, {r2['out']['mbps']} of {r2['out']['targetMbps']} Mbps ({r2['out']['size']}); route A: {r['fps']} fps, {r['out']['mbps']} Mbps")
         # still on after a reload (stays set until changed back), shown even without holding
         await pg.reload(); await pg.wait_for_timeout(1500)
@@ -83,7 +84,7 @@ async def main():
         await pg.wait_for_function(f'{S}.clip && !document.getElementById("btnPlay").disabled', timeout=60000)
         await pg.click('#btnExport'); await pg.wait_for_timeout(200)
         check('settings kept and visible while on', await pg.is_visible('#testSettings') and 'speed test settings on' in await pg.inner_text('#exportSummary'))
-        await pg.click('#routeGroup .pill-btn[data-route="gpu"]'); await pg.click('#sizeGroup .pill-btn[data-size="variable"]')
+        await pg.click('#routeGroup .pill-btn[data-route="gpu"]'); await pg.click('#sizeGroup .pill-btn[data-size="constant"]')
         summ = await pg.inner_text('#exportSummary')
         check('back to normal: note gone', 'speed test settings on' not in summ and await pg.evaluate('localStorage.getItem("macrocut.out") === null && localStorage.getItem("macrocut.brmode") === null'), summ)
         await pg.click('#btnExportCancel')

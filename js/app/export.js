@@ -124,8 +124,8 @@ function redditSmaller() {
 function testGet(k) { try { return localStorage.getItem(k); } catch (e) { return null; } }
 function testSet(k, v) { try { if (v == null) localStorage.removeItem(k); else localStorage.setItem(k, v); } catch (e) { /* storage blocked */ } }
 function testRoute() { return testGet('macrocut.out') === 'canvas' ? 'canvas' : 'gpu'; }
-function testSize() { return testGet('macrocut.brmode') === 'constant' ? 'constant' : 'variable'; }
-function testOn() { return testRoute() !== 'gpu' || testSize() !== 'variable'; }
+function testSize() { return testGet('macrocut.brmode') === 'variable' ? 'variable' : 'constant'; }   // strict is the normal setting
+function testOn() { return testRoute() !== 'gpu' || testSize() !== 'constant'; }
 function renderTestSettings() {
   if (!$('testSettings')) return;
   $('testSettings').style.display = testShown || testOn() ? 'flex' : 'none';
@@ -239,7 +239,7 @@ export function initExport() {
         segments: expSegs, speed: state.speed, fps, outW: w, outH: h, maxBitrate: dest.maxBitrate,
         M: state.plan.M, look: t => lookAt(expSegs, baseLook, t), audio: state.exp.audio, sound, interp: state.smoothSlow, denoise: !!state.exp.clean,
         focus, C: focus && state.analysis ? state.analysis.C : null,
-        route: test.route === 'canvas' ? 'canvas' : undefined, bitrateMode: test.size === 'constant' ? 'constant' : dest.bitrateMode,
+        route: test.route === 'canvas' ? 'canvas' : undefined, bitrateMode: test.size === 'variable' ? 'variable' : (dest.bitrateMode || 'constant'),
       }, {
         signal: exportAbort.signal,
         onProgress: p => {
@@ -290,7 +290,7 @@ export function initExport() {
   $('exportSheet').addEventListener('click', e => { if (e.target === $('exportSheet') && !exportAbort) $('exportSheet').classList.remove('open'); });
   $('btnSave').onclick = () => exportResult && download(exportResult.blob, exportResult.name);
   document.querySelectorAll('#routeGroup .pill-btn').forEach(b => b.onclick = () => { testSet('macrocut.out', b.dataset.route === 'canvas' ? 'canvas' : null); renderExportOptions(); });
-  document.querySelectorAll('#sizeGroup .pill-btn').forEach(b => b.onclick = () => { testSet('macrocut.brmode', b.dataset.size === 'constant' ? 'constant' : null); renderExportOptions(); });
+  document.querySelectorAll('#sizeGroup .pill-btn').forEach(b => b.onclick = () => { testSet('macrocut.brmode', b.dataset.size === 'variable' ? 'variable' : null); renderExportOptions(); });
   {
     let hold = null;
     const title = $('exportTitle'), stop = () => { clearTimeout(hold); hold = null; };
