@@ -22,9 +22,12 @@ def boxes(path):
     return out
 
 def frames(path):
-    j = json.loads(subprocess.run(['ffprobe', '-v', 'error', '-show_entries', 'stream=codec_type,width,height', '-of', 'json', path], capture_output=True, text=True).stdout)
+    # decode with the range the file says it uses: the GPU route writes limited ("tv") range, the browser's canvas route
+    # full ("pc") range, both BT.709. (Decoding both as limited, as this test used to, made them look ~29 dB apart.)
+    j = json.loads(subprocess.run(['ffprobe', '-v', 'error', '-show_entries', 'stream=codec_type,width,height,color_range', '-of', 'json', path], capture_output=True, text=True).stdout)
     v = [s for s in j['streams'] if s['codec_type'] == 'video'][0]
-    raw = subprocess.run(['ffmpeg', '-v', 'error', '-i', path, '-vf', 'scale=in_color_matrix=bt709:in_range=tv,format=rgb24', '-f', 'rawvideo', '-'], capture_output=True).stdout
+    rng = 'pc' if v.get('color_range') == 'pc' else 'tv'
+    raw = subprocess.run(['ffmpeg', '-v', 'error', '-i', path, '-vf', f'scale=in_color_matrix=bt709:in_range={rng},format=rgb24', '-f', 'rawvideo', '-'], capture_output=True).stdout
     return np.frombuffer(raw, np.uint8).reshape(-1, v['height'], v['width'], 3).astype(np.float32), any(s['codec_type'] == 'audio' for s in j['streams'])
 
 async def export(pg, mode):
@@ -85,7 +88,8 @@ async def main():
     check('same number of frames', len(fa) == len(fb), f'{len(fa)} vs {len(fb)}')
     n = min(len(fa), len(fb))
     mse = ((fa[:n] - fb[:n]) ** 2).reshape(n, -1).mean(1); ps = 10 * np.log10(255 ** 2 / np.maximum(mse, 1e-6))
-    check('same picture (within encoding noise)', ps.min() > 30, f'PSNR mean {ps.mean():.1f} dB, min {ps.min():.1f} dB')
+    d = (fa[:n] - fb[:n]).reshape(-1, 3).mean(0)
+    check('same picture and colour (within encoding noise)', ps.min() > 36 and np.abs(d).max() < 1.5, f'PSNR mean {ps.mean():.1f} dB, min {ps.min():.1f} dB; mean colour difference {d.round(2)}')
     da = fa[:n].reshape(-1, 3).mean(0); db = fb[:n].reshape(-1, 3).mean(0)
     print(f'  mean RGB canvas {da.round(2)} vs GPU I420 {db.round(2)} (the canvas route depends on the browser\'s own converter)')
     bx = boxes(res['yuv'][0])
