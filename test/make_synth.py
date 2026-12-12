@@ -76,5 +76,6 @@ for k in range(N):
     frames[k] = np.clip(img * 255, 0, 255).astype(np.uint8)[..., ::-1]
     gts.append([float(a), float(b), float(px[k]), float(py[k])])
 np.save(out + '.npy', frames)
+frames.mean(-1).astype(np.uint8).tofile(out + '.gray')   # greyscale frames for the Node tests (misc.test.mjs)
 json.dump({'W': W, 'H': H, 'fps': FPS, 'gt': gts, 'S': S}, open(out + '.json', 'w'))
 print('ok', frames.shape)

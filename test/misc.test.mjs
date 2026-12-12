@@ -1,3 +1,5 @@
+// Framing maths + ROI tracking. usage: node test/misc.test.mjs CLIP (CLIP from test/make_synth.py: static subject;
+// make_hard.py's walking spider is not camera motion, so ROI tracking can't match its camera truth). Or: sh test/unit.sh
 import fs from 'node:fs';
 import assert from 'node:assert';
 import { MotionTracker, computeStabilisation, needZoom, framingBase, IDENT, invert, compose } from '../js/core.js';
