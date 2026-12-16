@@ -24,7 +24,7 @@ async def main():
         print('  table:\n   ' + (await pg.inner_text('#out')).replace('\n', '\n   '))
         check('test clip made and opened', R['source']['frames'] == 120 and R['source']['MB'] > 0, str(R['source']))
         ids = [r['id'] for r in R['runs']]
-        sets = ['A', 'O', 'N', 'K', 'L', 'B', 'S', 'Q', 'F', 'G']   # O / N / G: first look, look off, 1080p first look; K / L: 1 / 6 in flight
+        sets = ['A', 'O', 'P', 'N', 'K', 'L', 'B', 'Q', 'F', 'G']   # O / P / N / G: first look, Look v2 as shipped, look off, 1080p first look; K / L: 1 / 6 in flight
         check('twenty exports, mirrored order', ids == sets + sets[::-1] and all('fps' in r for r in R['runs']), str([(r['id'], r.get('error')) for r in R['runs']]))
         check('exports are the shorter test length', all(r['frames'] == 90 for r in R['runs']), str([r['frames'] for r in R['runs']]))
         for r in R['runs']:
