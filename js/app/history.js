@@ -92,8 +92,11 @@ let saveTimer = null;
 function scheduleSave() {
   noteEdit();
   if (!state.clip || !state.key) return;
-  clearTimeout(saveTimer); saveTimer = setTimeout(doSave, 900);
+  clearTimeout(saveTimer); saveTimer = setTimeout(() => { saveTimer = null; doSave(); }, 900);
 }
+// An edit saves 0.9 s after the last change. Leaving MacroCut (switching apps, closing, reloading) or opening another
+// clip inside that window saves it at once instead of losing it.
+function flushSave() { if (saveTimer) { clearTimeout(saveTimer); saveTimer = null; return doSave(); } }
 function snapshot() {
   const a = state.analysis;
   let ana = null;
@@ -161,6 +164,8 @@ function renderMyLooks() {
 }
 
 export function initHistory() {
+  document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden') flushSave(); });
+  window.addEventListener('pagehide', () => { flushSave(); });
   $('btnUndo').onclick = undo;   $('btnRedo').onclick = redo;
   window.addEventListener('pointerdown', () => { fingersDown++; }, true);
   window.addEventListener('pointerup', fingerUp, true);   window.addEventListener('pointercancel', fingerUp, true);
@@ -193,4 +198,4 @@ export function initHistory() {
   renderMyLooks();
 }
 
-export { applyProject, resetHistory, scheduleSave };
+export { applyProject, flushSave, resetHistory, scheduleSave };

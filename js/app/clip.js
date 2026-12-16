@@ -10,7 +10,7 @@ import { clearHeatmap, drawHeatmap, renderSegments, updatePlayhead } from './tim
 import { syncControls, updateSpeedInfo } from './controls.js';
 import { player, refreshSound, renderSound, resetSoundFor, syncSound } from './sound.js';
 import { clearUndo } from './stills.js';
-import { applyProject, resetHistory } from './history.js';
+import { applyProject, flushSave, resetHistory } from './history.js';
 
 // ───────────── loading ─────────────
 // Steps run one at a time, each with a time limit, so a stuck step reports itself instead of hanging.
@@ -27,6 +27,7 @@ function waitVideo(event, ms) {
 // Opens a clip. Resolves { ok: true }, or { ok: false, error, lost } (it has already told the user why).
 async function loadFile(file) {
   if (!file) return { ok: false, error: 'no file' };
+  await flushSave();   // the clip being left keeps its last change
   if (state.analysing) state.analysing.abort();
   let stepName = 'reading the file';
   const step = (name, msg) => { stepName = name; toast(msg); };
