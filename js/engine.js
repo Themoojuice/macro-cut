@@ -151,22 +151,32 @@ export function buildTimeline(clip, segments, speed, fps, opts = {}) {
 }
 
 const AVC = ['avc1.640034', 'avc1.640033', 'avc1.640032', 'avc1.64002A', 'avc1.640028', 'avc1.4D0028', 'avc1.42E028'];
+// HEVC (H.265) Main profile, highest level first. Only ever used in hardware, only when asked for (plan.codec 'hevc').
+const HEVC = ['hvc1.1.6.L153.B0', 'hvc1.1.6.L156.B0', 'hvc1.1.6.L183.B0', 'hvc1.1.6.L150.B0', 'hvc1.1.6.L123.B0'];
 const VP9 = ['vp09.00.51.08', 'vp09.00.41.08', 'vp09.00.10.08'];
 // The phone's video chip first: a software encoder is many times slower at 4K. Only if no H.264/VP9 setting works in
 // hardware do we let the browser fall back to software (still H.264 first).
 // bitrateMode 'constant' (strict size control) is tried first on each kind of encoder when asked for; the phone's
 // usual 'variable' mode overshoots the size it is given (4K60: ~100 Mbps for 80 asked).
-async function pickEncoder(w, h, fps, bitrate, bitrateMode = null) {
+// prefer 'hevc': the phone's hardware HEVC encoder first (on Brendan's S25 Ultra it is ~10% faster than H.264 at 4K,
+// and the browser-converts route is encoder-bound); without one, the usual H.264 search.
+async function pickEncoder(w, h, fps, bitrate, bitrateMode = null, prefer = 'avc') {
   const tryCfg = async (codec, hw, mode) => {
     const cfg = { codec, width: w, height: h, bitrate, framerate: fps, latencyMode: 'quality' };
     if (mode) cfg.bitrateMode = mode;
     if (codec.startsWith('avc')) cfg.avc = { format: 'avc' };
+    if (codec.startsWith('hvc')) cfg.hevc = { format: 'hevc' };
     if (hw) cfg.hardwareAcceleration = 'prefer-hardware';
     try { if ((await VideoEncoder.isConfigSupported(cfg)).supported) { delete cfg.hardwareAcceleration; return cfg; } } catch (e) { /* next */ }
     return null;
   };
   // (configured without the hint: the browser still picks the hardware it just confirmed, and can fall back to
   // software instead of failing if the chip is taken away mid-export)
+  if (prefer === 'hevc') {
+    for (const mode of bitrateMode && bitrateMode !== 'variable' ? [bitrateMode, null] : [null]) {
+      for (const codec of HEVC) { const cfg = await tryCfg(codec, true, mode); if (cfg) return { cfg, mux: 'hevc', hw: true, bitrateMode: mode || 'variable' }; }
+    }
+  }
   for (const hw of [true, false]) {
     for (const mode of bitrateMode && bitrateMode !== 'variable' ? [bitrateMode, null] : [null]) {
       for (const codec of AVC) { const cfg = await tryCfg(codec, hw, mode); if (cfg) return { cfg, mux: 'avc', hw, bitrateMode: mode || 'variable' }; }
@@ -174,6 +184,20 @@ async function pickEncoder(w, h, fps, bitrate, bitrateMode = null) {
     }
   }
   throw new Error(`No video encoder available for ${w}×${h}. Try a lower export resolution.`);
+}
+
+// Does this phone have a hardware HEVC encoder for a w×h @ fps export? (cached; for the export sheet's HEVC option)
+const hevcSeen = new Map();
+export function hevcHardware(w, h, fps) {
+  const key = `${w}x${h}@${fps}`;
+  if (!hevcSeen.has(key)) hevcSeen.set(key, (async () => {
+    if (typeof VideoEncoder === 'undefined') return false;
+    for (const codec of HEVC) {
+      try { if ((await VideoEncoder.isConfigSupported({ codec, width: w, height: h, bitrate: 20e6, framerate: fps, hardwareAcceleration: 'prefer-hardware', hevc: { format: 'hevc' } })).supported) return true; } catch (e) { /* next */ }
+    }
+    return false;
+  })());
+  return hevcSeen.get(key);
 }
 
 // What this phone's encoders could do for a w×h @ fps export (for the speed report; nothing is encoded):
@@ -330,13 +354,25 @@ export async function exportClip(clip, plan, opts = {}) {
     }
   } catch (e) { obs = null; }
   const withLong = r => { if (r && r.timing && r.timing.clock) Object.assign(r.timing.clock.side, { longTasks: long.n, longTaskMs: long.ms }); return r; };
-  try { return withLong(await exportOnce(clip, plan, opts, null)); }
-  catch (e) {
-    // The GPU → encoder route is new; if a phone's encoder rejects its frames, render again the old way.
-    if (!e || !e.retryCanvas) throw e;
-    console.warn('export: GPU frame route failed at the start, using the canvas route instead', e);
-    return withLong(await exportOnce(clip, plan, opts, 'canvas'));
-  } finally { if (obs) obs.disconnect(); }
+  const run = async (p, route) => {
+    try { return await exportOnce(clip, p, opts, route); }
+    catch (e) {
+      if (e && e.retryAvc && p.codec === 'hevc') {
+        console.warn('export: HEVC failed at the start, making it in H.264 instead', e);
+        const r = await run({ ...p, codec: 'avc' }, route);
+        if (r) r.codecFallback = String(e.message || e);
+        return r;
+      }
+      // If a phone's encoder rejects the GPU route's frames at the start, render again the browser-converts way.
+      if (e && e.retryCanvas && route !== 'canvas') {
+        console.warn('export: GPU frame route failed at the start, using the canvas route instead', e);
+        return run(p, 'canvas');
+      }
+      throw e;
+    }
+  };
+  try { return withLong(await run(plan, null)); }
+  finally { if (obs) obs.disconnect(); }
 }
 
 async function exportOnce(clip, plan, { onProgress = () => {}, signal } = {}, route = null) {
@@ -354,7 +390,7 @@ async function exportOnce(clip, plan, { onProgress = () => {}, signal } = {}, ro
   const bitrate = Math.min(cap, Math.max(Math.min(6e6, cap), Math.round(outW * outH * fps * 0.22)));
   // strict size control (constant bitrate) by default: on an S25 Ultra it is as fast as the usual variable mode and
   // lands near the size asked for (88 vs 80 Mbps at 4K60), where variable overshot by 27–64% (bench, 12 Dec 2026)
-  const enc = await pickEncoder(outW, outH, fps, bitrate, plan.bitrateMode || 'constant');
+  const enc = await pickEncoder(outW, outH, fps, bitrate, plan.bitrateMode || 'constant', plan.codec === 'hevc' ? 'hevc' : 'avc');
   const tStart = activeNow();
   const T = { upload: 0, render: 0, outWait: 0, encWait: 0, flowWait: 0, srcWait: 0, aheadWait: 0, analysis: 0 };
   // SW: every moment of the export in exactly one bucket (they add up to the total); T: the older overlapping timers
@@ -446,7 +482,9 @@ async function exportOnce(clip, plan, { onProgress = () => {}, signal } = {}, ro
           encPoke(); return;
         }
         encOut++;
-        SW.sync('mux', () => { muxer.addVideoChunk(chunk, meta); addAudioUpTo(chunk.timestamp); });
+        // the file writer refusing a frame (e.g. frames out of order) ends the export cleanly, not as a stray error
+        try { SW.sync('mux', () => { muxer.addVideoChunk(chunk, meta); addAudioUpTo(chunk.timestamp); }); }
+        catch (e) { if (!encErr) encErr = e && typeof e === 'object' ? Object.assign(e, { muxFail: true }) : new Error(String(e)); encPoke(); }
       },
       error: e => { if (encoder !== mine) return; encErr = e; encPoke(); },
     });
@@ -824,7 +862,9 @@ async function exportOnce(clip, plan, { onProgress = () => {}, signal } = {}, ro
       try { await flushOut(); } catch (e2) { console.warn('salvage flush', e2); }
     } else {
       closeEncoder(); if (fb) fb.dispose(); if (motion) motion.close(); R.dispose();
-      if (Y && emitted <= 30 && e && typeof e === 'object' && (e.fromYuv || e === encErr) && !(signal && signal.aborted)) e.retryCanvas = true;
+      // HEVC that fails at the start (a phone whose HEVC encoder or file layout we can't use): make it in H.264 instead
+      if (enc.mux === 'hevc' && emitted <= 30 && e && typeof e === 'object' && !(signal && signal.aborted)) e.retryAvc = true;
+      else if (Y && emitted <= 30 && e && typeof e === 'object' && (e.fromYuv || e === encErr) && !(signal && signal.aborted)) e.retryCanvas = true;
       throw e;
     }
   }

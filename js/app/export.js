@@ -2,7 +2,7 @@
 // Part of the app split out of js/app.js; js/app.js runs every part's init() in order.
 import { resolveLook } from '../look.js';
 import { lookAt } from '../core.js';
-import { exportClip, probeCaps } from '../engine.js';
+import { exportClip, hevcHardware, probeCaps } from '../engine.js';
 import { BUCKET_WORDS } from '../stopwatch.js';
 import { saveLastExport, loadLastExport, copyRange } from '../store.js';
 import { holdPage } from './guard.js';
@@ -51,6 +51,13 @@ function renderExportOptions() {
     $('resHint').textContent = `${DEST[state.exp.res].hint} ${w}×${h}, about ${Math.round(mbps * 60 / 8 / 10) * 10 || Math.round(mbps * 60 / 8)} MB a minute.`;
   }
   pills('fpsGroup', 'fps', state.exp.fps);
+  // HEVC: only for the YouTube sizes (Reddit and messages want H.264 everywhere), only with a hardware HEVC encoder
+  {
+    const [w, h] = exportDims(), want = HEVC_SIZES.has(state.exp.res), fps = exportFps();
+    $('expHevc').checked = !!state.exp.hevc;
+    if (!want) $('hevcRow').style.display = 'none';
+    else hevcUsable(w, h, fps).then(ok => { if (HEVC_SIZES.has(state.exp.res)) $('hevcRow').style.display = ok ? '' : 'none'; });
+  }
   $('expAudio').checked = state.exp.audio;
   $('expClean').checked = !!state.exp.clean;
   if (!FOCUS_HINT[state.exp.focus]) state.exp.focus = 'off';
@@ -62,6 +69,12 @@ function renderExportOptions() {
   $('exportSummary').textContent = `${total.toFixed(1)} s · ${exportFps()} fps · ${state.analysis && state.stab.on ? `steadied (${LEVELS[state.stab.level].label})` : 'not steadied'} · ${state.exp.clean ? 'extra clean · ' : ''}${state.clip.audio && state.exp.audio ? `${state.sound.on ? 'clean sound' : 'sound'}${anySlow() ? ' (slowed parts silent)' : ''} · ` : 'no sound · '}${state.exp.focus !== 'off' ? `focus ${state.exp.focus === 'full' ? 'sharp from the start' : 'build-up'} · ` : ''}${speeds.size > 1 ? 'mixed speeds' : speedLabel([...speeds][0]) + ' speed'}${state.segments.some(x => x.look) ? ' · per-part looks' : ''}${testOn() ? ' · speed test settings on' : ''}`;
   renderTestSettings();
 }
+const HEVC_SIZES = new Set(['source', '1440']);
+// the codec an export at size k uses: HEVC when it's switched on, the size is a YouTube one and the phone has it
+// (an HEVC export that had to fall back to H.264 switches HEVC off for this Chrome version: no retrying every time)
+const hevcBroken = () => testGet('macrocut.hevcBroken') === chromeMajor();
+const hevcUsable = (w, h, fps) => hevcBroken() ? Promise.resolve(false) : hevcHardware(w, h, fps);
+async function codecFor(k, w, h, fps) { return state.exp.hevc && HEVC_SIZES.has(k) && await hevcUsable(w, h, fps) ? 'hevc' : 'avc'; }
 // ── never lose a finished video: it saves itself, stays one tap away, and survives closing or reloading ──
 let lastExport = null;
 function renderLastExport() {
@@ -142,12 +155,12 @@ function testOn() { return testRoute() !== 'auto' || testSize() !== 'constant'; 
 const RACE_V = 1, PICK_KEY = 'macrocut.routePick';
 const chromeMajor = () => { const v = (navigator.userAgentData && navigator.userAgentData.brands || []).find(b => /Chrome|Chromium/.test(b.brand)); return v ? v.version : ((navigator.userAgent.match(/Chrome\/(\d+)/) || [])[1] || '?'); };
 const sizeClass = (w, h) => w * h >= 6e6 ? '4k' : w * h >= 3e6 ? '1440' : 'hd';
-const pickKey = (w, h) => `${RACE_V}|${chromeMajor()}|${sizeClass(w, h)}`;
+const pickKey = (w, h, codec = 'avc') => `${RACE_V}|${chromeMajor()}|${sizeClass(w, h)}${codec === 'hevc' ? '|hevc' : ''}`;
 function routePicks() { try { return JSON.parse(testGet(PICK_KEY) || '{}') || {}; } catch (e) { return {}; } }
 export function forgetRoutePicks() { testSet(PICK_KEY, null); }
 // Resolves 'gpu' or 'canvas' (or null when cancelled). plan: the export's own plan; clip: what it reads from.
 async function pickRoute(clip, plan, w, h, signal, say) {
-  const key = pickKey(w, h), known = routePicks()[key];
+  const key = pickKey(w, h, plan.codec), known = routePicks()[key];
   if (known && (known.route === 'gpu' || known.route === 'canvas')) return { route: known.route, race: known, fresh: false };
   const s0 = plan.segments[0], win = Math.min(1, s0.end - s0.start);
   if (!(win >= 0.5)) return { route: 'gpu', race: null, fresh: false };   // too short to race: the usual route
@@ -194,7 +207,7 @@ function speedReport(res, { w, h, fps, secs, test, made = state.exp.res, error =
       chrome: ver ? ver.version : ((navigator.userAgent.match(/Chrome\/(\d+)/) || [])[1] || null),
       cores: navigator.hardwareConcurrency || null, memGB: navigator.deviceMemory || null, screenHz: hz,
       clip: clip && { w: clip.dispW, h: clip.dispH, fps: round(clip.fps), codec: clip.codec, secs: round(clip.duration), mbps: round(clip.file.size * 8 / clip.duration / 1e6) },
-      asked: { w, h, fps, made, route: test.route, routeUsed: test.routeUsed || null, race: test.race || null, size: test.size, steadied: !!(state.analysis && state.stab.on), level: state.stab.level, clean: !!state.exp.clean, focus: state.exp.focus, inBetween: !!state.smoothSlow, sound: !!(state.exp.audio && clip && clip.audio), soundCleaned: !!(state.sound.on && state.exp.audio) },
+      asked: { w, h, fps, made, codec: state.exp.hevc ? 'hevc' : 'avc', route: test.route, routeUsed: test.routeUsed || null, race: test.race || null, size: test.size, steadied: !!(state.analysis && state.stab.on), level: state.stab.level, clean: !!state.exp.clean, focus: state.exp.focus, inBetween: !!state.smoothSlow, sound: !!(state.exp.audio && clip && clip.audio), soundCleaned: !!(state.sound.on && state.exp.audio) },
       wallS: round(secs),
     };
     if (res) {
@@ -218,6 +231,7 @@ export function initExport() {
   document.querySelectorAll('#fpsGroup .pill-btn').forEach(b => b.onclick = () => { state.exp.fps = b.dataset.fps; persist(); renderExportOptions(); });
   document.querySelectorAll('#focusGroup .pill-btn').forEach(b => b.onclick = () => { state.exp.focus = b.dataset.focus; persist(); renderExportOptions(); });
   $('expAudio').onchange = e => { state.exp.audio = e.target.checked; persist(); };
+  $('expHevc').onchange = e => { state.exp.hevc = e.target.checked; persist(); renderExportOptions(); };
   $('expClean').onchange = e => { state.exp.clean = e.target.checked; persist(); renderExportOptions(); };     // { blob, name, at }
   loadLastExport().then(x => { if (x && x.blob && !lastExport) { lastExport = x; renderLastExport(); } }).catch(() => {});
   $('btnLastSave').onclick = () => { if (lastExport) { download(lastExport.blob, lastExport.name); toast('Saving to your phone\'s Downloads', 2000); } };
@@ -288,6 +302,7 @@ export function initExport() {
         M: state.plan.M, look: t => lookAt(expSegs, baseLook, t), audio: state.exp.audio, sound, interp: state.smoothSlow, denoise: !!state.exp.clean,
         focus, C: focus && state.analysis ? state.analysis.C : null,
         bitrateMode: test.size === 'variable' ? 'variable' : (dest.bitrateMode || 'constant'),
+        codec: await codecFor(k, w, h, fps),
       };
       if (test.route === 'auto') {
         const pick = await pickRoute(clipX, plan, w, h, exportAbort.signal, m => { $('exportMsg').textContent = m; });
@@ -324,7 +339,8 @@ export function initExport() {
         where = ` Speed: ${(res.frames / (C.total / 1000)).toFixed(1)} frames a second, ${res.hardware ? 'hardware' : 'software'} encoder${parts.length ? `; time went on ${parts.join(', ')}` : ''}.`;
       }
       lastDiag = speedReport(res, { w, h, fps, secs, test, made: k });
-      $('exportMsg').innerHTML = `<b>✓ Saved to your phone's Downloads</b> as ${name}. Done in ${secs < 90 ? `${secs.toFixed(0)} s` : `${(secs / 60).toFixed(1)} min`}: ${(res.blob.size / 1e6).toFixed(1)} MB, ${res.frames} frames, ${res.codec.startsWith('avc') ? 'H.264' : 'VP9'}${res.hasAudio ? (res.soundCleaned ? ` + cleaned sound (${res.soundCodec === 'opus' ? 'Opus' : 'AAC'})` : ' + audio') + (res.slowSilent ? ' (slowed parts silent)' : '') : ''}${res.interpolated ? `, ${res.interpolated} in-between frames created` : ''}${res.cleaned ? ', extra clean' : ''}${res.focus ? `, focus ${res.focus.mode === 'full' ? 'sharp from the start' : 'build-up'}` : ''}.${res.soundNote ? ` Note: ${res.soundNote}.` : ''}${res.shortBy ? ` The phone stopped reading the clip near the end, so it finishes ${res.shortBy < 1 ? 'a moment' : `${res.shortBy.toFixed(1)} s`} early.` : ''}${res.rebuilt && (res.rebuilt.decoder || res.rebuilt.encoder) ? ' The phone took the video hardware back partway (MacroCut was probably off screen); it picked up where it left off.' : ''} If it isn't in Downloads, tap Save again; it also stays under Export until your next video.${where}`;
+      $('exportMsg').innerHTML = `<b>✓ Saved to your phone's Downloads</b> as ${name}. Done in ${secs < 90 ? `${secs.toFixed(0)} s` : `${(secs / 60).toFixed(1)} min`}: ${(res.blob.size / 1e6).toFixed(1)} MB, ${res.frames} frames, ${res.codec.startsWith('avc') ? 'H.264' : res.codec.startsWith('hvc') ? 'HEVC' : 'VP9'}${res.hasAudio ? (res.soundCleaned ? ` + cleaned sound (${res.soundCodec === 'opus' ? 'Opus' : 'AAC'})` : ' + audio') + (res.slowSilent ? ' (slowed parts silent)' : '') : ''}${res.interpolated ? `, ${res.interpolated} in-between frames created` : ''}${res.cleaned ? ', extra clean' : ''}${res.focus ? `, focus ${res.focus.mode === 'full' ? 'sharp from the start' : 'build-up'}` : ''}.${res.soundNote ? ` Note: ${res.soundNote}.` : ''}${res.codecFallback ? ' HEVC didn\'t work on this phone, so this one is H.264, and HEVC is switched off.' : ''}${res.shortBy ? ` The phone stopped reading the clip near the end, so it finishes ${res.shortBy < 1 ? 'a moment' : `${res.shortBy.toFixed(1)} s`} early.` : ''}${res.rebuilt && (res.rebuilt.decoder || res.rebuilt.encoder) ? ' The phone took the video hardware back partway (MacroCut was probably off screen); it picked up where it left off.' : ''} If it isn't in Downloads, tap Save again; it also stays under Export until your next video.${where}`;
+      if (res.codecFallback) { testSet('macrocut.hevcBroken', chromeMajor()); state.exp.hevc = false; persist(); }
       madeLast = k;
       setExportUI('done');
       if (!opt.batch) finishedAlert(true, `${name} is saved to Downloads.`);
