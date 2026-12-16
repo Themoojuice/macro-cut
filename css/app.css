@@ -156,6 +156,13 @@ input[type="range"] { flex: 1; accent-color: var(--accent); min-width: 0; height
 .dock-item .icon { font-size: 17px; }
 .dock-item.active { color: var(--accent); }
 
+/* the note shown when Back is pressed mid-export (js/app/guard.js): fixed and above the sheets, which cover the toast */
+.guard-note {
+  position: fixed; top: calc(12px + env(safe-area-inset-top)); left: 50%; transform: translateX(-50%); z-index: 70;
+  background: rgba(14,18,24,0.96); border: 1px solid var(--accent); padding: 8px 14px; border-radius: 16px;
+  font-size: 13px; font-weight: 600; display: none; width: max-content; max-width: calc(100% - 32px); text-align: center;
+  pointer-events: none; box-shadow: 0 4px 16px rgba(0,0,0,0.6);
+}
 .sheet-backdrop { position: fixed; inset: 0; background: rgba(0,0,0,0.6); display: none; z-index: 50; align-items: flex-end; justify-content: center; }
 .sheet-backdrop.open { display: flex; }
 .sheet {

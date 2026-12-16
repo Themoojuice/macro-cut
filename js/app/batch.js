@@ -7,6 +7,7 @@ import { keepAwake, loadFile, pause } from './clip.js';
 import { setStabOn, syncControls } from './controls.js';
 import { batchExport, finishedAlert, prepareAlerts, stopExport } from './export.js';
 import { ensureAnalysis } from './stills.js';
+import { holdPage } from './guard.js';
 
 const LOOKS = [['natural', 'Natural'], ['pop', 'Spood pop'], ['off', 'Off'], ['this', 'Like the clip on screen']];
 const B = { files: [], rows: [], level: 'medium', look: 'natural', res: 'source', audio: true, running: false, stopped: false, thisLook: null };
@@ -76,6 +77,11 @@ function openBatch(files) {
 }
 
 async function runBatch() {
+  // leaving the page mid-batch loses the clip being made: Back stays in MacroCut until the batch ends
+  const release = holdPage('Your clips are still being steadied, so Back is switched off until they\'re done. To stop, tap Stop.');
+  try { await batchLoop(); } finally { release(); }
+}
+async function batchLoop() {
   B.running = true; B.stopped = false; pause(); prepareAlerts();
   const keep = { focus: state.exp.focus, clean: state.exp.clean, audio: state.exp.audio };
   state.exp.focus = 'off'; state.exp.clean = false; state.exp.audio = B.audio;   // plain steadied exports: no focus build-up or extra clean
