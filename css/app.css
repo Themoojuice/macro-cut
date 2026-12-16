@@ -248,6 +248,17 @@ details#stabMore summary { font-size: 13px; color: var(--text-muted); cursor: po
 .look-row.two-sided .slider-wrap::before { top: 7px; bottom: 7px; z-index: 0; }
 .look-row input[type="range"] { position: relative; z-index: 1; }
 
+/* Steady a batch */
+#batchSheet .sheet { max-height: 92vh; overflow-y: auto; }
+.batch-list { display: flex; flex-direction: column; gap: 8px; }
+.batch-row { display: flex; flex-direction: column; gap: 4px; padding: 8px 10px; background: var(--bg-elevated); border-radius: 8px; }
+.batch-name { font-size: 13px; font-weight: 600; overflow-wrap: anywhere; }
+.batch-msg { font-size: 12px; color: var(--text-muted); overflow-wrap: anywhere; }
+.batch-row.done .batch-msg { color: var(--accent); }
+.batch-row.failed .batch-msg { color: var(--warn); }
+.batch-row .bar { background: #2b323f; height: 6px; }
+.batch-row .pill-btn { align-self: flex-start; padding: 6px 10px; font-size: 12px; }
+
 /* Export: last finished video, always one tap away */
 .last-export { display: flex; flex-direction: column; gap: 6px; padding: 10px; border: 1px solid var(--accent); border-radius: 9px; background: var(--accent-dim); }
 .last-export .hint { color: var(--text-main); }

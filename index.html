@@ -6,7 +6,7 @@
   <meta name="theme-color" content="#0b0d10" />
   <title>MacroCut</title>
   <link rel="manifest" href="manifest.json" />
-  <link rel="stylesheet" href="css/app.css?v=30" />
+  <link rel="stylesheet" href="css/app.css?v=31" />
   <script src="vendor/mp4box.all.min.js"></script>
   <script src="vendor/mp4-muxer.js"></script>
 </head>
@@ -14,7 +14,7 @@
   <div class="top-bar">
     <div class="top-left">
       <button class="icon-btn" id="btnOpen" title="Open video">📂</button>
-      <input type="file" id="fileInput" accept="video/mp4,video/quicktime,.mp4,.mov,.m4v" hidden />
+      <input type="file" id="fileInput" accept="video/mp4,video/quicktime,.mp4,.mov,.m4v" multiple hidden />
       <span class="badge-pill" id="metaBadge">No clip</span>
     </div>
     <div class="top-right">
@@ -39,6 +39,7 @@
       <h1>MacroCut</h1>
       <p>Macro stabiliser for handheld spood footage: tracks shift, rotation and focus-breathing zoom, then sharpens and grades on the GPU. Everything stays on your phone.</p>
       <button type="button" id="btnOpen2">Select macro video</button>
+      <p class="hint">Pick several clips to steady and export them all in one go.</p>
     </div>
   </div>
 
@@ -98,6 +99,7 @@
       </div>
       <div class="hint" id="levelDesc"></div>
       <div class="stat" id="stabStatus"></div>
+      <button class="btn-ghost" id="btnBatchPick" style="align-self:flex-start">🎞️ Steady several clips at once…</button>
       <details id="stabMore">
         <summary>More options</summary>
         <div class="more-body">
@@ -313,7 +315,32 @@
     </div>
   </div>
 
+  <div class="sheet-backdrop" id="batchSheet">
+    <div class="sheet">
+      <h2 id="batchTitle">Steady clips</h2>
+      <div id="batchOptions" style="display:flex;flex-direction:column;gap:10px">
+        <div class="hint">Each clip is opened, steadied and exported in turn, then saved to Downloads. If you edited a clip before, its trim is kept.</div>
+        <div class="section-label">Steadiness</div>
+        <div class="pill-group" id="batchLevel"></div>
+        <div class="hint" id="batchLevelDesc"></div>
+        <div class="section-label">Look</div>
+        <div class="pill-group" id="batchLook"></div>
+        <div class="section-label">Made for</div>
+        <div class="pill-group" id="batchRes"></div>
+        <div class="hint" id="batchResHint"></div>
+        <label class="toggle"><input type="checkbox" id="batchAudio" /> Keep sound</label>
+      </div>
+      <div class="batch-list" id="batchList"></div>
+      <div class="hint" id="batchNote" style="display:none">Keep MacroCut on screen; the phone can lie face-down, the screen stays on by itself. It buzzes when all are done.</div>
+      <div class="row-end">
+        <button class="btn-ghost" id="btnBatchClose">Close</button>
+        <button class="btn-ghost" id="btnBatchShare" style="display:none">Share all</button>
+        <button class="btn-primary" id="btnBatchGo">Steady &amp; export all</button>
+      </div>
+    </div>
+  </div>
+
   <video id="video" playsinline muted preload="auto" style="position:fixed;left:-9999px;top:-9999px;width:2px;height:2px;opacity:0;pointer-events:none"></video>
-  <script type="module" src="js/app.js?v=30"></script>
+  <script type="module" src="js/app.js?v=31"></script>
 </body>
 </html>
