@@ -5,9 +5,12 @@
 //   B  4K, frames route B (the browser's canvas conversion)
 //   S  4K, route A, strict size control (constant bitrate)
 //   Q  1440p   F  1080p                                          — how much smaller presets would save
-//   O  4K like A, with the first look (before 16 Dec)   N  4K like A, look off   G  1080p with the first look
+//   O  4K like A, with the first look (before 16 Dec)   P  4K like A, Look v2 as first shipped (16 Dec)
+//   N  4K like A, look off   G  1080p with the first look       (S, loose size, only with ?only=…S)
 //                                                                — what the look costs, old vs new, on this phone
-// each twice, in mirrored order (A O N B S Q F G G F Q S B N O A), so a device that slows down as it warms up slows every
+//   K / L  4K like A with 1 / 6 frames in flight (normal 3)      — does reading back wait on queued GPU work?
+// and, first, the bare cost of reading one frame back from the GPU (js/readback-probe.js; skip with ?only=… w/o R)
+// each twice, in mirrored order (A O P N K L B Q F G G F Q B L K N P O A), so a device that slows down as it warms up slows every
 // setting about equally (a straight-line slowdown cancels out in each pair's average), and times the bare video encoders (H.264 and, where the device has one, HEVC; usual and strict size control).
 // Each export's time is split into buckets that add up to 100% (js/stopwatch.js). Nothing is saved.
 // URL options (for tests): ?w=&h=&secs=&fps=&runs=A,B&enc=0
@@ -17,6 +20,8 @@ import { exportClip, probeCaps } from './engine.js';
 import { computeStabilisation } from './core.js';
 import { defaultLook, resolveLook, NEUTRAL } from './look.js';
 import { Renderer as RendererV1, DEFAULT_LOOK as LOOK_V1 } from './gpu_v1.js';
+import { Renderer as RendererV2 } from './gpu_v2.js';
+import { probeReadback } from './readback-probe.js';
 import { BUCKET_WORDS } from './stopwatch.js';
 
 const $ = id => document.getElementById(id);
@@ -148,18 +153,34 @@ async function main() {
   const look = resolveLook(defaultLook());
   const plan = (w, h, x = {}) => ({ segments: [{ start: 0, end: Math.min(clip.duration, OUT_SECS) }], speed: 1, fps: FPS, outW: even(w), outH: even(h), M: st.M, look, audio: false, sound: null, interp: false, denoise: false, focus: null, C: null, route: 'gpu', ...x });
 
+  // ── reading a finished frame back from the GPU, on its own (js/readback-probe.js) ──
+  R.readback = [];
+  if (!ONLY || ONLY.includes('R')) {
+    addRow(['Reading one frame back from the GPU', 'idle ms (GB/s)', 'behind queued work / plain readPixels', 'WebGPU ms (copy part)'], true);
+    for (const [w, h] of [[W, H], [W / 2, H / 2]]) {
+      status(`Timing frame read-back at ${h}p…`, 0.11);
+      const r = await probeReadback(w, h);
+      R.readback.push(r);
+      addRow([`${h}p I420 (${r.MB} MB)${r.error ? ' ✗ ' + r.error : ''}`, r.idleMs != null ? `${r.idleMs} (${r.idleGBs})` : '–',
+        r.busyMs != null ? `${r.busyMs} behind ${r.loadMs} ms of work / ${r.syncMs}` : '–', r.webgpuMs != null ? `${r.webgpuMs} (${r.webgpuCopyMs})` : (r.webgpu || '–')]);
+    }
+  }
+
   // ── exports ──
   const sc = s => [W * s, H * s];
   const SETS = [
     { id: 'A', label: `${H}p · route A · strict size (normal)`, wh: sc(1), x: { bitrateMode: 'constant' } },
     { id: 'O', label: `${H}p · like A, first look (before 16 Dec)`, wh: sc(1), x: { bitrateMode: 'constant', Renderer: RendererV1, look: LOOK_V1 } },
+    { id: 'P', label: `${H}p · like A, Look v2 as first shipped (16 Dec)`, wh: sc(1), x: { bitrateMode: 'constant', Renderer: RendererV2 } },
     { id: 'N', label: `${H}p · like A, look off`, wh: sc(1), x: { bitrateMode: 'constant', look: { ...NEUTRAL } } },
+    { id: 'K', label: `${H}p · like A, 1 frame in flight`, wh: sc(1), x: { bitrateMode: 'constant', outq: 1 } },
+    { id: 'L', label: `${H}p · like A, 6 frames in flight`, wh: sc(1), x: { bitrateMode: 'constant', outq: 6 } },
     { id: 'B', label: `${H}p · route B (browser converts)`, wh: sc(1), x: { route: 'canvas' } },
-    { id: 'S', label: `${H}p · route A · loose size (old default)`, wh: sc(1), x: { bitrateMode: 'variable' } },
+    { id: 'S', label: `${H}p · route A · loose size (old default)`, wh: sc(1), x: { bitrateMode: 'variable' }, extra: true },
     { id: 'Q', label: `${Math.round(H * 2 / 3)}p · route A`, wh: sc(2 / 3) },
     { id: 'F', label: `${Math.round(H / 2)}p · route A`, wh: sc(1 / 2) },
     { id: 'G', label: `${Math.round(H / 2)}p · like F, first look`, wh: sc(1 / 2), x: { Renderer: RendererV1, look: LOOK_V1 } },
-  ].filter(r => !ONLY || ONLY.includes(r.id));
+  ].filter(r => ONLY ? ONLY.includes(r.id) : !r.extra);   // extra: only when asked for (?only=…)
   const order = [...SETS, ...SETS.slice().reverse()];
   addRow(['Export (each run twice)', 'frames/s', 'where the time went', 'Mbps got / asked'], true);
   R.runs = [];

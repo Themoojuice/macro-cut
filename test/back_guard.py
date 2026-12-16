@@ -75,7 +75,10 @@ async def main():
         await pg.click('#btnExport'); await pg.click('#btnExportGo')
         await pg.wait_for_function(f'{PCT} >= 1', timeout=300000)
         check('second export: held again', await pg.evaluate(SPARE) and await pg.evaluate(BLOCKS))
-        await pg.click('#btnExportCancel'); await pg.wait_for_timeout(1500)
+        await pg.click('#btnExportCancel')
+        for _ in range(60):   # the export winds down and the preview reloads first (~2 s here)
+            if not await pg.evaluate(SPARE) and not await pg.evaluate(BLOCKS): break
+            await pg.wait_for_timeout(250)
         check('cancelled: nothing held', not await pg.evaluate(SPARE) and not await pg.evaluate(BLOCKS))
 
         # ── 3. after it all, Back leaves normally (one press, no dead press) ──

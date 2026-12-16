@@ -495,7 +495,7 @@ async function exportOnce(clip, plan, { onProgress = () => {}, signal } = {}, ro
     if (mode !== 'canvas') { new VideoFrame(new Uint8Array(16 * 16 * 3 / 2), { format: 'I420', codedWidth: 16, codedHeight: 16, timestamp: 0 }).close(); yuvOut = true; }
   } catch (e) { yuvOut = false; }
   const Y = yuvOut ? R.useYuvOutput(true) : null;
-  const OUTQ = 3, slots = [], inflight = [];
+  const OUTQ = Math.max(1, Math.min(8, plan.outq || 3)), slots = [], inflight = [];   // plan.outq: bench.html tries others
   if (Y) for (let i = 0; i < OUTQ; i++) slots.push({ pb: R.makePackBuffer(Y.bytes), buf: new Uint8Array(Y.bytes), fence: null, ts: 0, key: false });
   let slotI = 0;
   const keyEvery = Math.max(1, Math.round(fps * 2));

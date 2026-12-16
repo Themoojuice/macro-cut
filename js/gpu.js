@@ -426,23 +426,27 @@ void main() {
 
 // Separable Gaussian, two taps per read: each pair of neighbouring weights is one filtered read placed between them
 // (the source must have LINEAR filtering), so a radius-r blur costs about r + 1 reads instead of 2r + 1.
-const FS_BLUR = `#version 300 es
+// Built per radius, so every loop has a fixed length (phone GPU compilers unroll those) and reads say "level 0"
+// (no derivative work). With two radii it blurs two pictures in one pass, into two outputs: at 4K the light and the
+// wide blur share their passes (u_tex → o0 light, u_tex2 → o1 wide).
+function blurSrc(nr, wr) {
+  const one = (R, tex, k, out) => `{
+    vec4 a = textureLod(${tex}, uv, 0.0); float ws = 1.0;
+    for (int i = 1; i <= ${R}; i += 2) {
+      float w1 = exp(float(i * i) * ${k}), w2 = i + 1 <= ${R} ? exp(float((i + 1) * (i + 1)) * ${k}) : 0.0, w = w1 + w2;
+      vec2 d = st * ((float(i) * w1 + float(i + 1) * w2) / w);
+      a += w * (textureLod(${tex}, uv + d, 0.0) + textureLod(${tex}, uv - d, 0.0)); ws += 2.0 * w;
+    }
+    ${out} = a / ws; }`;
+  return `#version 300 es
 precision highp float;
-uniform sampler2D u_tex; uniform vec2 u_dir; uniform float u_sigma; uniform int u_rad;
-out vec4 o;
+uniform sampler2D u_tex; uniform sampler2D u_tex2; uniform vec2 u_dir; uniform float u_k, u_k2;
+layout(location = 0) out vec4 o0;${wr ? '\nlayout(location = 1) out vec4 o1;' : ''}
 void main(){
-  vec2 sz = vec2(textureSize(u_tex, 0)), uv = gl_FragCoord.xy / sz;
-  vec4 acc = texture(u_tex, uv); float ws = 1.0, k = -0.5 / (u_sigma * u_sigma);
-  for (int i = 1; i <= 24; i += 2) {
-    if (i > u_rad) break;
-    float w1 = exp(float(i * i) * k), w2 = i + 1 <= u_rad ? exp(float((i + 1) * (i + 1)) * k) : 0.0;
-    float w = w1 + w2;
-    vec2 d = u_dir * ((float(i) * w1 + float(i + 1) * w2) / w) / sz;
-    acc += w * (texture(u_tex, uv + d) + texture(u_tex, uv - d));
-    ws += 2.0 * w;
-  }
-  o = acc / ws;
+  vec2 sz = vec2(textureSize(u_tex, 0)), uv = gl_FragCoord.xy / sz, st = u_dir / sz;
+  ${one(nr, 'u_tex', 'u_k', 'o0')}${wr ? '\n  ' + one(wr, 'u_tex2', 'u_k2', 'o1') : ''}
 }`;
+}
 
 // Half-size copy: colour = 2×2 average; alpha = how much detail is here (luma range over ±1 HD pixel, each tap itself a
 // 2×2 average so grain counts for little). Blurred together with the colour, alpha becomes a smooth "subject vs
@@ -454,10 +458,10 @@ out vec4 o;
 float luma(vec3 c){ return dot(c, vec3(0.2126, 0.7152, 0.0722)); }
 void main(){
   vec2 c = 2.0 * floor(gl_FragCoord.xy) + 1.0;   // corner shared by the 4 full-size pixels
-  vec3 rgb = texture(u_a, c / u_full).rgb;
+  vec3 rgb = textureLod(u_a, c / u_full, 0.0).rgb;
   float y0 = luma(rgb), mn = y0, mx = y0;
   for (int j = -1; j <= 1; j += 2) for (int i = -1; i <= 1; i += 2) {
-    float y = luma(texture(u_a, (c + vec2(float(i), float(j)) * u_r) / u_full).rgb);
+    float y = luma(textureLod(u_a, (c + vec2(float(i), float(j)) * u_r) / u_full, 0.0).rgb);
     mn = min(mn, y); mx = max(mx, y);
   }
   o = vec4(rgb, min(1.0, (mx - mn) * 4.0));
@@ -515,14 +519,14 @@ void main(){
   if (u_raw == 1) { o = vec4(e, 1.0); return; }
   vec2 uv = gl_FragCoord.xy / u_size;
   vec3 s = e;
-  if (u_useBlur == 1 && u_smode == 1) s = texture(u_s, uv).rgb;
+  if (u_useBlur == 1 && u_smode == 1) s = textureLod(u_s, uv, 0.0).rgb;
   else if (u_useBlur == 1) {   // 3×3 filtered reads at ±u_sd px: a separable 3-tap fit of the Gaussian
     vec2 dx = vec2(u_sd / u_size.x, 0.0), dy = vec2(0.0, u_sd / u_size.y);
-    vec3 ed = texture(u_a, uv + dx).rgb + texture(u_a, uv - dx).rgb + texture(u_a, uv + dy).rgb + texture(u_a, uv - dy).rgb;
-    vec3 co = texture(u_a, uv + dx + dy).rgb + texture(u_a, uv + dx - dy).rgb + texture(u_a, uv - dx + dy).rgb + texture(u_a, uv - dx - dy).rgb;
+    vec3 ed = textureLod(u_a, uv + dx, 0.0).rgb + textureLod(u_a, uv - dx, 0.0).rgb + textureLod(u_a, uv + dy, 0.0).rgb + textureLod(u_a, uv - dy, 0.0).rgb;
+    vec3 co = textureLod(u_a, uv + dx + dy, 0.0).rgb + textureLod(u_a, uv + dx - dy, 0.0).rgb + textureLod(u_a, uv - dx + dy, 0.0).rgb + textureLod(u_a, uv - dx - dy, 0.0).rgb;
     s = e * (1.0 - 4.0 * u_sw.x - 4.0 * u_sw.y) + u_sw.x * ed + u_sw.y * co;
   }
-  vec4 W = u_useWide == 1 ? texture(u_w, uv) : vec4(s, 1.0);
+  vec4 W = u_useWide == 1 ? textureLod(u_w, uv, 0.0) : vec4(s, 1.0);
   float subj = smoothstep(0.06, 0.22, W.a);   // 1 = subject / detail, 0 = smooth background
   if (u_dbg == 1) { o = vec4(vec3(subj), 1.0); return; }
   float bg = u_denoise * (1.0 - subj);
@@ -938,7 +942,7 @@ export class Renderer extends Base {
     super(canvas);
     const gl = this.gl;
     this.warp = compile(gl, VS, FS_WARP);
-    this.blur = compile(gl, VS, FS_BLUR);
+    this.blurs = new Map();   // blur programs by radius (fixed-length loops), see blurSrc
     this.down = compile(gl, VS, FS_DOWN);
     this.dn = null;   // denoise program, compiled on first use
     this.fin = compile(gl, VS, FS_FINAL);
@@ -949,13 +953,25 @@ export class Renderer extends Base {
     if (this.size[0] === w && this.size[1] === h) return;
     const gl = this.gl;
     this.canvas.width = w; this.canvas.height = h;
-    for (const t of [this.A, this.D0, this.D1, this.D2, this.S2]) if (t) { gl.deleteTexture(t.t); gl.deleteFramebuffer(t.fb); }
+    for (const t of [this.A, this.D0, this.D1, this.D1w, this.D2, this.S2]) if (t) { gl.deleteTexture(t.t); gl.deleteFramebuffer(t.fb); }
+    for (const fb of [this.fbH2, this.fbV2]) if (fb) gl.deleteFramebuffer(fb);
     // A: warped frame. Half size: D0 = 2×2 average + detail map, D1 scratch, D2 wide blur, S2 light blur (4K).
     // All filtered (LINEAR): blurs read two taps at once, the half-size pass averages 2×2 in one read, the final pass
     // reads the half-size results back up smoothly. texelFetch ignores filtering, so exact reads stay exact.
     this.A = makeTex(gl, w, h, true);
     const hw = Math.ceil(w / 2), hh = Math.ceil(h / 2);
     this.D0 = makeTex(gl, hw, hh, true); this.D1 = makeTex(gl, hw, hh, true); this.D2 = makeTex(gl, hw, hh, true); this.S2 = makeTex(gl, hw, hh, true);
+    this.D1w = makeTex(gl, hw, hh, true);
+    // two-output framebuffers for the shared light + wide blur passes (4K): across into D1 + D1w, down into S2 + D2
+    const pair = (a, b) => {
+      const fb = gl.createFramebuffer(); gl.bindFramebuffer(gl.FRAMEBUFFER, fb);
+      gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, a.t, 0);
+      gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT1, gl.TEXTURE_2D, b.t, 0);
+      gl.drawBuffers([gl.COLOR_ATTACHMENT0, gl.COLOR_ATTACHMENT1]);
+      return fb;
+    };
+    this.fbH2 = pair(this.D1, this.D1w); this.fbV2 = pair(this.S2, this.D2);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
     this.size = [w, h];
     if (this.yuv) this.useYuvOutput(true);
   }
@@ -1041,14 +1057,33 @@ export class Renderer extends Base {
     const needWide = !raw && (L.detail > 0.001 || L.denoise > 0.001);
     const useBlur = !raw && (needWide || L.cas > 0.001);
     const sigS = Math.max(0.55, uhd), halfS = useBlur && sigS > 1.5;
+    const rad = sg => Math.min(24, Math.ceil(sg * 3));
+    const blurProg = (nr, wr) => {
+      const key = nr + '/' + wr;
+      if (!this.blurs.has(key)) this.blurs.set(key, compile(gl, VS, blurSrc(nr, wr)));
+      return this.blurs.get(key);
+    };
+    // one blur (src → tmp → dst), or two at once (light from src, wide from src; two outputs per pass)
     const blurPass = (src, tmp, dst, sigma) => {
-      gl.useProgram(this.blur.p);
-      gl.uniform1f(this.blur.u.u_sigma, sigma);
-      gl.uniform1i(this.blur.u.u_rad, Math.min(24, Math.ceil(sigma * 3)));
-      gl.uniform1i(this.blur.u.u_tex, 0);
+      const P = blurProg(rad(sigma), 0);
+      gl.useProgram(P.p);
+      gl.uniform1f(P.u.u_k, -0.5 / (sigma * sigma)); gl.uniform1i(P.u.u_tex, 0);
       gl.activeTexture(gl.TEXTURE0);
-      gl.bindTexture(gl.TEXTURE_2D, src.t); gl.uniform2f(this.blur.u.u_dir, 1, 0); this.draw(tmp.fb, tmp.w, tmp.h);
-      gl.bindTexture(gl.TEXTURE_2D, tmp.t); gl.uniform2f(this.blur.u.u_dir, 0, 1); this.draw(dst.fb, dst.w, dst.h);
+      gl.bindTexture(gl.TEXTURE_2D, src.t); gl.uniform2f(P.u.u_dir, 1, 0); this.draw(tmp.fb, tmp.w, tmp.h);
+      gl.bindTexture(gl.TEXTURE_2D, tmp.t); gl.uniform2f(P.u.u_dir, 0, 1); this.draw(dst.fb, dst.w, dst.h);
+    };
+    const blurPair = (src, sn, sw) => {
+      const P = blurProg(rad(sn), rad(sw)), D = this.D0;
+      gl.useProgram(P.p);
+      gl.uniform1f(P.u.u_k, -0.5 / (sn * sn)); gl.uniform1f(P.u.u_k2, -0.5 / (sw * sw));
+      gl.uniform1i(P.u.u_tex, 0); gl.uniform1i(P.u.u_tex2, 1);
+      gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, src.t);
+      gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, src.t);
+      gl.uniform2f(P.u.u_dir, 1, 0); this.draw(this.fbH2, D.w, D.h);
+      gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, this.D1.t);
+      gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, this.D1w.t);
+      gl.uniform2f(P.u.u_dir, 0, 1); this.draw(this.fbV2, D.w, D.h);
+      gl.activeTexture(gl.TEXTURE0);
     };
     if (needWide || halfS) {
       gl.useProgram(this.down.p);
@@ -1056,8 +1091,10 @@ export class Renderer extends Base {
       gl.uniform2f(this.down.u.u_full, w, h); gl.uniform1f(this.down.u.u_r, Math.max(1, Math.round(uhd)));
       this.draw(this.D0.fb, this.D0.w, this.D0.h);
       // half-size blur σh ends up as σ full-size pixels after the 2×2 average (var 0.25) and filtered upsampling (0.67)
-      if (halfS) blurPass(this.D0, this.D1, this.S2, Math.max(0.5, Math.sqrt(sigS * sigS - 0.917) / 2));
-      if (needWide) blurPass(this.D0, this.D1, this.D2, Math.max(0.8, 1.5 * uhd));
+      const sn = Math.max(0.5, Math.sqrt(sigS * sigS - 0.917) / 2), sw = Math.max(0.8, 1.5 * uhd);
+      if (halfS && needWide) blurPair(this.D0, sn, sw);
+      else if (halfS) blurPass(this.D0, this.D1, this.S2, sn);
+      else blurPass(this.D0, this.D1, this.D2, sw);
     }
     // in-pass light blur: separable 3 taps at ±d, weights w : 1 : w (fitted to a Gaussian for σ 0.55–1.05)
     const sg = Math.min(sigS, 1.05), wt = 0.4837 * sg * sg + 0.0698 * sg + 0.1954, c1 = 1 / (1 + 2 * wt), c2 = wt * c1;

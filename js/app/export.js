@@ -129,9 +129,43 @@ function redditSmaller() {
 // a one-line report of an export (copied to paste back to Claude). Nothing here changes a normal export.
 function testGet(k) { try { return localStorage.getItem(k); } catch (e) { return null; } }
 function testSet(k, v) { try { if (v == null) localStorage.removeItem(k); else localStorage.setItem(k, v); } catch (e) { /* storage blocked */ } }
-function testRoute() { return testGet('macrocut.out') === 'canvas' ? 'canvas' : 'gpu'; }
+function testRoute() { const v = testGet('macrocut.out'); return v === 'canvas' || v === 'gpu' ? v : 'auto'; }   // auto is the normal setting
 function testSize() { return testGet('macrocut.brmode') === 'variable' ? 'variable' : 'constant'; }   // strict is the normal setting
-function testOn() { return testRoute() !== 'gpu' || testSize() !== 'constant'; }
+function testOn() { return testRoute() !== 'auto' || testSize() !== 'constant'; }
+
+// ───────────── which way frames go to the encoder ─────────────
+// Route A: the GPU packs each finished frame as I420 and the page reads it back. Route B: the browser converts the
+// frame itself. Which is faster depends on the phone and its Chrome: on the test-lab S25 Ultra (12 Dec) A was 24%
+// faster, on Brendan's (Chrome 158, 16 Dec) reading back took 25 of every 34 ms and B was 50% faster (at the
+// encoder's own limit). So the first export at each size on a new Chrome races both on a second of the clip (A, B,
+// A: drift cancels) and remembers the winner. Bump RACE_V when a change could move the result.
+const RACE_V = 1, PICK_KEY = 'macrocut.routePick';
+const chromeMajor = () => { const v = (navigator.userAgentData && navigator.userAgentData.brands || []).find(b => /Chrome|Chromium/.test(b.brand)); return v ? v.version : ((navigator.userAgent.match(/Chrome\/(\d+)/) || [])[1] || '?'); };
+const sizeClass = (w, h) => w * h >= 6e6 ? '4k' : w * h >= 3e6 ? '1440' : 'hd';
+const pickKey = (w, h) => `${RACE_V}|${chromeMajor()}|${sizeClass(w, h)}`;
+function routePicks() { try { return JSON.parse(testGet(PICK_KEY) || '{}') || {}; } catch (e) { return {}; } }
+export function forgetRoutePicks() { testSet(PICK_KEY, null); }
+// Resolves 'gpu' or 'canvas' (or null when cancelled). plan: the export's own plan; clip: what it reads from.
+async function pickRoute(clip, plan, w, h, signal, say) {
+  const key = pickKey(w, h), known = routePicks()[key];
+  if (known && (known.route === 'gpu' || known.route === 'canvas')) return { route: known.route, race: known, fresh: false };
+  const s0 = plan.segments[0], win = Math.min(1, s0.end - s0.start);
+  if (!(win >= 0.5)) return { route: 'gpu', race: null, fresh: false };   // too short to race: the usual route
+  const racePlan = { ...plan, segments: [{ ...s0, end: s0.start + win }], audio: false, sound: null, focus: null, C: null, denoise: false };
+  const fpsOf = async route => {
+    const r = await exportClip(clip, { ...racePlan, route }, { signal, onProgress: () => {} });
+    if (!r) return null;
+    return r.frames / (r.timing.clock.total / 1000);
+  };
+  say('Finding the faster way to make videos on this phone (only the first time at this size, a few seconds)…');
+  const a1 = await fpsOf('gpu'); if (a1 == null) return null;
+  const b = await fpsOf('canvas'); if (b == null) return null;
+  const a2 = await fpsOf('gpu'); if (a2 == null) return null;
+  const a = (a1 + a2) / 2, route = b > a * 1.05 ? 'canvas' : 'gpu';   // a near-tie keeps route A
+  const race = { route, a: round(a), b: round(b), at: new Date().toISOString().slice(0, 10) };
+  testSet(PICK_KEY, JSON.stringify({ ...routePicks(), [key]: race }));
+  return { route, race, fresh: true };
+}
 function renderTestSettings() {
   if (!$('testSettings')) return;
   $('testSettings').style.display = testShown || testOn() ? 'flex' : 'none';
@@ -160,7 +194,7 @@ function speedReport(res, { w, h, fps, secs, test, made = state.exp.res, error =
       chrome: ver ? ver.version : ((navigator.userAgent.match(/Chrome\/(\d+)/) || [])[1] || null),
       cores: navigator.hardwareConcurrency || null, memGB: navigator.deviceMemory || null, screenHz: hz,
       clip: clip && { w: clip.dispW, h: clip.dispH, fps: round(clip.fps), codec: clip.codec, secs: round(clip.duration), mbps: round(clip.file.size * 8 / clip.duration / 1e6) },
-      asked: { w, h, fps, made, route: test.route, size: test.size, steadied: !!(state.analysis && state.stab.on), level: state.stab.level, clean: !!state.exp.clean, focus: state.exp.focus, inBetween: !!state.smoothSlow, sound: !!(state.exp.audio && clip && clip.audio), soundCleaned: !!(state.sound.on && state.exp.audio) },
+      asked: { w, h, fps, made, route: test.route, routeUsed: test.routeUsed || null, race: test.race || null, size: test.size, steadied: !!(state.analysis && state.stab.on), level: state.stab.level, clean: !!state.exp.clean, focus: state.exp.focus, inBetween: !!state.smoothSlow, sound: !!(state.exp.audio && clip && clip.audio), soundCleaned: !!(state.sound.on && state.exp.audio) },
       wallS: round(secs),
     };
     if (res) {
@@ -249,13 +283,19 @@ export function initExport() {
       const src = await copyRange(state.clip.file, need.start, need.end, p => { $('exportMsg').textContent = `Getting the clip ready… ${p}%`; });
       const clipX = src === state.clip.file ? state.clip : { ...state.clip, file: src, original: state.clip.file };
       if (window.__macrocutTest && window.__macrocutTest.afterCopy) await window.__macrocutTest.afterCopy(src);   // tests: lose files here
-      $('exportMsg').textContent = `Rendering ${w}×${h} @ ${fps} fps…`;
-      const res = await exportClip(clipX, {
+      const plan = {
         segments: expSegs, speed: state.speed, fps, outW: w, outH: h, maxBitrate: dest.maxBitrate,
         M: state.plan.M, look: t => lookAt(expSegs, baseLook, t), audio: state.exp.audio, sound, interp: state.smoothSlow, denoise: !!state.exp.clean,
         focus, C: focus && state.analysis ? state.analysis.C : null,
-        route: test.route === 'canvas' ? 'canvas' : undefined, bitrateMode: test.size === 'variable' ? 'variable' : (dest.bitrateMode || 'constant'),
-      }, {
+        bitrateMode: test.size === 'variable' ? 'variable' : (dest.bitrateMode || 'constant'),
+      };
+      if (test.route === 'auto') {
+        const pick = await pickRoute(clipX, plan, w, h, exportAbort.signal, m => { $('exportMsg').textContent = m; });
+        if (!pick) { setExportUI('options'); exportAbort = null; awake(); await resume(); return null; }
+        plan.route = pick.route; test.routeUsed = pick.route; test.race = pick.race;
+      } else plan.route = test.route;
+      $('exportMsg').textContent = `Rendering ${w}×${h} @ ${fps} fps…`;
+      const res = await exportClip(clipX, plan, {
         signal: exportAbort.signal,
         onProgress: p => {
           // the page redraws at most once a second: Chrome's encoder slows down while a page keeps redrawing
@@ -309,7 +349,12 @@ export function initExport() {
   }
   $('exportSheet').addEventListener('click', e => { if (e.target === $('exportSheet') && !exportAbort) $('exportSheet').classList.remove('open'); });
   $('btnSave').onclick = () => exportResult && download(exportResult.blob, exportResult.name);
-  document.querySelectorAll('#routeGroup .pill-btn').forEach(b => b.onclick = () => { testSet('macrocut.out', b.dataset.route === 'canvas' ? 'canvas' : null); renderExportOptions(); });
+  // Auto (normal) forgets the remembered races, so the next export races again
+  document.querySelectorAll('#routeGroup .pill-btn').forEach(b => b.onclick = () => {
+    const r = b.dataset.route; testSet('macrocut.out', r === 'canvas' || r === 'gpu' ? r : null);
+    if (r === 'auto') { forgetRoutePicks(); toast('The next export works out the faster route again', 2500); }
+    renderExportOptions();
+  });
   document.querySelectorAll('#sizeGroup .pill-btn').forEach(b => b.onclick = () => { testSet('macrocut.brmode', b.dataset.size === 'variable' ? 'variable' : null); renderExportOptions(); });
   {
     let hold = null;

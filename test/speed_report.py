@@ -54,11 +54,15 @@ async def main():
         tot = sum(r['ms'].values()); pct = sum(r['pct'].values())
         check('shares add up to 100', abs(pct - 100) < 1.5, f'{pct:.1f}')
         check('milliseconds add up to the export time', r['fps'] > 0 and abs(r['out']['frames'] / r['fps'] * 1000 - tot) / tot < 0.02, f'{tot} ms, {r["out"]["frames"]} frames at {r["fps"]} fps')
-        check('the GPU copy and frame packaging are timed', 'readback' in r['ms'] and 'wrap' in r['ms'] and 'encode' in r['ms'] and 'upload' in r['ms'], ', '.join(r['pct']))
+        used = r['asked'].get('routeUsed')
+        check('the frame hand-over is timed for the route used', ('readback' in r['ms'] and 'wrap' in r['ms'] if used == 'gpu' else 'canvasFrame' in r['ms']) and 'encode' in r['ms'] and 'upload' in r['ms'], f"{used}: " + ', '.join(r['pct']))
         check('file reads counted', r['side'].get('fileReads', 0) >= 1 and r['side'].get('fileReadMB', 0) > 0, str(r['side']))
         o = r['out']
         check('size asked vs got', o['targetMbps'] > 0 and o['mbps'] > 0 and o['MB'] > 0, f"{o['mbps']} of {o['targetMbps']} Mbps, {o['MB']} MB")
-        check('normal settings: route A, strict size, sound copied', o['route'] == 'gpu' and o['size'] == 'constant' and r['asked']['size'] == 'constant' and o['sound'] == 'copied' and r['asked']['route'] == 'gpu', f"{o['route']} {o['size']} {o['sound']}")
+        race = r['asked'].get('race') or {}
+        check('normal settings: route raced (A, B, A) and the winner used, strict size, sound copied', r['asked']['route'] == 'auto' and used in ('gpu', 'canvas') and o['route'] == used and race.get('route') == used and race.get('a', 0) > 0 and race.get('b', 0) > 0 and o['size'] == 'constant' and r['asked']['size'] == 'constant' and o['sound'] == 'copied', f"used {o['route']}, race {race}, {o['size']} {o['sound']}")
+        picks = json.loads(await pg.evaluate('localStorage.getItem("macrocut.routePick") || "{}"'))
+        check('the race result is remembered for this Chrome and size', len(picks) == 1 and list(picks.values())[0].get('route') == used and list(picks)[0].endswith('|hd'), str(picks))
         c = r['caps']
         check('encoder abilities checked', all(k in c for k in ('hevc', 'strictSize', 'aac', 'opus')), str(c))
         check('clip described', r['clip']['w'] == 1280 and r['clip']['mbps'] > 0, str(r['clip']))
@@ -84,9 +88,10 @@ async def main():
         await pg.wait_for_function(f'{S}.clip && !document.getElementById("btnPlay").disabled', timeout=60000)
         await pg.click('#btnExport'); await pg.wait_for_timeout(200)
         check('settings kept and visible while on', await pg.is_visible('#testSettings') and 'speed test settings on' in await pg.inner_text('#exportSummary'))
-        await pg.click('#routeGroup .pill-btn[data-route="gpu"]'); await pg.click('#sizeGroup .pill-btn[data-size="constant"]')
+        await pg.click('#routeGroup .pill-btn[data-route="auto"]'); await pg.click('#sizeGroup .pill-btn[data-size="constant"]')
         summ = await pg.inner_text('#exportSummary')
         check('back to normal: note gone', 'speed test settings on' not in summ and await pg.evaluate('localStorage.getItem("macrocut.out") === null && localStorage.getItem("macrocut.brmode") === null'), summ)
+        check('tapping Auto forgets the race, so the next export races again', await pg.evaluate('localStorage.getItem("macrocut.routePick") === null'))
         await pg.click('#btnExportCancel')
         check('no page errors', not errs, str(errs[:3]))
 
