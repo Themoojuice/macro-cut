@@ -484,7 +484,7 @@ async function exportOnce(clip, plan, { onProgress = () => {}, signal } = {}, ro
   const gpuLost = () => Object.assign(new Error('The phone reset the graphics chip while MacroCut was off screen'), { gpuLost: true });
 
   const canvas = typeof OffscreenCanvas !== 'undefined' ? new OffscreenCanvas(outW, outH) : Object.assign(document.createElement('canvas'), { width: outW, height: outH });
-  const R = new Renderer(canvas);
+  const R = new (plan.Renderer || Renderer)(canvas);   // plan.Renderer: bench.html times another renderer
   R.setSize(outW, outH);
 
   // ── finished frames → encoder. Normally as I420 straight from the GPU, a few frames in flight; the older

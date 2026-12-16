@@ -5,7 +5,9 @@
 //   B  4K, frames route B (the browser's canvas conversion)
 //   S  4K, route A, strict size control (constant bitrate)
 //   Q  1440p   F  1080p                                          — how much smaller presets would save
-// each twice, in mirrored order (A B S Q F F Q S B A), so a device that slows down as it warms up slows every
+//   O  4K like A, with the first look (before 16 Dec)   N  4K like A, look off   G  1080p with the first look
+//                                                                — what the look costs, old vs new, on this phone
+// each twice, in mirrored order (A O N B S Q F G G F Q S B N O A), so a device that slows down as it warms up slows every
 // setting about equally (a straight-line slowdown cancels out in each pair's average), and times the bare video encoders (H.264 and, where the device has one, HEVC; usual and strict size control).
 // Each export's time is split into buckets that add up to 100% (js/stopwatch.js). Nothing is saved.
 // URL options (for tests): ?w=&h=&secs=&fps=&runs=A,B&enc=0
@@ -13,7 +15,8 @@
 import { openClip } from './media.js';
 import { exportClip, probeCaps } from './engine.js';
 import { computeStabilisation } from './core.js';
-import { defaultLook, resolveLook } from './look.js';
+import { defaultLook, resolveLook, NEUTRAL } from './look.js';
+import { Renderer as RendererV1, DEFAULT_LOOK as LOOK_V1 } from './gpu_v1.js';
 import { BUCKET_WORDS } from './stopwatch.js';
 
 const $ = id => document.getElementById(id);
@@ -149,10 +152,13 @@ async function main() {
   const sc = s => [W * s, H * s];
   const SETS = [
     { id: 'A', label: `${H}p · route A · strict size (normal)`, wh: sc(1), x: { bitrateMode: 'constant' } },
+    { id: 'O', label: `${H}p · like A, first look (before 16 Dec)`, wh: sc(1), x: { bitrateMode: 'constant', Renderer: RendererV1, look: LOOK_V1 } },
+    { id: 'N', label: `${H}p · like A, look off`, wh: sc(1), x: { bitrateMode: 'constant', look: { ...NEUTRAL } } },
     { id: 'B', label: `${H}p · route B (browser converts)`, wh: sc(1), x: { route: 'canvas' } },
     { id: 'S', label: `${H}p · route A · loose size (old default)`, wh: sc(1), x: { bitrateMode: 'variable' } },
     { id: 'Q', label: `${Math.round(H * 2 / 3)}p · route A`, wh: sc(2 / 3) },
     { id: 'F', label: `${Math.round(H / 2)}p · route A`, wh: sc(1 / 2) },
+    { id: 'G', label: `${Math.round(H / 2)}p · like F, first look`, wh: sc(1 / 2), x: { Renderer: RendererV1, look: LOOK_V1 } },
   ].filter(r => !ONLY || ONLY.includes(r.id));
   const order = [...SETS, ...SETS.slice().reverse()];
   addRow(['Export (each run twice)', 'frames/s', 'where the time went', 'Mbps got / asked'], true);
