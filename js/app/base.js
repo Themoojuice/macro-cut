@@ -17,13 +17,13 @@ let video, view;   // set in initBase()
 
 // ───────────── state ─────────────
 const state = {
-  clip: null, segments: [], sel: 0,
+  clip: null, segments: [], sel: 0, freezes: [],   // freezes: [{ t: a frame's time, secs }]
   analysis: null, analysing: null,
   stab: { on: false, level: 'medium', maxCrop: 0.22, rotation: true, zoom: true, roiMode: 'all', roi: null },
   frame: { aspect: 'native', rot: 0, quarter: 0, zoom: 1, panX: 0, panY: 0 },
   look: defaultLook(),
   speed: 1, scope: 'part', smoothSlow: true,
-  exp: { res: 'source', fps: 'auto', audio: true, clean: false, focus: 'off' },
+  exp: { res: 'source', fps: 'auto', audio: true, clean: false, focus: 'off', hevc: false },
   sound: { ...SOUND_DEFAULTS }, soundPrefs: { voice: true, hiss: 'low', bangs: 'auto' },
   muted: false, playing: false, compare: false,
   mediaTime: 0, plan: null, planRaw: null, previewInfo: null, tab: 'tab-trim',
@@ -144,6 +144,18 @@ function setEditableLook(L) {
   state.segments[activeSeg()].look = L; renderSegments();
 }
 function effSpeed() { if (!partMode()) return state.speed; const sg = state.segments[activeSeg()]; return sg && sg.speed != null ? sg.speed : state.speed; }
+// Freeze frames that do something: the ones inside the kept parts, in time order.
+function activeFreezes() {
+  return state.freezes.filter(f => state.segments.some(s => f.t >= s.start - 1e-4 && f.t < s.end - 1e-4)).sort((a, b) => a.t - b.t);
+}
+// The freeze on the frame under the playhead, if there is one.
+function freezeHere() {
+  if (!state.clip) return null;
+  const t = state.clip.times[currentIndex()];
+  return state.freezes.find(f => Math.abs(f.t - t) < 1e-4) || null;
+}
+// What's silent in the export: slowed / sped-up parts and freezes (for the notes that say so).
+function silentBits() { return [anySlow() && 'slowed parts', activeFreezes().length && 'freezes'].filter(Boolean).join(' and '); }
 function anySlow() { return state.segments.some(sg => Math.abs((sg.speed != null ? sg.speed : state.speed) - 1) > 1e-6); }
 function syncPartControls() { syncLookUI(); speedSync(); renderScope(); updateSpeedInfo(); }
 function renderScope() {
@@ -199,4 +211,4 @@ export function initBase() {
   });
 }
 
-export { $, DEST, LEVELS, LOST_ACCESS, RES, STORE, activeSeg, anySlow, applyPreviewRate, currentIndex, currentM, draw, editableLook, effLook, effSpeed, exportDims, fmt, hideToast, invalidate, keptMask, lookAtTime, lostAccess, markPlanDirty, outAspect, outputDims, partMode, persist, planDirty, prefsJSON, previewDims, progress, recompute, renderScope, renderer, requestDraw, setEditableLook, setRenderer, srcAspect, state, syncPartControls, targetBitrate, toast, video, view };
+export { $, DEST, LEVELS, LOST_ACCESS, RES, STORE, activeFreezes, activeSeg, anySlow, freezeHere, silentBits, applyPreviewRate, currentIndex, currentM, draw, editableLook, effLook, effSpeed, exportDims, fmt, hideToast, invalidate, keptMask, lookAtTime, lostAccess, markPlanDirty, outAspect, outputDims, partMode, persist, planDirty, prefsJSON, previewDims, progress, recompute, renderScope, renderer, requestDraw, setEditableLook, setRenderer, srcAspect, state, syncPartControls, targetBitrate, toast, video, view };

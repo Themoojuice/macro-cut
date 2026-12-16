@@ -5,12 +5,13 @@
 //   B  4K, frames route B (the browser's canvas conversion)
 //   S  4K, route A, strict size control (constant bitrate)
 //   Q  1440p   F  1080p                                          — how much smaller presets would save
-//   O  4K like A, with the first look (before 16 Dec)   P  4K like A, Look v2 as first shipped (16 Dec)
-//   N  4K like A, look off   G  1080p with the first look       (S, loose size, only with ?only=…S)
+//   H  4K like B with HEVC (and the file is played back to check this phone can show it; it can be saved)
+//   C  1080p route B   N  4K like A, look off
+//   only on request (?only=…): R read-back probe, O / P / G old looks, K / L frames in flight, S loose size
 //                                                                — what the look costs, old vs new, on this phone
 //   K / L  4K like A with 1 / 6 frames in flight (normal 3)      — does reading back wait on queued GPU work?
 // and, first, the bare cost of reading one frame back from the GPU (js/readback-probe.js; skip with ?only=… w/o R)
-// each twice, in mirrored order (A O P N K L B Q F G G F Q B L K N P O A), so a device that slows down as it warms up slows every
+// each twice, in mirrored order (A N B H Q F C C F Q H B N A), so a device that slows down as it warms up slows every
 // setting about equally (a straight-line slowdown cancels out in each pair's average), and times the bare video encoders (H.264 and, where the device has one, HEVC; usual and strict size control).
 // Each export's time is split into buckets that add up to 100% (js/stopwatch.js). Nothing is saved.
 // URL options (for tests): ?w=&h=&secs=&fps=&runs=A,B&enc=0
@@ -112,6 +113,25 @@ const screenHz = () => new Promise(res => {
 });
 
 const rows = [];
+let hevcBlob = null;
+// plays in a <video>: metadata, a seek to the middle, and a decoded frame there (within 10 s)
+function playsBack(blob) {
+  return new Promise(res => {
+    const v = document.createElement('video'), url = URL.createObjectURL(blob);
+    const done = r => { clearTimeout(t); v.removeAttribute('src'); v.load(); URL.revokeObjectURL(url); res(r); };
+    const t = setTimeout(() => done({ ok: false, why: 'timed out' }), 10000);
+    v.muted = true; v.playsInline = true; v.preload = 'auto';
+    v.onerror = () => done({ ok: false, why: (v.error && v.error.message) || 'error ' + (v.error && v.error.code) });
+    v.onloadedmetadata = () => { v.currentTime = v.duration / 2; };
+    v.onseeked = () => {
+      const c = document.createElement('canvas'); c.width = 64; c.height = 36;
+      try { c.getContext('2d').drawImage(v, 0, 0, 64, 36); const d = c.getContext('2d').getImageData(0, 0, 64, 36).data; let s = 0; for (let i = 0; i < d.length; i += 4) s += d[i] + d[i + 1] + d[i + 2];
+        done({ ok: v.videoWidth > 0, w: v.videoWidth, h: v.videoHeight, secs: Math.round(v.duration * 100) / 100, frameLevel: Math.round(s / (d.length / 4) / 3) }); }
+      catch (e) { done({ ok: false, why: String(e.message || e) }); }
+    };
+    v.src = url;
+  });
+}
 function addRow(cells, head = false) {
   const tr = document.createElement('tr');
   for (const [i, c] of cells.entries()) { const td = document.createElement(head ? 'th' : 'td'); td.textContent = c; if (!head && i === 1) td.className = 'n'; tr.appendChild(td); }
@@ -155,7 +175,7 @@ async function main() {
 
   // ── reading a finished frame back from the GPU, on its own (js/readback-probe.js) ──
   R.readback = [];
-  if (!ONLY || ONLY.includes('R')) {
+  if (ONLY && ONLY.includes('R')) {   // on request (?only=R,…): settled on 16 Dec (route B / auto race)
     addRow(['Reading one frame back from the GPU', 'idle ms (GB/s)', 'behind queued work / plain readPixels', 'WebGPU ms (copy part)'], true);
     for (const [w, h] of [[W, H], [W / 2, H / 2]]) {
       status(`Timing frame read-back at ${h}p…`, 0.11);
@@ -170,16 +190,18 @@ async function main() {
   const sc = s => [W * s, H * s];
   const SETS = [
     { id: 'A', label: `${H}p · route A · strict size (normal)`, wh: sc(1), x: { bitrateMode: 'constant' } },
-    { id: 'O', label: `${H}p · like A, first look (before 16 Dec)`, wh: sc(1), x: { bitrateMode: 'constant', Renderer: RendererV1, look: LOOK_V1 } },
-    { id: 'P', label: `${H}p · like A, Look v2 as first shipped (16 Dec)`, wh: sc(1), x: { bitrateMode: 'constant', Renderer: RendererV2 } },
+    { id: 'O', label: `${H}p · like A, first look (before 16 Dec)`, wh: sc(1), x: { bitrateMode: 'constant', Renderer: RendererV1, look: LOOK_V1 }, extra: true },
+    { id: 'P', label: `${H}p · like A, Look v2 as first shipped (16 Dec)`, wh: sc(1), x: { bitrateMode: 'constant', Renderer: RendererV2 }, extra: true },
     { id: 'N', label: `${H}p · like A, look off`, wh: sc(1), x: { bitrateMode: 'constant', look: { ...NEUTRAL } } },
-    { id: 'K', label: `${H}p · like A, 1 frame in flight`, wh: sc(1), x: { bitrateMode: 'constant', outq: 1 } },
-    { id: 'L', label: `${H}p · like A, 6 frames in flight`, wh: sc(1), x: { bitrateMode: 'constant', outq: 6 } },
+    { id: 'K', label: `${H}p · like A, 1 frame in flight`, wh: sc(1), x: { bitrateMode: 'constant', outq: 1 }, extra: true },
+    { id: 'L', label: `${H}p · like A, 6 frames in flight`, wh: sc(1), x: { bitrateMode: 'constant', outq: 6 }, extra: true },
     { id: 'B', label: `${H}p · route B (browser converts)`, wh: sc(1), x: { route: 'canvas' } },
+    { id: 'H', label: `${H}p · like B, HEVC`, wh: sc(1), x: { route: 'canvas', codec: 'hevc' } },
     { id: 'S', label: `${H}p · route A · loose size (old default)`, wh: sc(1), x: { bitrateMode: 'variable' }, extra: true },
     { id: 'Q', label: `${Math.round(H * 2 / 3)}p · route A`, wh: sc(2 / 3) },
     { id: 'F', label: `${Math.round(H / 2)}p · route A`, wh: sc(1 / 2) },
-    { id: 'G', label: `${Math.round(H / 2)}p · like F, first look`, wh: sc(1 / 2), x: { Renderer: RendererV1, look: LOOK_V1 } },
+    { id: 'C', label: `${Math.round(H / 2)}p · route B`, wh: sc(1 / 2), x: { route: 'canvas' } },
+    { id: 'G', label: `${Math.round(H / 2)}p · like F, first look`, wh: sc(1 / 2), x: { Renderer: RendererV1, look: LOOK_V1 }, extra: true },
   ].filter(r => ONLY ? ONLY.includes(r.id) : !r.extra);   // extra: only when asked for (?only=…)
   const order = [...SETS, ...SETS.slice().reverse()];
   addRow(['Export (each run twice)', 'frames/s', 'where the time went', 'Mbps got / asked'], true);
@@ -190,12 +212,21 @@ async function main() {
     try {
       const res = await exportClip(clip, plan(run.wh[0], run.wh[1], run.x), { onProgress: p => status(`Export ${k + 1} of ${order.length}: ${run.label}… ${Math.round(p * 100)}%`, base + span * p) });
       const C = res.timing.clock, secs = res.frames / FPS;
+      if (run.id === 'H' && res.codec.startsWith('hvc')) { hevcBlob = res.blob; }
       R.runs.push({ id: run.id, pass, label: run.label, w: even(run.wh[0]), h: even(run.wh[1]), frames: res.frames, totalMs: Math.round(C.total), fps: round(res.frames / (C.total / 1000)), codec: res.codec, hw: res.hardware, route: res.route, size: res.bitrateMode,
         targetMbps: round(res.bitrate / 1e6), mbps: round(res.blob.size * 8 / secs / 1e6), ms: Object.fromEntries(Object.entries(C.ms).map(([kk, v]) => [kk, Math.round(v)])), side: Object.fromEntries(Object.entries(C.side).map(([kk, v]) => [kk, round(v)])) });
     } catch (e) {
       R.runs.push({ id: run.id, pass, label: run.label, error: String((e && (e.name + ': ' + e.message)) || e) });
     }
     await sleep(500);
+  }
+  // the HEVC video just made: does this phone's own player open it and show a frame from its middle?
+  if (hevcBlob) {
+    status('Checking the HEVC video plays on this phone…', 0.8);
+    R.hevcPlays = await playsBack(hevcBlob);
+    const a = document.createElement('a'); a.href = URL.createObjectURL(hevcBlob); a.download = 'MacroCut_HEVC_test.mp4';
+    a.textContent = '💾 Save the HEVC test video (to check it in Gallery and on YouTube)'; a.className = 'save-test';
+    $('after').prepend(a);
   }
   // one line per setting: both runs together (frames over total time; shares from the summed buckets)
   R.summary = [];
@@ -207,10 +238,11 @@ async function main() {
     for (const r of two) for (const [kk, v] of Object.entries(r.ms)) ms[kk] = (ms[kk] || 0) + v;
     const pct = Object.fromEntries(Object.entries(ms).sort((a, b) => b[1] - a[1]).map(([kk, v]) => [kk, round(100 * v / tot)]));
     const f = two[0];
-    const sum = { id: set.id, label: set.label, w: f.w, h: f.h, fps: round(frames / (tot / 1000)), fpsRuns: two.map(r => r.fps), route: f.route, size: f.size, hw: f.hw, targetMbps: f.targetMbps, mbps: round(two.reduce((a, r) => a + r.mbps, 0) / two.length), pct };
+    const sum = { id: set.id, label: set.label, w: f.w, h: f.h, fps: round(frames / (tot / 1000)), fpsRuns: two.map(r => r.fps), route: f.route, size: f.size, hw: f.hw, codec: f.codec, targetMbps: f.targetMbps, mbps: round(two.reduce((a, r) => a + r.mbps, 0) / two.length), pct };
     R.summary.push(sum);
     const top = Object.entries(pct).slice(0, 3).map(([kk, v]) => `${BUCKET_WORDS[kk] || kk} ${Math.round(v)}%`).join(', ');
-    const note = (sum.route !== (set.x && set.x.route === 'canvas' ? 'canvas' : 'gpu') ? ` (ran as route ${sum.route === 'canvas' ? 'B' : 'A'})` : '') + (set.id === 'A' && sum.size !== 'constant' ? ' (strict not available)' : '');
+    const note = (sum.route !== (set.x && set.x.route === 'canvas' ? 'canvas' : 'gpu') ? ` (ran as route ${sum.route === 'canvas' ? 'B' : 'A'})` : '') + (set.id === 'A' && sum.size !== 'constant' ? ' (strict not available)' : '')
+      + (set.x && set.x.codec === 'hevc' ? (String(f.codec).startsWith('hvc') ? (R.hevcPlays ? (R.hevcPlays.ok ? ' (plays back ✓)' : ` (didn't play back: ${R.hevcPlays.why})`) : '') : ' (no hardware HEVC: ran as H.264)') : '');
     addRow([`${set.id}: ${set.label}${note}`, `${sum.fps} (${sum.fpsRuns.join(' / ')})`, top, `${sum.mbps} / ${sum.targetMbps}`]);
   }
   const a = R.runs.filter(r => r.id === SETS[0].id && r.fps);

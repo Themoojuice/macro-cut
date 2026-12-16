@@ -784,6 +784,42 @@ export function segmentAt(segments, t) {
   }
   return -1;
 }
+// ───────────────────────── freeze frames ─────────────────────────
+// A freeze holds one frame for `secs` extra seconds. Freezes are kept apart from the parts ({ t: a frame's time, secs })
+// and only become a "held" part here, for the export and for working out lengths: the frozen frame's own slot of the
+// clip ([t, next frame)), played at the speed that makes it last its usual time plus secs. So the frame is on screen
+// for its normal moment and then the freeze (as the preview shows it), the next part starts exactly on the next frame,
+// and every length sum just works. The sound there is silent like any part not at normal speed. Freezes outside the
+// kept parts (trimmed away) are left out. times: the clip's frame times; base: the whole-clip speed.
+export function withFreezes(segments, freezes, times, base = 1) {
+  if (!freezes || !freezes.length) return segments.slice();
+  const fz = freezes.filter(f => f && f.secs > 0).slice().sort((a, b) => a.t - b.t), out = [];
+  const slot = t => {
+    if (!times || times.length < 2) return 1 / 30;
+    const k = frameAt(times, t);
+    return k + 1 < times.length ? times[k + 1] - times[k] : times[k] - times[k - 1];
+  };
+  for (const sg of segments) {
+    let cur = { ...sg };
+    for (const f of fz) {
+      if (!(f.t >= cur.start - 1e-4 && f.t < cur.end - 1e-4)) continue;   // the same test as the app's activeFreezes
+      const a = Math.max(cur.start, f.t), b = Math.min(a + slot(f.t), cur.end);
+      if (b - a < 1e-6) continue;
+      if (a - cur.start > 1e-6) out.push({ ...cur, end: a });
+      const sp = cur.speed != null ? cur.speed : base;
+      const held = { start: a, end: b, speed: (b - a) / ((b - a) / sp + f.secs), freeze: f.secs };
+      if (cur.look) held.look = cur.look;
+      out.push(held);
+      cur = { ...cur, start: b };
+    }
+    if (cur.end - cur.start > 1e-6) out.push(cur);
+  }
+  return out;
+}
+// Output length of a list of parts (whole-clip speed `base` where a part has none), freezes included.
+export function outDuration(segments, base, freezes, times) {
+  return withFreezes(segments, freezes, times, base).reduce((s, x) => s + (x.end - x.start) / (x.speed != null ? x.speed : base), 0);
+}
 export function speedAt(segments, base, t) {
   const k = segmentAt(segments, t);
   return k >= 0 && segments[k].speed != null ? segments[k].speed : base;

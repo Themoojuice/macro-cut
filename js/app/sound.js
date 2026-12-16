@@ -2,7 +2,7 @@
 // Part of the app split out of js/app.js; js/app.js runs every part's init() in order.
 import { SOUND_DEFAULTS } from '../sound.js';
 import { SoundCleaner, CleanPlayer } from '../soundctl.js';
-import { $, anySlow, fmt, persist, state, toast, video } from './base.js';
+import { $, fmt, persist, silentBits, state, toast, video } from './base.js';
 import { parked, pause, reviving } from './clip.js';
 import { pills } from './controls.js';
 
@@ -94,7 +94,7 @@ function soundStatusText() {
   }
   if (S.hiss !== 'off') lines.push(`🌫 Steady hiss and hum turned ${S.hiss === 'high' ? 'well' : 'a little'} down.`);
   if (I.level) lines.push(`🗣 Voice evened out and brought ${I.level.gainDb >= 0 ? 'up' : 'down'} to a standard loudness (${I.level.inLUFS} → ${I.level.outLUFS} LUFS).`);
-  if (anySlow()) lines.push('Note: parts at other speeds are silent in the export; the rest keeps its (cleaned) sound.');
+  if (silentBits()) lines.push(`Note: ${silentBits()} are silent in the export; the rest keeps its (cleaned) sound.`);
   return lines.join('<br>');
 }
 function renderSound() {

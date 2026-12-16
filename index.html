@@ -6,7 +6,7 @@
   <meta name="theme-color" content="#0b0d10" />
   <title>MacroCut</title>
   <link rel="manifest" href="manifest.json" />
-  <link rel="stylesheet" href="css/app.css?v=33" />
+  <link rel="stylesheet" href="css/app.css?v=34" />
   <script src="vendor/mp4box.all.min.js"></script>
   <script src="vendor/mp4-muxer.js"></script>
 </head>
@@ -61,6 +61,7 @@
     <div class="timeline-track-wrapper" id="track">
       <canvas id="heatmap" width="600" height="12"></canvas>
       <div id="segments"></div>
+      <div id="freezeMarks"></div>
       <div id="playhead"></div>
     </div>
     <div class="trim-bubble" id="trimBubble"></div>
@@ -192,6 +193,21 @@
       </div>
       <label class="toggle"><input type="checkbox" id="smoothSlow" /> Smooth slow motion: create in-between frames when exporting</label>
       <div class="stat" id="speedInfo"></div>
+      <div class="freeze-box" id="freezeBox">
+        <div class="section-label">❄ Freeze frame</div>
+        <button class="pill-btn" id="btnFreeze" disabled>❄ Freeze this frame</button>
+        <div id="freezeEdit" style="display:none">
+          <div class="control-row"><div class="control-label">Hold for <b id="v-freezeSecs"></b></div><input type="range" id="freezeSecs" min="0.2" max="6" step="0.1" value="1" /></div>
+          <div class="pill-group" id="freezeLens">
+            <button class="pill-btn" data-secs="0.5">½ s</button>
+            <button class="pill-btn" data-secs="1">1 s</button>
+            <button class="pill-btn" data-secs="2">2 s</button>
+            <button class="pill-btn" data-secs="3">3 s</button>
+          </div>
+        </div>
+        <div class="pill-group freeze-list" id="freezeList" style="display:none"></div>
+        <div class="hint" id="freezeInfo"></div>
+      </div>
     </div>
 
     <!-- SOUND -->
@@ -264,6 +280,7 @@
         <div class="section-label">Made for</div>
         <div class="pill-group" id="resGroup"></div>
         <div class="hint" id="resHint"></div>
+        <label class="toggle" id="hevcRow" style="display:none"><input type="checkbox" id="expHevc" /> ⚡ HEVC (H.265): quicker to make on this phone, same size. Plays on YouTube and recent phones; some older computers can't play it.</label>
         <div class="section-label">Frame rate</div>
         <div class="pill-group" id="fpsGroup">
           <button class="pill-btn" data-fps="auto">Auto</button>
@@ -342,6 +359,6 @@
   </div>
 
   <video id="video" playsinline muted preload="auto" style="position:fixed;left:-9999px;top:-9999px;width:2px;height:2px;opacity:0;pointer-events:none"></video>
-  <script type="module" src="js/app.js?v=33"></script>
+  <script type="module" src="js/app.js?v=34"></script>
 </body>
 </html>

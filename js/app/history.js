@@ -20,6 +20,7 @@ function editState() {
   const st = state.stab;
   return JSON.stringify({
     segments: state.segments.map(x => ({ start: x.start, end: x.end, speed: x.speed, look: x.look })),
+    freezes: state.freezes.map(f => ({ t: f.t, secs: f.secs })),
     frame: state.frame, look: state.look, speed: state.speed, smoothSlow: state.smoothSlow,
     stab: { on: st.on, level: st.level, maxCrop: st.maxCrop, rotation: st.rotation, zoom: st.zoom },
     sound: state.sound,
@@ -45,6 +46,7 @@ function describeChange(a, b) {
     const sa = A.segments, sb = B.segments, cuts = sa.length !== sb.length || sa.some((x, i) => x.start !== sb[i].start || x.end !== sb[i].end);
     what.push(cuts ? 'trim' : sa.some((x, i) => JSON.stringify(x.look) !== JSON.stringify(sb[i].look)) ? 'look' : 'speed');
   }
+  if (!eq('freezes')) what.push('freeze frame');
   if (!eq('frame')) what.push('framing'); if (!eq('look')) what.push('look'); if (!eq('stab')) what.push('stabilise');
   if (!eq('speed') || !eq('smoothSlow')) what.push('speed');
   if (!eq('sound')) what.push('sound');
@@ -56,6 +58,7 @@ function applyEditState(json) {
   try {
     state.segments = p.segments.map(x => { const o = { start: x.start, end: x.end }; if (x.speed != null) o.speed = x.speed; if (x.look) o.look = normLook(x.look); return o; });
     state.sel = Math.min(state.sel, state.segments.length - 1);
+    state.freezes = (p.freezes || []).map(f => ({ t: f.t, secs: f.secs }));
     state.frame = { ...p.frame }; state.look = normLook(p.look); state.speed = p.speed; state.smoothSlow = p.smoothSlow;
     Object.assign(state.stab, p.stab);
     state.sound = { ...SOUND_DEFAULTS, ...(p.sound || {}) }; renderSound(); refreshSound();
@@ -92,8 +95,11 @@ let saveTimer = null;
 function scheduleSave() {
   noteEdit();
   if (!state.clip || !state.key) return;
-  clearTimeout(saveTimer); saveTimer = setTimeout(doSave, 900);
+  clearTimeout(saveTimer); saveTimer = setTimeout(() => { saveTimer = null; doSave(); }, 900);
 }
+// An edit saves 0.9 s after the last change. Leaving MacroCut (switching apps, closing, reloading) or opening another
+// clip inside that window saves it at once instead of losing it.
+function flushSave() { if (saveTimer) { clearTimeout(saveTimer); saveTimer = null; return doSave(); } }
 function snapshot() {
   const a = state.analysis;
   let ana = null;
@@ -106,6 +112,7 @@ function snapshot() {
   return {
     v: 1, savedAt: Date.now(), name: state.clip.name,
     segments: state.segments.map(x => ({ start: x.start, end: x.end, speed: x.speed, look: x.look ? cloneLook(x.look) : undefined })),
+    freezes: state.freezes.length ? state.freezes.map(f => ({ t: f.t, secs: f.secs })) : undefined,
     frame: { ...state.frame }, look: cloneLook(state.look), speed: state.speed,
     stab: { on: st.on, level: st.level, maxCrop: st.maxCrop, rotation: st.rotation, zoom: st.zoom, roi: st.roi, roiMode: st.roiMode },
     sound: { ...state.sound },
@@ -125,6 +132,7 @@ function applyProject(p) {
   const segs = (p.segments || []).filter(x => x.end > x.start && x.start < D).map(x => ({ ...x, end: Math.min(x.end, D) }));
   if (segs.length) state.segments = segs;
   for (const x of state.segments) { if (x.speed == null) delete x.speed; if (!x.look) delete x.look; else x.look = normLook(x.look); }
+  state.freezes = (p.freezes || []).filter(f => f && f.t >= 0 && f.t < D && f.secs > 0).map(f => ({ t: f.t, secs: Math.min(6, f.secs) }));
   if (p.frame) state.frame = { ...state.frame, ...p.frame };
   if (p.look) state.look = normLook(p.look);
   if (typeof p.speed === 'number') state.speed = p.speed;
@@ -161,6 +169,8 @@ function renderMyLooks() {
 }
 
 export function initHistory() {
+  document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden') flushSave(); });
+  window.addEventListener('pagehide', () => { flushSave(); });
   $('btnUndo').onclick = undo;   $('btnRedo').onclick = redo;
   window.addEventListener('pointerdown', () => { fingersDown++; }, true);
   window.addEventListener('pointerup', fingerUp, true);   window.addEventListener('pointercancel', fingerUp, true);
@@ -175,7 +185,7 @@ export function initHistory() {
     if (!state.clip) return;
     pause();
     try { await deleteProject(state.key); } catch (e) { /* nothing saved */ }
-    state.segments = [{ start: 0, end: state.clip.duration }]; state.sel = 0; clearUndo();
+    state.segments = [{ start: 0, end: state.clip.duration }]; state.sel = 0; state.freezes = []; clearUndo();
     state.frame = { aspect: 'native', rot: 0, quarter: 0, zoom: 1, panX: 0, panY: 0 };
     state.look = defaultLook(); state.speed = 1; state.stab.on = false; state.stab.roi = null; state.stab.roiMode = 'all';
     state.sound = { ...state.sound, on: false, teachAt: null, bangs: state.sound.bangs === 'teach' ? 'auto' : state.sound.bangs };
@@ -193,4 +203,4 @@ export function initHistory() {
   renderMyLooks();
 }
 
-export { applyProject, resetHistory, scheduleSave };
+export { applyProject, flushSave, resetHistory, scheduleSave };
