@@ -285,3 +285,14 @@ details#stabMore summary { font-size: 13px; color: var(--text-muted); cursor: po
 .trim-bubble b { color: var(--accent); }
 .trim-bubble span { color: var(--text-muted); font-size: 11px; }
 .icon-btn.active { color: var(--accent); }
+
+/* Freeze frames: ❄ marks on the timeline, and the box in the Speed tab */
+#freezeMarks { position: absolute; left: 0; right: 0; top: 12px; height: 52px; pointer-events: none; z-index: 12; }
+.freeze-mark { position: absolute; top: 4px; bottom: 4px; width: 2px; margin-left: -1px; background: #9fe3ff; box-shadow: 0 0 4px rgba(0,0,0,0.8); }
+.freeze-mark::before { content: '❄'; position: absolute; top: -3px; left: -6px; width: 14px; text-align: center; font-size: 11px; line-height: 14px;
+  color: #e6f8ff; background: #1b4a5e; border-radius: 7px; }
+.freeze-box { display: flex; flex-direction: column; gap: 8px; border-top: 1px solid #262c36; padding-top: 10px; margin-top: 2px; }
+.freeze-box #btnFreeze { flex: none; }
+.freeze-box #freezeEdit { display: flex; flex-direction: column; gap: 8px; }
+.freeze-list { flex-wrap: wrap; }
+.freeze-list .pill-btn { flex: 0 1 auto; padding: 7px 10px; font-size: 12px; }

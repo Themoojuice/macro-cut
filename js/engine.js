@@ -126,7 +126,7 @@ export function buildTimeline(clip, segments, speed, fps, opts = {}) {
     const len = (seg.end - seg.start) / sp;
     let first = frameAt(T, seg.start); if (T[first] < seg.start - 1e-4 && first < T.length - 1) first++;
     let lastF = frameAt(T, seg.end); if (T[lastF] > seg.end + 1e-4 && lastF > 0) lastF--;
-    const interp = opts.interp && sp < 0.999;
+    const interp = opts.interp && sp < 0.999 && !seg.freeze;   // a freeze shows its one frame, no in-betweens
     while (j / fps < outT + len - 1e-6) {
       const src = seg.start + (j / fps - outT) * sp;
       let fi, u = 0;
@@ -138,6 +138,8 @@ export function buildTimeline(clip, segments, speed, fps, opts = {}) {
           if (u < 0.03) u = 0; else if (u > 0.97) { fi++; u = 0; }
           u = Math.min(Math.max(u, 0), 1);
         }
+      } else if (seg.freeze) {
+        fi = first;   // a freeze: its one frame all the way through (nearest-frame would show the next one in its second half)
       } else {
         fi = Math.min(Math.max(frameAt(T, src), first), lastF);
       }
@@ -411,7 +413,7 @@ async function exportOnce(clip, plan, { onProgress = () => {}, signal } = {}, ro
     if (cleanEnc && !allNormal) slowSilent = true;
     if (!cleanEnc && cleaned && allNormal) soundNote = 'this phone couldn\'t encode the cleaned sound, so the original sound is used';
     else if (!cleanEnc && !allNormal && plan.segments.some(sg => Math.abs((sg.speed != null ? sg.speed : plan.speed) - 1) < 1e-6))
-      soundNote = 'this phone couldn\'t make a sound track around the slowed parts, so the video is silent';
+      soundNote = 'this phone couldn\'t make a sound track around the slowed or frozen parts, so the video is silent';
   }
   const withAudio = !!(plan.audio && (cleanEnc || (allNormal && A && A.description)));
   const audioQ = cleanEnc ? cleanEnc.chunks.map(c => ({ chunk: c, ts: c.timestamp })) : [];

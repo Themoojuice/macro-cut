@@ -1,13 +1,13 @@
 // MacroCut: Export sheet, keeping the last video, speed test settings and the speed report.
 // Part of the app split out of js/app.js; js/app.js runs every part's init() in order.
 import { resolveLook } from '../look.js';
-import { lookAt } from '../core.js';
+import { lookAt, outDuration, withFreezes } from '../core.js';
 import { exportClip, hevcHardware, probeCaps } from '../engine.js';
 import { BUCKET_WORDS } from '../stopwatch.js';
 import { saveLastExport, loadLastExport, copyRange } from '../store.js';
 import { holdPage } from './guard.js';
 import { wasHidden, resetHidden, bytesNeeded } from '../media.js';
-import { $, DEST, LEVELS, RES, anySlow, exportDims, outputDims, persist, planDirty, recompute, state, targetBitrate, toast } from './base.js';
+import { $, DEST, LEVELS, RES, activeFreezes, exportDims, silentBits, outputDims, persist, planDirty, recompute, state, targetBitrate, toast } from './base.js';
 import { keepAwake, parkVideo, pause } from './clip.js';
 import { pills, speedLabel } from './controls.js';
 import { cleanedForExport } from './sound.js';
@@ -64,9 +64,9 @@ function renderExportOptions() {
   pills('focusGroup', 'focus', state.exp.focus);
   $('focusHint').innerHTML = FOCUS_HINT[state.exp.focus] + (state.exp.focus !== 'off' ? FOCUS_NOTE : '');
   $('expAudio').disabled = !state.clip.audio;
-  const total = state.segments.reduce((s, x) => s + (x.end - x.start) / (x.speed != null ? x.speed : state.speed), 0);
+  const total = outDuration(state.segments, state.speed, state.freezes, state.clip.times), nfz = activeFreezes().length, quiet = silentBits();
   const speeds = new Set(state.segments.map(x => x.speed != null ? x.speed : state.speed));
-  $('exportSummary').textContent = `${total.toFixed(1)} s · ${exportFps()} fps · ${state.analysis && state.stab.on ? `steadied (${LEVELS[state.stab.level].label})` : 'not steadied'} · ${state.exp.clean ? 'extra clean · ' : ''}${state.clip.audio && state.exp.audio ? `${state.sound.on ? 'clean sound' : 'sound'}${anySlow() ? ' (slowed parts silent)' : ''} · ` : 'no sound · '}${state.exp.focus !== 'off' ? `focus ${state.exp.focus === 'full' ? 'sharp from the start' : 'build-up'} · ` : ''}${speeds.size > 1 ? 'mixed speeds' : speedLabel([...speeds][0]) + ' speed'}${state.segments.some(x => x.look) ? ' · per-part looks' : ''}${testOn() ? ' · speed test settings on' : ''}`;
+  $('exportSummary').textContent = `${total.toFixed(1)} s · ${exportFps()} fps · ${state.analysis && state.stab.on ? `steadied (${LEVELS[state.stab.level].label})` : 'not steadied'} · ${state.exp.clean ? 'extra clean · ' : ''}${state.clip.audio && state.exp.audio ? `${state.sound.on ? 'clean sound' : 'sound'}${quiet ? ` (${quiet} silent)` : ''} · ` : 'no sound · '}${state.exp.focus !== 'off' ? `focus ${state.exp.focus === 'full' ? 'sharp from the start' : 'build-up'} · ` : ''}${speeds.size > 1 ? 'mixed speeds' : speedLabel([...speeds][0]) + ' speed'}${state.segments.some(x => x.look) ? ' · per-part looks' : ''}${nfz ? ` · ${nfz} freeze${nfz > 1 ? 's' : ''}` : ''}${testOn() ? ' · speed test settings on' : ''}`;
   renderTestSettings();
 }
 const HEVC_SIZES = new Set(['source', '1440']);
@@ -127,7 +127,7 @@ function setExportUI(mode) {
   const reddit = mode === 'done' && madeLast !== '1080' && redditSmaller();
   $('btnReddit').style.display = reddit ? '' : 'none';
   if (reddit) {
-    const [w, h] = outputDims(RES['1080']), secs = state.segments.reduce((s, x) => s + (x.end - x.start) / (x.speed != null ? x.speed : state.speed), 0);
+    const [w, h] = outputDims(RES['1080']), secs = outDuration(state.segments, state.speed, state.freezes, state.clip.times);
     const mb = targetBitrate(w, h, exportFps(), '1080') * secs / 8e6;
     $('btnReddit').textContent = `Also make a Reddit copy (1080p, about ${mb < 10 ? mb.toFixed(1) : Math.round(mb)} MB)`;
   }
@@ -162,7 +162,7 @@ export function forgetRoutePicks() { testSet(PICK_KEY, null); }
 async function pickRoute(clip, plan, w, h, signal, say) {
   const key = pickKey(w, h, plan.codec), known = routePicks()[key];
   if (known && (known.route === 'gpu' || known.route === 'canvas')) return { route: known.route, race: known, fresh: false };
-  const s0 = plan.segments[0], win = Math.min(1, s0.end - s0.start);
+  const s0 = plan.segments.find(x => !x.freeze) || plan.segments[0], win = Math.min(1, s0.end - s0.start);   // race on moving frames, not a held one
   if (!(win >= 0.5)) return { route: 'gpu', race: null, fresh: false };   // too short to race: the usual route
   const racePlan = { ...plan, segments: [{ ...s0, end: s0.start + win }], audio: false, sound: null, focus: null, C: null, denoise: false };
   const fpsOf = async route => {
@@ -288,7 +288,8 @@ export function initExport() {
     const awake = await keepAwake();
     try {
       if (planDirty) recompute();
-      const expSegs = state.segments.slice().sort((a, b) => a.start - b.start).map(x => ({ ...x, look: x.look ? resolveLook(x.look) : undefined }));
+      // freezes become held parts here: the frozen frame's own slot of the clip, stretched by the freeze (see withFreezes)
+      const expSegs = withFreezes(state.segments.slice().sort((a, b) => a.start - b.start).map(x => ({ ...x, look: x.look ? resolveLook(x.look) : undefined })), state.freezes, state.clip.times, state.speed);
       const baseLook = resolveLook(state.look);
       // our own copy of just the part of the clip this export reads, so the phone taking back access to the file
       // mid-export can't stop it (reads outside the copy, and reads if the copy vanishes, go to the clip itself)
@@ -339,7 +340,7 @@ export function initExport() {
         where = ` Speed: ${(res.frames / (C.total / 1000)).toFixed(1)} frames a second, ${res.hardware ? 'hardware' : 'software'} encoder${parts.length ? `; time went on ${parts.join(', ')}` : ''}.`;
       }
       lastDiag = speedReport(res, { w, h, fps, secs, test, made: k });
-      $('exportMsg').innerHTML = `<b>✓ Saved to your phone's Downloads</b> as ${name}. Done in ${secs < 90 ? `${secs.toFixed(0)} s` : `${(secs / 60).toFixed(1)} min`}: ${(res.blob.size / 1e6).toFixed(1)} MB, ${res.frames} frames, ${res.codec.startsWith('avc') ? 'H.264' : res.codec.startsWith('hvc') ? 'HEVC' : 'VP9'}${res.hasAudio ? (res.soundCleaned ? ` + cleaned sound (${res.soundCodec === 'opus' ? 'Opus' : 'AAC'})` : ' + audio') + (res.slowSilent ? ' (slowed parts silent)' : '') : ''}${res.interpolated ? `, ${res.interpolated} in-between frames created` : ''}${res.cleaned ? ', extra clean' : ''}${res.focus ? `, focus ${res.focus.mode === 'full' ? 'sharp from the start' : 'build-up'}` : ''}.${res.soundNote ? ` Note: ${res.soundNote}.` : ''}${res.codecFallback ? ' HEVC didn\'t work on this phone, so this one is H.264, and HEVC is switched off.' : ''}${res.shortBy ? ` The phone stopped reading the clip near the end, so it finishes ${res.shortBy < 1 ? 'a moment' : `${res.shortBy.toFixed(1)} s`} early.` : ''}${res.rebuilt && (res.rebuilt.decoder || res.rebuilt.encoder) ? ' The phone took the video hardware back partway (MacroCut was probably off screen); it picked up where it left off.' : ''} If it isn't in Downloads, tap Save again; it also stays under Export until your next video.${where}`;
+      $('exportMsg').innerHTML = `<b>✓ Saved to your phone's Downloads</b> as ${name}. Done in ${secs < 90 ? `${secs.toFixed(0)} s` : `${(secs / 60).toFixed(1)} min`}: ${(res.blob.size / 1e6).toFixed(1)} MB, ${res.frames} frames, ${res.codec.startsWith('avc') ? 'H.264' : res.codec.startsWith('hvc') ? 'HEVC' : 'VP9'}${res.hasAudio ? (res.soundCleaned ? ` + cleaned sound (${res.soundCodec === 'opus' ? 'Opus' : 'AAC'})` : ' + audio') + (res.slowSilent ? ` (${silentBits() || 'slowed parts'} silent)` : '') : ''}${res.interpolated ? `, ${res.interpolated} in-between frames created` : ''}${res.cleaned ? ', extra clean' : ''}${res.focus ? `, focus ${res.focus.mode === 'full' ? 'sharp from the start' : 'build-up'}` : ''}.${res.soundNote ? ` Note: ${res.soundNote}.` : ''}${res.codecFallback ? ' HEVC didn\'t work on this phone, so this one is H.264, and HEVC is switched off.' : ''}${res.shortBy ? ` The phone stopped reading the clip near the end, so it finishes ${res.shortBy < 1 ? 'a moment' : `${res.shortBy.toFixed(1)} s`} early.` : ''}${res.rebuilt && (res.rebuilt.decoder || res.rebuilt.encoder) ? ' The phone took the video hardware back partway (MacroCut was probably off screen); it picked up where it left off.' : ''} If it isn't in Downloads, tap Save again; it also stays under Export until your next video.${where}`;
       if (res.codecFallback) { testSet('macrocut.hevcBroken', chromeMajor()); state.exp.hevc = false; persist(); }
       madeLast = k;
       setExportUI('done');

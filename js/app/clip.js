@@ -5,7 +5,7 @@ import { Renderer } from '../gpu.js';
 import { defaultLook } from '../look.js';
 import { frameInfo } from '../engine.js';
 import { clipKey, loadProject, dropClipCopies } from '../store.js';
-import { $, LEVELS, LOST_ACCESS, applyPreviewRate, currentIndex, draw, fmt, hideToast, lostAccess, markPlanDirty, previewDims, recompute, renderer, requestDraw, setRenderer, state, toast, video, view } from './base.js';
+import { $, LEVELS, LOST_ACCESS, activeFreezes, applyPreviewRate, currentIndex, draw, fmt, hideToast, lostAccess, markPlanDirty, previewDims, recompute, renderer, requestDraw, setRenderer, state, toast, video, view } from './base.js';
 import { clearHeatmap, drawHeatmap, renderSegments, updatePlayhead } from './timeline.js';
 import { syncControls, updateSpeedInfo } from './controls.js';
 import { player, refreshSound, renderSound, resetSoundFor, syncSound } from './sound.js';
@@ -42,7 +42,7 @@ async function loadFile(file) {
     dropClipCopies().catch(() => {});
     const clip = await openClip(file, msg => toast(msg));
     state.analysis = null; state.stab.roi = null; state.stab.on = false;
-    state.segments = [{ start: 0, end: clip.duration }]; state.sel = 0; clearUndo();
+    state.segments = [{ start: 0, end: clip.duration }]; state.sel = 0; state.freezes = []; clearUndo();
     state.look = defaultLook();   // every new clip starts at Natural with all sliders at 0
     resetSoundFor(clip);
     $('shotsGrid').innerHTML = ''; $('btnShotsSaveAll').style.display = 'none';
@@ -166,6 +166,7 @@ let reviving = null;
 function reviveVideo(why) {
   if (reviving || parked || !state.clip || !videoURL) return reviving;
   const t = state.mediaTime, wasPlaying = state.playing;
+  hold = null; playedTo = -1;   // a freeze being held when the player died is let go
   console.warn('reviving preview:', why);
   toast('Video stalled, restarting the preview…', 2500);
   reviving = (async () => {
@@ -189,6 +190,7 @@ function reviveVideo(why) {
 const playProgress = { t: -1, at: 0, revives: 0 };
 function watchPlayback() {
   if (!state.playing || reviving || parked) return;
+  if (hold) { playProgress.at = performance.now(); return; }   // stopped on purpose on a freeze, not stalled
   const now = performance.now(), t = video.currentTime;
   if (Math.abs(t - playProgress.t) > 1e-4) { playProgress.t = t; playProgress.at = now; return; }
   if (now - playProgress.at > 3000 && document.visibilityState === 'visible') {
@@ -216,6 +218,32 @@ function showFrame(t) {
 function onVideoFrame(now, meta) {
   video.requestVideoFrameCallback(onVideoFrame);
   showFrame(meta.mediaTime);
+  if (state.playing) checkFreeze(meta.mediaTime);   // the freeze's own frame just came up: stop right on it
+}
+
+// ── freeze frames in the preview: playing across one stops on its frame for its length, then carries on ──
+// playedTo: how far playing has got since the last play/seek. Only ever moves forward, so the frame callback and the
+// animation tick (two clocks, a frame apart) can't set the same freeze off twice.
+let hold = null, playedTo = -1;
+function checkFreeze(t) {
+  if (!state.playing || reviving || parked || !state.clip) return;
+  if (hold) {
+    if (performance.now() < hold.until) return;
+    playedTo = hold.t + 0.002; hold = null;
+    playProgress.at = performance.now();
+    video.play().catch(() => {});
+    return;
+  }
+  if (playedTo < 0) { playedTo = t; return; }
+  const from = playedTo; playedTo = Math.max(playedTo, t);
+  const f = activeFreezes().find(x => x.t > from - 1e-4 && x.t <= t + 1e-4);
+  if (!f) return;
+  video.pause();
+  const dt = 1 / (state.clip.fps || 30);
+  if (video.currentTime < f.t - 1e-4 || video.currentTime >= f.t + 0.9 * dt) video.currentTime = f.t + 0.0005;   // went a frame past: back
+  hold = { t: f.t, until: performance.now() + f.secs * 1000 };
+  playedTo = f.t + 0.002;
+  toast(`❄ Freeze: ${+f.secs.toFixed(1)} s`, f.secs * 1000);
 }
 // Watchdog: if frame callbacks stall (decoder hiccup, background tab, older browsers) keep drawing anyway.
 // Runs only while playing: an always-on animation loop keeps the page redrawing, which slows exports and drains
@@ -233,6 +261,8 @@ function seek(t) {
   if (!state.clip) return;
   t = Math.max(0, Math.min(state.clip.duration - 1e-3, t));
   video.currentTime = t; state.mediaTime = t; updatePlayhead();
+  playedTo = -1;
+  if (hold) { hold = null; if (state.playing) video.play().catch(() => {}); }   // moved off a freeze while it was held
   clearTimeout(seekGuard);
   seekGuard = setTimeout(() => { if (!state.playing && !parked && video.seeking && state.clip) reviveVideo('seek never completed'); }, 4000);
 }
@@ -252,6 +282,7 @@ function play() {
   const t = video.currentTime;
   if (!state.segments.some(s => t >= s.start && t < s.end - 0.05)) video.currentTime = state.segments[0].start;
   applyPreviewRate();
+  hold = null; playedTo = video.currentTime - 0.001;   // starting on a freeze's frame holds it first
   Object.assign(playProgress, { t: -1, at: performance.now(), revives: 0 });
   // playing first: a revive started here must know the user pressed play, or it reattaches the clip and leaves it
   // paused until the 3 s watchdog notices (a dead play button after the phone took the decoder while paused)
@@ -262,10 +293,10 @@ function play() {
     state.playing = false; $('btnPlay').textContent = '▶'; toast('Playback blocked: ' + e.message, 3000);
   });
   startWatchdog();
-  const tickLoop = () => { if (!state.playing) return; if (!reviving) checkSegmentBounds(); applyPreviewRate(); watchPlayback(); syncSound(); requestAnimationFrame(tickLoop); };
+  const tickLoop = () => { if (!state.playing) return; if (!reviving) checkSegmentBounds(); applyPreviewRate(); checkFreeze(video.currentTime); watchPlayback(); syncSound(); requestAnimationFrame(tickLoop); };
   requestAnimationFrame(tickLoop);
 }
-function pause() { video.pause(); state.playing = false; $('btnPlay').textContent = '▶'; syncSound(); }
+function pause() { hold = null; video.pause(); state.playing = false; $('btnPlay').textContent = '▶'; syncSound(); }
 function step(d) {
   pause();
   const i = Math.max(0, Math.min(state.clip.times.length - 1, currentIndex() + d));
