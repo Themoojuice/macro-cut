@@ -8,9 +8,13 @@ import { setStabOn, syncControls } from './controls.js';
 import { batchExport, finishedAlert, prepareAlerts, stopExport } from './export.js';
 import { ensureAnalysis } from './stills.js';
 import { holdPage } from './guard.js';
+import { batchRoom, copyWhole, dropBatchCopies } from '../store.js';
 
 const LOOKS = [['natural', 'Natural'], ['pop', 'Spood pop'], ['off', 'Off'], ['this', 'Like the clip on screen']];
-const B = { files: [], rows: [], level: 'medium', look: 'natural', res: 'source', audio: true, running: false, stopped: false, thisLook: null };
+const B = { files: [], rows: [], level: 'medium', look: 'natural', res: 'source', audio: true, running: false, stopped: false, thisLook: null, securing: null, cancelSecure: false };
+const LOST = 'Android took back MacroCut\'s access to this clip before it could be copied. Pick it again.';
+// the batch copy the editor has open (kept: it's in use), if any
+const openCopy = () => (state.clip && state.clip.file && state.clip.file.privateCopy) || null;
 const mb = n => n >= 1e9 ? `${(n / 1e9).toFixed(1)} GB` : `${Math.max(0.1, n / 1e6).toFixed(1)} MB`;
 const esc = t => String(t).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c]);
 
@@ -41,7 +45,8 @@ function render() {
   $('batchOptions').style.display = B.running || done.length ? 'none' : 'flex';
   $('batchList').innerHTML = B.rows.map((r, i) => {
     const pct = r.state === 'rendering' ? Math.round(r.p * 100) : r.state === 'done' ? 100 : 0;
-    const msg = r.state === 'waiting' ? (B.running ? 'Waiting' : mb(r.file.size))
+    const msg = r.state === 'waiting' ? (B.running ? 'Waiting' : `${mb(r.file.size)}${r.src && r.src.privateCopy ? ' · ready' : r.direct ? ' · read from where it is (no room to copy it)' : ''}`)
+      : r.state === 'securing' ? `Copying into MacroCut so Android can't take it back… ${r.p}%`
       : r.state === 'opening' ? 'Opening…'
       : r.state === 'measuring' ? 'Measuring the shake…'
       : r.state === 'rendering' ? `Rendering… ${pct}%`
@@ -49,11 +54,13 @@ function render() {
       : r.state === 'failed' ? `✗ ${esc(r.error)}`
       : 'Not done (stopped)';
     return `<div class="batch-row ${r.state}"><div class="batch-name">${i + 1}. ${esc(r.file.name)}</div><div class="batch-msg">${msg}</div>`
-      + (r.state === 'rendering' || r.state === 'measuring' || r.state === 'opening' ? `<div class="bar"><div style="width:${r.state === 'rendering' ? pct : 4}%"></div></div>` : '')
+      + (r.state === 'rendering' || r.state === 'measuring' || r.state === 'opening' || r.state === 'securing' ? `<div class="bar"><div style="width:${r.state === 'rendering' ? pct : r.state === 'securing' ? r.p : 4}%"></div></div>` : '')
       + (r.state === 'done' ? `<button class="pill-btn batch-save" data-i="${i}">Save again</button>` : '') + '</div>';
   }).join('');
   $('batchList').querySelectorAll('.batch-save').forEach(b => b.onclick = () => { const r = B.rows[+b.dataset.i]; saveBlob(r.blob, r.name); });
   $('btnBatchGo').style.display = B.running || done.length ? 'none' : '';
+  $('btnBatchGo').disabled = !!B.securing || !B.rows.some(r => r.state === 'waiting');
+  $('btnBatchGo').textContent = B.securing ? 'Getting clips ready…' : 'Steady & export all';
   $('btnBatchClose').textContent = B.running ? 'Stop' : 'Close';
   $('btnBatchShare').style.display = !B.running && done.length && navigator.canShare ? '' : 'none';
   $('batchNote').style.display = B.running ? '' : 'none';
@@ -74,9 +81,36 @@ function openBatch(files) {
   B.res = RES[state.exp.res] ? state.exp.res : 'source';
   B.audio = state.exp.audio !== false;
   render(); $('batchSheet').classList.add('open');
+  B.securing = secureAll().finally(() => { B.securing = null; render(); });
+}
+
+// Copy every picked clip into MacroCut now, while Android still lets us read them (see copyWhole in store.js).
+// Clips that don't fit in the space left are read from where they are (they may then fail later).
+async function secureAll() {
+  const token = {}; B.secureToken = token; B.cancelSecure = false;
+  const stop = () => B.cancelSecure || B.secureToken !== token;   // closed, or a new batch picked meanwhile
+  await dropBatchCopies([openCopy()].filter(Boolean));   // leftovers of an earlier batch
+  let room = await batchRoom();
+  for (const [i, r] of B.rows.entries()) {
+    if (stop()) return;
+    if (r.file.size * 1.05 + 200e6 > room) { r.src = r.file; r.direct = true; render(); continue; }
+    r.state = 'securing'; r.p = 0; render();
+    let shown = 0;
+    try {
+      const f = await copyWhole(r.file, `${Date.now()}_${i}`, p => { r.p = p; if (p - shown >= 3 || p === 100) { shown = p; render(); } }, stop);
+      r.src = f || r.file; r.direct = !f; room -= r.file.size;
+      r.state = 'waiting';
+    } catch (e) {
+      if (stop()) return;
+      console.error(e);
+      r.state = 'failed'; r.error = /NotReadable|NotFound/.test(e.name) || /could not be read|could not be found/i.test(e.message || '') ? LOST : `Couldn't copy this clip: ${e.message || e}`;
+    }
+    render();
+  }
 }
 
 async function runBatch() {
+  if (B.securing) await B.securing;
   // leaving the page mid-batch loses the clip being made: Back stays in MacroCut until the batch ends
   const release = holdPage('Your clips are still being steadied, so Back is switched off until they\'re done. To stop, tap Stop.');
   try { await batchLoop(); } finally { release(); }
@@ -88,11 +122,13 @@ async function batchLoop() {
   const awake = await keepAwake();
   render();
   for (const r of B.rows) {
+    if (r.state !== 'waiting') continue;   // couldn't be copied: already says why
     if (B.stopped) { r.state = 'skipped'; continue; }
     const fail = msg => { r.state = 'failed'; r.error = msg; render(); };
     r.state = 'opening'; render();
-    await loadFile(r.file);
-    if (!state.clip || state.clip.file !== r.file) { fail('Couldn\'t open this clip'); continue; }
+    const opened = await loadFile(r.src || r.file);
+    dropBatchCopies(B.rows.filter(x => x.state === 'waiting' || x === r).map(x => x.src && x.src.privateCopy).concat(openCopy()).filter(Boolean));   // done with the clip before
+    if (!opened || !opened.ok) { fail(opened && opened.lost ? LOST : `Couldn't open this clip: ${(opened && opened.error) || 'unknown error'}`); continue; }
     if (B.stopped) { r.state = 'skipped'; continue; }
     // the whole clip (or the part you kept before, if you edited this clip already) gets one look and the steadiness
     state.look = lookFor(B.look);
@@ -113,6 +149,7 @@ async function batchLoop() {
     Object.assign(r, { state: 'done', name: res.name, blob: res.blob, secs: res.secs }); render();
   }
   Object.assign(state.exp, keep); persist();
+  dropBatchCopies([openCopy()].filter(Boolean));   // keep only the clip left open in the editor
   awake(); B.running = false;
   const done = B.rows.filter(x => x.state === 'done').length, n = B.rows.length;
   finishedAlert(done > 0, done === n ? `All ${n} steadied videos are saved to Downloads.` : `${done} of ${n} videos saved.`);
@@ -123,8 +160,10 @@ export function initBatch() {
   // one clip opens it for editing; several start a batch
   $('fileInput').onchange = e => {
     const fs = [...(e.target.files || [])];
-    if (fs.length > 1) openBatch(fs); else if (fs[0]) loadFile(fs[0]);
+    if (fs.length > 1) openBatch(fs);
+    else if (fs[0]) loadFile(fs[0]).then(() => dropBatchCopies([openCopy()].filter(Boolean)));
   };
+  dropBatchCopies();   // copies left by a batch that didn't finish (page closed): nothing is open yet
   $('btnBatchPick').onclick = () => { $('fileInput').value = ''; $('fileInput').click(); };
   $('btnBatchGo').onclick = () => { if (!B.running && B.rows.length) runBatch(); };
   $('batchAudio').onchange = e => { B.audio = e.target.checked; };
@@ -136,6 +175,8 @@ export function initBatch() {
       toast('Stopping after this step…', 2000);
       return;
     }
+    B.cancelSecure = true;
+    if (!B.running) dropBatchCopies([openCopy()].filter(Boolean));
     $('batchSheet').classList.remove('open');
   };
   $('btnBatchShare').onclick = async () => {
@@ -145,6 +186,6 @@ export function initBatch() {
       else toast('Sharing several videos isn\'t supported here: they\'re in Downloads', 3000);
     } catch (e) { if (e.name !== 'AbortError') toast('Share failed: ' + e.message, 2500); }
   };
-  $('batchSheet').addEventListener('click', e => { if (e.target === $('batchSheet') && !B.running) $('batchSheet').classList.remove('open'); });
+  $('batchSheet').addEventListener('click', e => { if (e.target === $('batchSheet') && !B.running) $('btnBatchClose').click(); });
   window.__macrocutBatch = { open: openBatch, state: B };   // tests
 }

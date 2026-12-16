@@ -63,6 +63,7 @@ class RangeFile {
 }
 // Copy bytes [start, end) of the clip; returns a RangeFile, or the clip itself if there's no private storage or room.
 export async function copyRange(file, start, end, onProgress = () => {}) {
+  if (file && file.privateCopy) return file;   // already our own copy (Steady a batch): nothing can take it back
   start = Math.max(0, Math.floor(start)); end = Math.min(file.size, Math.ceil(end));
   try {
     const dir = await clipsDir(); if (!dir || end <= start) return file;
@@ -94,4 +95,50 @@ export async function copyRange(file, start, end, onProgress = () => {}) {
     console.warn('working copy failed, reading the clip itself', e);
     return file;
   }
+}
+
+// Steady a batch: a whole copy of each picked clip, made the moment they're picked. Android's read access to a picked
+// file lapses (often within a minute or two), and a batch only gets to clip 2 after clip 1 is exported. Kept in its
+// own folder so opening a clip (which clears the export copies) leaves them alone; deleted as the batch goes.
+async function batchDir() {
+  if (!navigator.storage || !navigator.storage.getDirectory) return null;
+  return (await navigator.storage.getDirectory()).getDirectoryHandle('batch', { create: true });
+}
+export async function batchRoom() {
+  try { const e = navigator.storage && navigator.storage.estimate ? await navigator.storage.estimate() : null; return e && e.quota ? e.quota - (e.usage || 0) : Infinity; }
+  catch (e) { return Infinity; }
+}
+// Returns a File with the clip's own name, size and date (so a saved edit still finds it) whose bytes are our copy,
+// or null when there's no private storage. Throws when the clip itself can't be read.
+export async function copyWhole(file, tag, onProgress = () => {}, stop = () => false) {
+  const dir = await batchDir(); if (!dir) return null;
+  try { navigator.storage.persist && navigator.storage.persist().catch(() => {}); } catch (e) { /* ask not to be cleared */ }
+  const name = `${tag}_${file.size}_${file.lastModified || 0}_${file.name}`.replace(/[^\w.\-]+/g, '_').slice(-140);
+  const h = await dir.getFileHandle(name, { create: true }), w = await h.createWritable();
+  const reader = file.stream().getReader();
+  let done = 0, last = -1;
+  try {
+    while (true) {
+      if (stop()) throw new DOMException('stopped', 'AbortError');
+      const { value, done: fin } = await reader.read();
+      if (fin) break;
+      await w.write(value); done += value.length;
+      const p = Math.floor(100 * done / Math.max(1, file.size)); if (p !== last) { last = p; onProgress(p); }
+    }
+    await w.close();
+  } catch (e) { reader.cancel().catch(() => {}); await w.abort().catch(() => {}); await dir.removeEntry(name).catch(() => {}); throw e; }
+  const copy = await h.getFile();
+  if (copy.size !== file.size) { await dir.removeEntry(name).catch(() => {}); throw new Error('the copy came out short'); }
+  const f = new File([copy], file.name, { type: file.type, lastModified: file.lastModified });
+  f.privateCopy = name;
+  return f;
+}
+// Delete batch copies, except those named in keep.
+export async function dropBatchCopies(keep = []) {
+  try {
+    const dir = await batchDir(); if (!dir) return 0;
+    const names = []; for await (const [n] of dir.entries()) if (!keep.includes(n)) names.push(n);
+    for (const n of names) await dir.removeEntry(n).catch(() => {});
+    return names.length;
+  } catch (e) { return 0; }
 }

@@ -28,7 +28,7 @@ A phone-first video editor for handheld macro footage (jumping spiders, mostly).
 
 **↶ / ↷** (top bar, or Ctrl+Z / Ctrl+Shift+Z) undo and redo any edit: cuts, looks, framing, speed, stabilise settings. One slider drag or pinch is one step; the shake measurement is never thrown away.
 
-**Several clips at once:** pick more than one clip in 📂 (or Stabilise → *🎞️ Steady several clips at once…*), choose the steadiness, look and size, and tap *Steady & export all*. Each clip is opened, measured, steadied and exported in turn, exactly as if you did it by hand, and saves itself; *Share all* at the end. A clip you edited before keeps its trim. Made for a handful of short clips; keep MacroCut on screen (the phone can lie face-down).
+**Several clips at once:** pick more than one clip in 📂 (or Stabilise → *🎞️ Steady several clips at once…*), choose the steadiness, look and size, and tap *Steady & export all*. The clips are first copied into MacroCut (Android takes back access to picked videos after a minute or two; the copies go as the batch goes). Then each clip is opened, measured, steadied and exported in turn, exactly as if you did it by hand, and saves itself; *Share all* at the end. A clip you edited before keeps its trim. Made for a handful of short clips; keep MacroCut on screen (the phone can lie face-down).
 
 Your edit saves automatically on the phone; open the same clip again and it's all back (Trim → *Start this clip over* to reset).
 
