@@ -24,14 +24,17 @@ async def main():
         print('  table:\n   ' + (await pg.inner_text('#out')).replace('\n', '\n   '))
         check('test clip made and opened', R['source']['frames'] == 120 and R['source']['MB'] > 0, str(R['source']))
         ids = [r['id'] for r in R['runs']]
-        sets = ['A', 'O', 'N', 'B', 'S', 'Q', 'F', 'G']   # O / N / G: first look, look off, 1080p first look
-        check('sixteen exports, mirrored order', ids == sets + sets[::-1] and all('fps' in r for r in R['runs']), str([(r['id'], r.get('error')) for r in R['runs']]))
+        sets = ['A', 'O', 'N', 'K', 'L', 'B', 'S', 'Q', 'F', 'G']   # O / N / G: first look, look off, 1080p first look; K / L: 1 / 6 in flight
+        check('twenty exports, mirrored order', ids == sets + sets[::-1] and all('fps' in r for r in R['runs']), str([(r['id'], r.get('error')) for r in R['runs']]))
         check('exports are the shorter test length', all(r['frames'] == 90 for r in R['runs']), str([r['frames'] for r in R['runs']]))
         for r in R['runs']:
             check(f"{r['id']}{r['pass']}: buckets add up to the export time", abs(sum(r['ms'].values()) - r['totalMs']) <= len(r['ms']), f"{sum(r['ms'].values())} vs {r['totalMs']} ms")
         for r in R['summary']:
             check(f"{r['id']}: one line from both runs, shares add up to 100", len(r['fpsRuns']) == 2 and abs(sum(r['pct'].values()) - 100) < 1.5, f"{r['fps']} fps ({r['fpsRuns']}), {r['w']}x{r['h']}, route {r['route']}, size {r['size']}")
         by = {r['id']: r for r in R['summary']}
+        rb = R.get('readback') or []
+        print('   readback:', rb)
+        check('read-back probe timed 4K and 1080p (idle, behind work, plain readPixels)', len(rb) == 2 and all(r.get('idleMs') is not None and r.get('busyMs') is not None and r.get('syncMs') is not None for r in rb))
         check('route B ran as B, A as A', by['B']['route'] == 'canvas' and by['A']['route'] == 'gpu' and 'canvasFrame' in by['B']['pct'] and 'readback' in by['A']['pct'])
         check('smaller presets are smaller', by['Q']['w'] < by['A']['w'] and by['F']['w'] < by['Q']['w'], f"{by['Q']['w']} {by['F']['w']}")
         check('warm-up ratio', R.get('warmup') is not None, str(R.get('warmup')))
