@@ -21,7 +21,7 @@ async def main():
         await pg.evaluate('window.__macrocut.seek(3.0)'); await pg.wait_for_timeout(200)
         await pg.click('#btnSplit'); await pg.evaluate('window.__macrocut.seek(4.0)'); await pg.wait_for_timeout(200)
         await pg.click('.dock-item[data-tab="tab-look"]')
-        await pg.evaluate('''() => { const r = [...document.querySelectorAll('#lookSliders .control-row')].find(r => r.textContent.trim().startsWith('Brightness'));
+        await pg.evaluate('''() => { const r = [...document.querySelectorAll('#lookSliders .control-row')].find(r => r.textContent.trim().startsWith('Exposure'));
           const el = r.querySelector('input'); el.value = -40; el.dispatchEvent(new Event('input', {bubbles: true})); }''')
         await pg.evaluate('window.__macrocut.setSpeed(0.5)')
         await pg.evaluate(f'{S}.frame.rot = 4.5')

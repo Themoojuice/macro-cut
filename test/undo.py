@@ -29,8 +29,8 @@ async def main():
         # 2. a slider "drag": many input events with a finger down = one step
         await pg.click('.dock-item[data-tab="tab-look"]'); await settle()   # (a click on #lookSliders lands on a slider since the Look tab rework: not a no-op)
         await pg.evaluate('window.__macrocut.seek(1.0)'); await pg.wait_for_timeout(200)
-        sl = pg.locator('#lookSliders .control-row:nth-child(5) input'); await sl.scroll_into_view_if_needed(); await pg.wait_for_timeout(200)
-        box = await sl.bounding_box()   # (Brightness: below the fold on a phone-sized screen since the Look tab grew)
+        sl = pg.locator('#lookSliders .control-row:has-text("Exposure") input'); await sl.scroll_into_view_if_needed(); await pg.wait_for_timeout(200)
+        box = await sl.bounding_box()   # (Exposure: below the fold on a phone-sized screen since the Look tab grew)
         await pg.mouse.move(box['x'] + box['width'] * 0.5, box['y'] + box['height'] / 2); await pg.mouse.down()
         for k in range(12):
             await pg.mouse.move(box['x'] + box['width'] * (0.5 - 0.03 * k), box['y'] + box['height'] / 2); await pg.wait_for_timeout(120)
