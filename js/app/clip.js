@@ -5,7 +5,7 @@ import { Renderer } from '../gpu.js';
 import { defaultLook } from '../look.js';
 import { frameInfo } from '../engine.js';
 import { clipKey, loadProject, dropClipCopies } from '../store.js';
-import { $, LEVELS, LOST_ACCESS, applyPreviewRate, currentIndex, draw, fmt, hideToast, markPlanDirty, previewDims, recompute, renderer, requestDraw, setRenderer, state, toast, video, view } from './base.js';
+import { $, LEVELS, LOST_ACCESS, applyPreviewRate, currentIndex, draw, fmt, hideToast, lostAccess, markPlanDirty, previewDims, recompute, renderer, requestDraw, setRenderer, state, toast, video, view } from './base.js';
 import { clearHeatmap, drawHeatmap, renderSegments, updatePlayhead } from './timeline.js';
 import { syncControls, updateSpeedInfo } from './controls.js';
 import { player, refreshSound, renderSound, resetSoundFor, syncSound } from './sound.js';
@@ -24,8 +24,9 @@ function waitVideo(event, ms) {
     video.addEventListener(event, ok, { once: true }); video.addEventListener('error', bad, { once: true });
   });
 }
+// Opens a clip. Resolves { ok: true }, or { ok: false, error, lost } (it has already told the user why).
 async function loadFile(file) {
-  if (!file) return;
+  if (!file) return { ok: false, error: 'no file' };
   if (state.analysing) state.analysing.abort();
   let stepName = 'reading the file';
   const step = (name, msg) => { stepName = name; toast(msg); };
@@ -79,11 +80,13 @@ async function loadFile(file) {
     if (restored) toast(`Welcome back: your edit from ${new Date(restored.savedAt).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' })} is restored. (Trim → Start this clip over to reset.)`, 5000);
     else toast(clip.hdr ? 'Loaded. HDR colour is converted automatically.' : 'Loaded', 2500);
     $('saveState').textContent = restored ? '✓ Restored from this phone. Changes keep saving automatically.' : 'Your edits save automatically on this phone. Open the same clip again to carry on.';
+    return { ok: true };
   } catch (e) {
     console.error(e);
     const hevc = state.clip === null && /hevc|hvc|hev1/i.test(e.message + (file.type || ''));
     toast(`Couldn't open this clip (while ${stepName}): ${e.message || e}` + (hevc ? ' Tip: in Camera settings turn off "High efficiency video" and "HDR video".' : ''), 9000);
     if (!state.clip) $('emptyState').style.display = '';
+    return { ok: false, error: `${e.message || e} (while ${stepName})`, lost: lostAccess(e) };
   }
 }
 
