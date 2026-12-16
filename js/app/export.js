@@ -5,6 +5,7 @@ import { lookAt } from '../core.js';
 import { exportClip, probeCaps } from '../engine.js';
 import { BUCKET_WORDS } from '../stopwatch.js';
 import { saveLastExport, loadLastExport, copyRange } from '../store.js';
+import { holdPage } from './guard.js';
 import { wasHidden, resetHidden, bytesNeeded } from '../media.js';
 import { $, DEST, LEVELS, RES, anySlow, exportDims, outputDims, persist, planDirty, recompute, state, targetBitrate, toast } from './base.js';
 import { keepAwake, parkVideo, pause } from './clip.js';
@@ -202,7 +203,13 @@ export function initExport() {
   // after a bigger export: the same edit again at Reddit's size, without changing the size chosen for next time
   $('btnReddit').onclick = () => runExport('1080');
   runExportFn = runExport;
+  // Leaving the page loses a video that's still being made, so Back stays in MacroCut meanwhile (a batch holds the
+  // page itself, for all its clips).
   async function runExport(k, opt = {}) {
+    const release = opt.batch ? () => {} : holdPage('Your video is still being made, so Back is switched off until it\'s done. To stop it, tap Cancel.');
+    try { return await renderOnce(k, opt); } finally { release(); }
+  }
+  async function renderOnce(k, opt) {
     if (!RES[k]) k = 'source';
     const dest = DEST[k] || {}, [w, h] = outputDims(RES[k]), fps = exportFps();
     setExportUI('running'); $('exportBar').style.width = '0';
