@@ -7,6 +7,7 @@ import { initControls } from './app/controls.js';
 import { initSound } from './app/sound.js';
 import { initStills } from './app/stills.js';
 import { initExport } from './app/export.js';
+import { initBatch } from './app/batch.js';
 import { initHistory } from './app/history.js';
 import { initBoot } from './app/boot.js';
 
@@ -17,5 +18,6 @@ initControls();
 initSound();
 initStills();
 initExport();
+initBatch();
 initHistory();
 initBoot();

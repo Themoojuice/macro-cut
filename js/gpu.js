@@ -1,5 +1,6 @@
 // WebGL2 pipeline: orientation-aware sampling, bicubic stabilising warp,
-// halo-limited detail + CAS sharpening, bokeh smoothing, OKLab grading.
+// soft-knee sharpening + texture, background smoothing, OKLab grading.
+import { NATURAL_LOOK } from './look.js';
 
 const VS = `#version 300 es
 void main(){ vec2 p = vec2(float((gl_VertexID << 1) & 2), float(gl_VertexID & 2)); gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0); }`;
@@ -423,31 +424,62 @@ void main() {
   o = v;
 }`;
 
+// Separable Gaussian, two taps per read: each pair of neighbouring weights is one filtered read placed between them
+// (the source must have LINEAR filtering), so a radius-r blur costs about r + 1 reads instead of 2r + 1.
 const FS_BLUR = `#version 300 es
 precision highp float;
 uniform sampler2D u_tex; uniform vec2 u_dir; uniform float u_sigma; uniform int u_rad;
 out vec4 o;
 void main(){
-  ivec2 p = ivec2(gl_FragCoord.xy), sz = textureSize(u_tex, 0) - 1;
-  vec3 acc = texelFetch(u_tex, p, 0).rgb; float ws = 1.0;
-  for (int i = 1; i <= 24; i++) {
+  vec2 sz = vec2(textureSize(u_tex, 0)), uv = gl_FragCoord.xy / sz;
+  vec4 acc = texture(u_tex, uv); float ws = 1.0, k = -0.5 / (u_sigma * u_sigma);
+  for (int i = 1; i <= 24; i += 2) {
     if (i > u_rad) break;
-    float w = exp(-float(i * i) / (2.0 * u_sigma * u_sigma));
-    ivec2 d = ivec2(u_dir) * i;
-    acc += w * (texelFetch(u_tex, clamp(p + d, ivec2(0), sz), 0).rgb + texelFetch(u_tex, clamp(p - d, ivec2(0), sz), 0).rgb);
+    float w1 = exp(float(i * i) * k), w2 = i + 1 <= u_rad ? exp(float((i + 1) * (i + 1)) * k) : 0.0;
+    float w = w1 + w2;
+    vec2 d = u_dir * ((float(i) * w1 + float(i + 1) * w2) / w) / sz;
+    acc += w * (texture(u_tex, uv + d) + texture(u_tex, uv - d));
     ws += 2.0 * w;
   }
-  o = vec4(acc / ws, 1.0);
+  o = acc / ws;
 }`;
 
+// Half-size copy: colour = 2×2 average; alpha = how much detail is here (luma range over ±1 HD pixel, each tap itself a
+// 2×2 average so grain counts for little). Blurred together with the colour, alpha becomes a smooth "subject vs
+// background" map: hairs, eyes and leaf texture have detail, out-of-focus background doesn't.
+const FS_DOWN = `#version 300 es
+precision highp float;
+uniform sampler2D u_a; uniform vec2 u_full; uniform float u_r;
+out vec4 o;
+float luma(vec3 c){ return dot(c, vec3(0.2126, 0.7152, 0.0722)); }
+void main(){
+  vec2 c = 2.0 * floor(gl_FragCoord.xy) + 1.0;   // corner shared by the 4 full-size pixels
+  vec3 rgb = texture(u_a, c / u_full).rgb;
+  float y0 = luma(rgb), mn = y0, mx = y0;
+  for (int j = -1; j <= 1; j += 2) for (int i = -1; i <= 1; i += 2) {
+    float y = luma(texture(u_a, (c + vec2(float(i), float(j)) * u_r) / u_full).rgb);
+    mn = min(mn, y); mx = max(mx, y);
+  }
+  o = vec4(rgb, min(1.0, (mx - mn) * 4.0));
+}`;
+
+// The look. Detail works on brightness only (no colour fringes), at sizes fixed relative to the picture height
+// (u = 1 at 1080p) so the preview shows what the export gets, whatever the resolutions:
+//   Sharpen         fine edges: picture minus a light blur (σ ≈ 1 HD pixel). Up to ~1 render pixel the light blur is
+//                   9 filtered reads right here; bigger (4K) it's made at half size, where it costs a quarter.
+//   Hair & texture  mid-size structure (setae, eye facets): light blur minus a wide blur (σ ≈ 3 HD pixels)
+//   Smooth bg       where the detail map says background, swap in the wide blur
+// Both detail terms pass through a soft knee: small texture gets the full boost, big edges (spider against a pale
+// leaf) only a little, so there are no bright outlines. Tiny wiggles (sensor/compression noise) aren't boosted.
+// Exposure is in stops with a highlight shoulder: brightening rolls bright areas off smoothly instead of clipping.
 const FS_FINAL = `#version 300 es
 precision highp float;
-uniform sampler2D u_a; uniform sampler2D u_b; uniform int u_useBlur; uniform int u_raw;
+uniform sampler2D u_a; uniform sampler2D u_s; uniform sampler2D u_w; uniform int u_useBlur, u_useWide, u_smode; uniform int u_raw;
+uniform vec2 u_size; uniform int u_dbg; uniform float u_sd; uniform vec2 u_sw;
 uniform float u_cas, u_detail, u_denoise;
 uniform float u_exposure, u_contrast, u_shadows, u_highlights, u_sat, u_vib, u_warm, u_tint;
 out vec4 o;
 float luma(vec3 c){ return dot(c, vec3(0.2126, 0.7152, 0.0722)); }
-vec3 tx(ivec2 p){ return texelFetch(u_a, clamp(p, ivec2(0), textureSize(u_a, 0) - 1), 0).rgb; }
 vec3 toLin(vec3 c){ return mix(c / 12.92, pow((c + 0.055) / 1.055, vec3(2.4)), step(0.04045, c)); }
 vec3 toSrgb(vec3 c){ c = max(c, 0.0); return mix(c * 12.92, 1.055 * pow(c, vec3(1.0 / 2.4)) - 0.055, step(0.0031308, c)); }
 float cbrt(float x){ return sign(x) * pow(abs(x), 1.0 / 3.0); }
@@ -468,33 +500,43 @@ vec3 lab2lin(vec3 c){
               -1.2684380046*l + 2.6097574011*m - 0.3413193965*s,
               -0.0041960863*l - 0.7034186147*m + 1.7076147010*s);
 }
+// linear light × 2^stops; when brightening, everything above the knee is squeezed so the brightest input lands on 1.0
+vec3 expose(vec3 x, float g) {
+  vec3 y = x * g;
+  if (g <= 1.0) return y;
+  const float k = 0.7;
+  float p = (g - k) / (1.0 - k);
+  vec3 t = clamp((y - k) / (g - k), 0.0, 1.0);
+  return mix(y, k + (1.0 - k) * (1.0 - pow(1.0 - t, vec3(p))), step(k, y));
+}
 void main(){
   ivec2 p = ivec2(gl_FragCoord.xy);
-  vec3 e = tx(p);
+  vec3 e = texelFetch(u_a, p, 0).rgb;
   if (u_raw == 1) { o = vec4(e, 1.0); return; }
-  vec3 a = tx(p + ivec2(-1,-1)), b = tx(p + ivec2(0,-1)), c = tx(p + ivec2(1,-1)), d = tx(p + ivec2(-1,0));
-  vec3 f = tx(p + ivec2(1,0)), g = tx(p + ivec2(-1,1)), h = tx(p + ivec2(0,1)), i = tx(p + ivec2(1,1));
-  vec3 mnC = min(min(min(d, e), min(f, b)), h), mxC = max(max(max(d, e), max(f, b)), h);
-  vec3 mn9 = min(mnC, min(min(a, c), min(g, i))), mx9 = max(mxC, max(max(a, c), max(g, i)));
-  float focus = smoothstep(0.03, 0.14, luma(mx9) - luma(mn9));
-  vec3 blur = u_useBlur == 1 ? texelFetch(u_b, p, 0).rgb : e;
-  vec3 col = mix(e, blur, u_denoise * (1.0 - focus));
-  vec3 sh = col + (e - blur) * u_detail * (0.35 + 0.65 * focus);
-  if (u_cas > 0.0) {
-    vec3 mn = mnC + mn9, mx = mxC + mx9;
-    vec3 amp = sqrt(clamp(min(mn, 2.0 - mx) / max(mx, vec3(1e-4)), 0.0, 1.0));
-    vec3 w = amp * (-1.0 / mix(8.0, 4.5, u_cas));
-    vec3 cas = (b*w + d*w + f*w + h*w + e) / (1.0 + 4.0 * w);
-    sh += (cas - e) * min(1.0, u_cas * 2.5);
+  vec2 uv = gl_FragCoord.xy / u_size;
+  vec3 s = e;
+  if (u_useBlur == 1 && u_smode == 1) s = texture(u_s, uv).rgb;
+  else if (u_useBlur == 1) {   // 3×3 filtered reads at ±u_sd px: a separable 3-tap fit of the Gaussian
+    vec2 dx = vec2(u_sd / u_size.x, 0.0), dy = vec2(0.0, u_sd / u_size.y);
+    vec3 ed = texture(u_a, uv + dx).rgb + texture(u_a, uv - dx).rgb + texture(u_a, uv + dy).rgb + texture(u_a, uv - dy).rgb;
+    vec3 co = texture(u_a, uv + dx + dy).rgb + texture(u_a, uv + dx - dy).rgb + texture(u_a, uv - dx + dy).rgb + texture(u_a, uv - dx - dy).rgb;
+    s = e * (1.0 - 4.0 * u_sw.x - 4.0 * u_sw.y) + u_sw.x * ed + u_sw.y * co;
   }
-  col = clamp(sh, mn9 - 0.03, mx9 + 0.03);   // halo limiter
-
-  vec3 lin = toLin(clamp(col, 0.0, 1.0)) * exp2(u_exposure);
-  lin *= vec3(1.0 + 0.15 * u_warm, 1.0 - 0.10 * u_tint, 1.0 - 0.15 * u_warm);
+  vec4 W = u_useWide == 1 ? texture(u_w, uv) : vec4(s, 1.0);
+  float subj = smoothstep(0.06, 0.22, W.a);   // 1 = subject / detail, 0 = smooth background
+  if (u_dbg == 1) { o = vec4(vec3(subj), 1.0); return; }
+  float bg = u_denoise * (1.0 - subj);
+  vec3 col = mix(e, W.rgb, bg);
+  float dF = luma(e) - luma(s), dM = luma(s) - luma(W.rgb);
+  dF *= smoothstep(0.001, 0.006, abs(dF));
+  float boost = 6.0 * u_cas * dF / (1.0 + abs(dF) * 15.0) + 4.0 * u_detail * dM / (1.0 + abs(dM) * 20.0);
+  col += boost * (1.0 - bg) * mix(0.35, 1.0, subj);   // out-of-focus background: grain isn't detail
+  vec3 lin = expose(toLin(clamp(col, 0.0, 1.0)), exp2(u_exposure));
+  lin *= vec3(1.0 + 0.15 * u_warm + 0.06 * u_tint, 1.0 - 0.12 * u_tint, 1.0 - 0.15 * u_warm + 0.06 * u_tint);
   vec3 lab = lin2lab(max(lin, 0.0));
   float L = lab.x;
-  L += u_shadows * 0.16 * (1.0 - smoothstep(0.05, 0.6, L));
-  L -= u_highlights * 0.16 * smoothstep(0.55, 1.0, L);
+  L += u_shadows * 1.4 * L * pow(max(1.0 - L / 0.75, 0.0), 2.0);   // lifts darks, black stays black
+  L -= u_highlights * 0.2 * smoothstep(0.5, 1.0, L);
   L = 0.55 + (L - 0.55) * (1.0 + u_contrast);
   float C = length(lab.yz);
   float k = u_sat * (1.0 + u_vib * (1.0 - smoothstep(0.0, 0.18, C)));
@@ -517,11 +559,11 @@ function compile(gl, vs, fs) {
   return { p, u };
 }
 
-function makeTex(gl, w, h) {
-  const t = gl.createTexture();
+function makeTex(gl, w, h, linear = false) {
+  const t = gl.createTexture(), f = linear ? gl.LINEAR : gl.NEAREST;
   gl.bindTexture(gl.TEXTURE_2D, t);
   gl.texStorage2D(gl.TEXTURE_2D, 1, gl.RGBA8, w, h);
-  for (const [k, v] of [[gl.TEXTURE_MIN_FILTER, gl.NEAREST], [gl.TEXTURE_MAG_FILTER, gl.NEAREST], [gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE], [gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE]]) gl.texParameteri(gl.TEXTURE_2D, k, v);
+  for (const [k, v] of [[gl.TEXTURE_MIN_FILTER, f], [gl.TEXTURE_MAG_FILTER, f], [gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE], [gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE]]) gl.texParameteri(gl.TEXTURE_2D, k, v);
   const fb = gl.createFramebuffer();
   gl.bindFramebuffer(gl.FRAMEBUFFER, fb);
   gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, t, 0);
@@ -889,10 +931,7 @@ export class Downscaler extends Base {
   }
 }
 
-export const DEFAULT_LOOK = Object.freeze({
-  cas: 0.35, detail: 0.6, radius: 1.6, denoise: 0.15,
-  exposure: 0, contrast: 0.05, shadows: 0.15, highlights: 0.2, saturation: 0.1, vibrance: 0.25, warmth: 0, tint: 0,
-});
+export const DEFAULT_LOOK = NATURAL_LOOK;
 
 export class Renderer extends Base {
   constructor(canvas) {
@@ -900,6 +939,7 @@ export class Renderer extends Base {
     const gl = this.gl;
     this.warp = compile(gl, VS, FS_WARP);
     this.blur = compile(gl, VS, FS_BLUR);
+    this.down = compile(gl, VS, FS_DOWN);
     this.dn = null;   // denoise program, compiled on first use
     this.fin = compile(gl, VS, FS_FINAL);
     this.size = [0, 0];
@@ -909,8 +949,13 @@ export class Renderer extends Base {
     if (this.size[0] === w && this.size[1] === h) return;
     const gl = this.gl;
     this.canvas.width = w; this.canvas.height = h;
-    for (const t of [this.A, this.B, this.Cc]) if (t) { gl.deleteTexture(t.t); gl.deleteFramebuffer(t.fb); }
-    this.A = makeTex(gl, w, h); this.B = makeTex(gl, w, h); this.Cc = makeTex(gl, w, h);
+    for (const t of [this.A, this.D0, this.D1, this.D2, this.S2]) if (t) { gl.deleteTexture(t.t); gl.deleteFramebuffer(t.fb); }
+    // A: warped frame. Half size: D0 = 2×2 average + detail map, D1 scratch, D2 wide blur, S2 light blur (4K).
+    // All filtered (LINEAR): blurs read two taps at once, the half-size pass averages 2×2 in one read, the final pass
+    // reads the half-size results back up smoothly. texelFetch ignores filtering, so exact reads stay exact.
+    this.A = makeTex(gl, w, h, true);
+    const hw = Math.ceil(w / 2), hh = Math.ceil(h / 2);
+    this.D0 = makeTex(gl, hw, hh, true); this.D1 = makeTex(gl, hw, hh, true); this.D2 = makeTex(gl, hw, hh, true); this.S2 = makeTex(gl, hw, hh, true);
     this.size = [w, h];
     if (this.yuv) this.useYuvOutput(true);
   }
@@ -945,7 +990,8 @@ export class Renderer extends Base {
     gl.readPixels(0, 0, w, h, gl.RGBA, gl.UNSIGNED_BYTE, px);
     return px;
   }
-  // M: [a,b,tx,ty] output-norm → source display-norm. look: params. opts: { raw, pxScale }
+  // M: [a,b,tx,ty] output-norm → source display-norm. look: params. opts: { raw, split, interp, focus }
+  // (opts.pxScale is no longer needed: detail sizes follow the picture height)
   render(M, look, opts = {}) {
     const gl = this.gl, [w, h] = this.size, info = this.srcInfo;
     if (!info || !w) return;
@@ -990,22 +1036,40 @@ export class Renderer extends Base {
     this.setOrient(this.warp, info);
     this.draw(this.A.fb, w, h);
     const raw = !!opts.raw;
-    const sigma = Math.max(0.5, L.radius * (opts.pxScale || 1));
-    const useBlur = !raw && (L.detail > 0.001 || L.denoise > 0.001);
-    if (useBlur) {
+    // detail sizes in "HD pixels": uhd render pixels per pixel of a 1080-line picture, so preview = export
+    const uhd = h / 1080;
+    const needWide = !raw && (L.detail > 0.001 || L.denoise > 0.001);
+    const useBlur = !raw && (needWide || L.cas > 0.001);
+    const sigS = Math.max(0.55, uhd), halfS = useBlur && sigS > 1.5;
+    const blurPass = (src, tmp, dst, sigma) => {
       gl.useProgram(this.blur.p);
       gl.uniform1f(this.blur.u.u_sigma, sigma);
       gl.uniform1i(this.blur.u.u_rad, Math.min(24, Math.ceil(sigma * 3)));
       gl.uniform1i(this.blur.u.u_tex, 0);
-      gl.bindTexture(gl.TEXTURE_2D, this.A.t); gl.uniform2f(this.blur.u.u_dir, 1, 0); this.draw(this.B.fb, w, h);
-      gl.bindTexture(gl.TEXTURE_2D, this.B.t); gl.uniform2f(this.blur.u.u_dir, 0, 1); this.draw(this.Cc.fb, w, h);
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindTexture(gl.TEXTURE_2D, src.t); gl.uniform2f(this.blur.u.u_dir, 1, 0); this.draw(tmp.fb, tmp.w, tmp.h);
+      gl.bindTexture(gl.TEXTURE_2D, tmp.t); gl.uniform2f(this.blur.u.u_dir, 0, 1); this.draw(dst.fb, dst.w, dst.h);
+    };
+    if (needWide || halfS) {
+      gl.useProgram(this.down.p);
+      gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, this.A.t); gl.uniform1i(this.down.u.u_a, 0);
+      gl.uniform2f(this.down.u.u_full, w, h); gl.uniform1f(this.down.u.u_r, Math.max(1, Math.round(uhd)));
+      this.draw(this.D0.fb, this.D0.w, this.D0.h);
+      // half-size blur σh ends up as σ full-size pixels after the 2×2 average (var 0.25) and filtered upsampling (0.67)
+      if (halfS) blurPass(this.D0, this.D1, this.S2, Math.max(0.5, Math.sqrt(sigS * sigS - 0.917) / 2));
+      if (needWide) blurPass(this.D0, this.D1, this.D2, Math.max(0.8, 1.5 * uhd));
     }
+    // in-pass light blur: separable 3 taps at ±d, weights w : 1 : w (fitted to a Gaussian for σ 0.55–1.05)
+    const sg = Math.min(sigS, 1.05), wt = 0.4837 * sg * sg + 0.0698 * sg + 0.1954, c1 = 1 / (1 + 2 * wt), c2 = wt * c1;
     const u = this.fin.u;
     gl.useProgram(this.fin.p);
     gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, this.A.t); gl.uniform1i(u.u_a, 0);
-    gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, this.Cc.t); gl.uniform1i(u.u_b, 1);
+    gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, this.S2.t); gl.uniform1i(u.u_s, 1);
+    gl.activeTexture(gl.TEXTURE2); gl.bindTexture(gl.TEXTURE_2D, this.D2.t); gl.uniform1i(u.u_w, 2);
     gl.activeTexture(gl.TEXTURE0);
-    gl.uniform1i(u.u_useBlur, useBlur ? 1 : 0);
+    gl.uniform1i(u.u_useBlur, useBlur ? 1 : 0); gl.uniform1i(u.u_useWide, needWide ? 1 : 0); gl.uniform1i(u.u_smode, halfS ? 1 : 0);
+    gl.uniform1f(u.u_sd, 1.2 * sg); gl.uniform2f(u.u_sw, c1 * c2, c2 * c2);
+    gl.uniform2f(u.u_size, w, h); gl.uniform1i(u.u_dbg, opts.debugMask ? 1 : 0);
     gl.uniform1i(u.u_raw, raw ? 1 : 0);
     gl.uniform1f(u.u_cas, L.cas); gl.uniform1f(u.u_detail, L.detail); gl.uniform1f(u.u_denoise, L.denoise);
     gl.uniform1f(u.u_exposure, L.exposure); gl.uniform1f(u.u_contrast, L.contrast);

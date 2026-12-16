@@ -222,7 +222,13 @@ details#stabMore summary { font-size: 13px; color: var(--text-muted); cursor: po
   content: ""; position: absolute; left: 50%; top: 3px; bottom: 3px; width: 2px; margin-left: -1px;
   background: var(--text-muted); opacity: 0.45; border-radius: 1px; pointer-events: none;
 }
-.look-row.idle { opacity: 0.4; }
+.look-row .control-label { flex: 0 0 150px; min-width: 0; align-items: center; }   /* same width on every row, so the sliders line up */
+.look-row .control-label span { min-width: 0; line-height: 1.25; }
+.look-row .control-label b { white-space: nowrap; }
+.look-section { margin-top: 8px; }
+.look-section:first-child { margin-top: 0; }
+.look-info { background: none; border: none; color: var(--text-muted); font-size: 13px; line-height: 1; padding: 0 2px; margin: 0; cursor: pointer; vertical-align: baseline; }
+.look-info:active { color: var(--accent); }
 #lookSliders.look-off .look-row { opacity: 0.4; }
 /* Look sliders fill from 0 (the preset) towards the thumb, so "no change" looks empty */
 .look-row input[type="range"] { -webkit-appearance: none; appearance: none; background: transparent; height: 28px; margin: 0; }
@@ -241,6 +247,17 @@ details#stabMore summary { font-size: 13px; color: var(--text-muted); cursor: po
 .look-row input[type="range"]::-moz-range-thumb { width: 22px; height: 22px; border-radius: 50%; background: var(--accent); border: 2px solid #10141b; }
 .look-row.two-sided .slider-wrap::before { top: 7px; bottom: 7px; z-index: 0; }
 .look-row input[type="range"] { position: relative; z-index: 1; }
+
+/* Steady a batch */
+#batchSheet .sheet { max-height: 92vh; overflow-y: auto; }
+.batch-list { display: flex; flex-direction: column; gap: 8px; }
+.batch-row { display: flex; flex-direction: column; gap: 4px; padding: 8px 10px; background: var(--bg-elevated); border-radius: 8px; }
+.batch-name { font-size: 13px; font-weight: 600; overflow-wrap: anywhere; }
+.batch-msg { font-size: 12px; color: var(--text-muted); overflow-wrap: anywhere; }
+.batch-row.done .batch-msg { color: var(--accent); }
+.batch-row.failed .batch-msg { color: var(--warn); }
+.batch-row .bar { background: #2b323f; height: 6px; }
+.batch-row .pill-btn { align-self: flex-start; padding: 6px 10px; font-size: 12px; }
 
 /* Export: last finished video, always one tap away */
 .last-export { display: flex; flex-direction: column; gap: 6px; padding: 10px; border: 1px solid var(--accent); border-radius: 9px; background: var(--accent-dim); }

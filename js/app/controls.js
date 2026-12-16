@@ -1,6 +1,6 @@
 // MacroCut: Tabs and the Steady / Frame / Look / Speed controls.
 // Part of the app split out of js/app.js; js/app.js runs every part's init() in order.
-import { baseOf, resolveLook, oneSided, hasTweaks } from '../look.js';
+import { baseOf, oneSided, hasTweaks } from '../look.js';
 import { clampPan } from '../core.js';
 import { analyseClip } from '../engine.js';
 import { $, LEVELS, LOST_ACCESS, activeSeg, anySlow, applyPreviewRate, currentIndex, draw, editableLook, effLook, effSpeed, invalidate, lostAccess, outAspect, partMode, persist, progress, recompute, renderScope, requestDraw, srcAspect, state, toast, view } from './base.js';
@@ -120,21 +120,29 @@ function updateReticle() {
 // right = more, left = less, all the way to the setting's limit at each end. Effects that can't go below
 // nothing (sharpening with no preset) only go right. Double-tap a slider to put it back to 0.
 const LOOK_UI = [
-  ['cas', 'Sharpen'], ['detail', 'Hair & texture'], ['radius', 'Detail size'], ['denoise', 'Smooth background'],
-  ['exposure', 'Brightness'], ['contrast', 'Contrast'], ['shadows', 'Brighten shadows'], ['highlights', 'Calm bright areas'],
+  ['Light'],
+  ['exposure', 'Exposure'], ['contrast', 'Contrast'], ['shadows', 'Brighten shadows'], ['highlights', 'Calm bright areas'],
+  ['Detail'],
+  ['cas', 'Sharpen'], ['detail', 'Hair & texture'], ['denoise', 'Smooth background'],
+  ['Colour'],
   ['saturation', 'Colour strength'], ['vibrance', 'Boost dull colours'], ['warmth', 'Cool ↔ warm'], ['tint', 'Green ↔ pink'],
 ];
+const LOOK_HINT = {
+  exposure: 'Like the camera\'s exposure: brighter or darker in stops (±50 = 1 stop). Bright areas roll off smoothly instead of burning out.',
+  cas: 'Crisper fine edges. Grain in the blurry background isn\'t sharpened.',
+  detail: 'Makes hairs, eye facets and leaf texture stand out without outlining the spider.',
+  denoise: 'Irons out grain and blotchy compression in the out-of-focus background; the spider is left alone. Little to do on an already clean background.',
+};
 const PRESET_NOTE = {
-  natural: '<b>Natural</b>: light sharpening and gentle colour.',
-  pop: '<b>Spood pop</b>: more hair detail, punchier colour and shine.',
+  natural: '<b>Natural</b>: crisp edges, a little hair detail, gentle colour.',
+  pop: '<b>Spood pop</b>: strong hair and eye detail, smoother background, punchier colour and shine.',
   none: '<b>No preset</b>: the clip as filmed, plus only your slider changes.',
 };
-const sizeWord = v => v < 1.2 ? 'fine' : v < 2.2 ? 'medium' : 'coarse';
 const signed = n => n > 0 ? `+${n}` : n < 0 ? `−${-n}` : '0';
 function lookChanged() { syncLookUI(); renderScope(); requestDraw(); persist(); }
 let lookRows;   // set in initControls()
 function syncLookUI() {
-  const L = effLook(), base = baseOf(L), R = resolveLook(L);
+  const L = effLook(), base = baseOf(L);
   for (const { key, row, inp, b } of lookRows) {
     const one = oneSided(key, base), a = Math.round((L.adj[key] || 0) * 100), shown = one ? Math.max(0, a) : a;
     inp.min = one ? 0 : -100; inp.value = shown;
@@ -143,10 +151,7 @@ function syncLookUI() {
     // track fill runs from the 0 mark to the thumb (thumb travel is inset by half its width)
     const px = q => `calc(11px + (100% - 22px) * ${q / 100})`;
     inp.style.setProperty('--f0', px(Math.min(z, v))); inp.style.setProperty('--f1', px(Math.max(z, v)));
-    b.textContent = key === 'radius' ? sizeWord(R.radius) + (shown ? ` (${signed(shown)})` : '') : signed(shown);
-    // Detail size only matters when hair detail or background smoothing is on.
-    const idle = key === 'radius' && !L.off && R.detail < 1e-3 && R.denoise < 1e-3;
-    row.classList.toggle('idle', idle);
+    b.textContent = signed(shown);
   }
   $('lookSliders').classList.toggle('look-off', !!L.off);
   document.querySelectorAll('#lookPresets .pill-btn').forEach(btn =>
@@ -254,8 +259,11 @@ export function initControls() {
   view.addEventListener('pointerup', endPointer);
   view.addEventListener('pointercancel', endPointer);
   lookRows = LOOK_UI.map(([key, label]) => {
+    if (!label) { const h = document.createElement('div'); h.className = 'section-label look-section'; h.textContent = key; $('lookSliders').appendChild(h); return null; }
     const row = document.createElement('div'); row.className = 'control-row look-row';
-    row.innerHTML = `<div class="control-label">${label} <b></b></div><div class="slider-wrap"><input type="range" min="-100" max="100" step="1" value="0" /></div>`;
+    row.innerHTML = `<div class="control-label"><span>${label}${LOOK_HINT[key] ? ' <button class="look-info" aria-label="What does this do?">ⓘ</button>' : ''}</span><b></b></div><div class="slider-wrap"><input type="range" min="-100" max="100" step="1" value="0" /></div>`;
+    const info = row.querySelector('.look-info');
+    if (info) info.onclick = () => toast(LOOK_HINT[key], 4200);
     const inp = row.querySelector('input'), b = row.querySelector('b');
     inp.addEventListener('input', () => {
       const L = editableLook();
@@ -275,7 +283,7 @@ export function initControls() {
     inp.addEventListener('dblclick', reset);
     $('lookSliders').appendChild(row);
     return { key, row, inp, b };
-  });
+  }).filter(Boolean);
   document.querySelectorAll('#lookPresets .pill-btn').forEach(btn => btn.onclick = () => {
     const L = editableLook(), p = btn.dataset.preset;
     if (p === 'off') L.off = !L.off;

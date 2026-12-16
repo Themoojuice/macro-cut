@@ -22,14 +22,14 @@ async def main():
         await pg.evaluate('window.__macrocut.seek(5.0)'); await pg.wait_for_timeout(300)
         await pg.click('.dock-item[data-tab="tab-look"]')
         print('scope hint:', await pg.inner_text('#tab-look .scope-hint'))
-        await pg.evaluate('''() => { const row = [...document.querySelectorAll('#lookSliders .control-row')].find(r => r.textContent.trim().startsWith('Brightness'));
+        await pg.evaluate('''() => { const row = [...document.querySelectorAll('#lookSliders .control-row')].find(r => r.textContent.trim().startsWith('Exposure'));
           const el = row.querySelector('input'); el.value = -50; el.dispatchEvent(new Event('input', {bubbles: true})); }''')
         await pg.click('.dock-item[data-tab="tab-speed"]'); await pg.click('#speedGroup .pill-btn[data-speed="0.5"]')
         print('speed info:', await pg.inner_text('#speedInfo'))
         # check part 1 is untouched in the UI
         await pg.evaluate('window.__macrocut.seek(1.0)'); await pg.wait_for_timeout(300)
         await pg.click('.dock-item[data-tab="tab-look"]')
-        b1 = await pg.evaluate('''() => [...document.querySelectorAll('#lookSliders .control-row')].find(r => r.textContent.trim().startsWith('Brightness')).querySelector('b').textContent''')
+        b1 = await pg.evaluate('''() => [...document.querySelectorAll('#lookSliders .control-row')].find(r => r.textContent.trim().startsWith('Exposure')).querySelector('b').textContent''')
         print('part 1 brightness slider shows:', b1, '| badges:', await pg.evaluate('[...document.querySelectorAll(".seg-badge")].map(e=>e.textContent)'))
         await pg.screenshot(path=OUT + '_ui.png')
         await pg.click('#btnExport'); await pg.wait_for_timeout(200)

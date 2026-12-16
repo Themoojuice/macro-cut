@@ -15,6 +15,11 @@ import { download, ensureAnalysis, stem } from './stills.js';
 // ───────────── export ─────────────
 let lastDiag = null, testShown = false;   // speed report of the last export; hidden speed test settings shown
 let exportAbort = null, exportResult = null, madeLast = null;   // madeLast: the size the video just made was made for
+let runExportFn = null;   // set in initExport(): the export itself, also used by a batch (js/app/batch.js)
+// One export of the clip that's open, for a batch: { ok, name, blob, secs } when done, { ok: false, error } when it
+// failed, null when cancelled. opt: { onProgress(p) }. No per-clip chime; the batch chimes once at the end.
+const batchExport = (k, opt = {}) => runExportFn(k, { ...opt, batch: true });
+const stopExport = () => { if (exportAbort) exportAbort.abort(); };
 const FOCUS_HINT = {
   off: 'For a still spider filmed while you lean in and out: every part that comes into focus can stay sharp.',
   build: '<b>Build up:</b> as the focus moves through the spider, each part stays sharp once it has been in focus. Anything that moves (palps, legs, a head turn) shows as filmed, so nothing ghosts. Export takes longer.',
@@ -172,6 +177,8 @@ function speedReport(res, { w, h, fps, secs, test, made = state.exp.res, error =
   })();
 }
 
+export { batchExport, finishedAlert, prepareAlerts, shareVideo, stopExport };
+
 export function initExport() {
   document.querySelectorAll('#fpsGroup .pill-btn').forEach(b => b.onclick = () => { state.exp.fps = b.dataset.fps; persist(); renderExportOptions(); });
   document.querySelectorAll('#focusGroup .pill-btn').forEach(b => b.onclick = () => { state.exp.focus = b.dataset.focus; persist(); renderExportOptions(); });
@@ -194,7 +201,8 @@ export function initExport() {
   $('btnExportGo').onclick = () => runExport(state.exp.res);
   // after a bigger export: the same edit again at Reddit's size, without changing the size chosen for next time
   $('btnReddit').onclick = () => runExport('1080');
-  async function runExport(k) {
+  runExportFn = runExport;
+  async function runExport(k, opt = {}) {
     if (!RES[k]) k = 'source';
     const dest = DEST[k] || {}, [w, h] = outputDims(RES[k]), fps = exportFps();
     setExportUI('running'); $('exportBar').style.width = '0';
@@ -206,7 +214,7 @@ export function initExport() {
       $('exportMsg').textContent = 'Focus build-up: measuring how the spider and camera move first…';
       if (!await ensureAnalysis('Measuring movement for focus build-up…')) {
         $('exportMsg').textContent = 'Couldn\'t measure the clip\'s movement, which focus build-up needs. Try again, or switch focus build-up off.';
-        setExportUI('error'); return;
+        setExportUI('error'); return { ok: false, error: 'couldn\'t measure the movement' };
       }
     }
     // cleaned sound: wait for the clean-up of the current settings (usually long done)
@@ -247,12 +255,13 @@ export function initExport() {
           const now = performance.now();
           if (now - shownAt < 1000 && p < 1) return;
           shownAt = now;
+          if (opt.onProgress) opt.onProgress(p);
           const el = (now - t0) / 1000, left = p > 0.03 ? el * (1 - p) / p : null;
           $('exportBar').style.width = `${Math.round(p * 100)}%`;
           $('exportMsg').textContent = `Rendering ${w}×${h} @ ${fps} fps… ${Math.round(p * 100)}%${left != null ? ` · about ${left < 90 ? `${Math.max(5, Math.round(left / 5) * 5)} s` : `${Math.round(left / 60)} min`} left` : ''}. It saves itself and buzzes when done.`;
         },
       });
-      if (!res) { setExportUI('options'); exportAbort = null; awake(); await resume(); return; }
+      if (!res) { setExportUI('options'); exportAbort = null; awake(); await resume(); return null; }
       const d = new Date(), p2 = n => String(n).padStart(2, '0');
       const name = `MacroCut_${stem()}_${d.getFullYear()}${p2(d.getMonth() + 1)}${p2(d.getDate())}-${p2(d.getHours())}${p2(d.getMinutes())}${dest.tag ? `_${dest.tag}` : ''}.mp4`;
       exportResult = { blob: res.blob, name };
@@ -271,7 +280,10 @@ export function initExport() {
       $('exportMsg').innerHTML = `<b>✓ Saved to your phone's Downloads</b> as ${name}. Done in ${secs < 90 ? `${secs.toFixed(0)} s` : `${(secs / 60).toFixed(1)} min`}: ${(res.blob.size / 1e6).toFixed(1)} MB, ${res.frames} frames, ${res.codec.startsWith('avc') ? 'H.264' : 'VP9'}${res.hasAudio ? (res.soundCleaned ? ` + cleaned sound (${res.soundCodec === 'opus' ? 'Opus' : 'AAC'})` : ' + audio') + (res.slowSilent ? ' (slowed parts silent)' : '') : ''}${res.interpolated ? `, ${res.interpolated} in-between frames created` : ''}${res.cleaned ? ', extra clean' : ''}${res.focus ? `, focus ${res.focus.mode === 'full' ? 'sharp from the start' : 'build-up'}` : ''}.${res.soundNote ? ` Note: ${res.soundNote}.` : ''}${res.shortBy ? ` The phone stopped reading the clip near the end, so it finishes ${res.shortBy < 1 ? 'a moment' : `${res.shortBy.toFixed(1)} s`} early.` : ''}${res.rebuilt && (res.rebuilt.decoder || res.rebuilt.encoder) ? ' The phone took the video hardware back partway (MacroCut was probably off screen); it picked up where it left off.' : ''} If it isn't in Downloads, tap Save again; it also stays under Export until your next video.${where}`;
       madeLast = k;
       setExportUI('done');
-      finishedAlert(true, `${name} is saved to Downloads.`);
+      if (!opt.batch) finishedAlert(true, `${name} is saved to Downloads.`);
+      exportAbort = null; awake();
+      await resume();
+      return { ok: true, name, blob: res.blob, secs };
     } catch (e) {
       console.error(e);
       const away = wasHidden || !!(e && e.gpuLost), lost = e && (e.name === 'NotReadableError' || e.name === 'NotFoundError' || /could not be read|could not be found/i.test(e.message || ''));
@@ -282,10 +294,11 @@ export function initExport() {
         : 'Export failed: ' + (e.message || e);
       lastDiag = speedReport(null, { w, h, fps, secs: (performance.now() - t0) / 1000, test, made: k, error: String((e && (e.name + ': ' + e.message)) || e) });
       setExportUI('error');
-      finishedAlert(false, away ? 'Stopped while MacroCut was in the background. Open it and tap Render again.' : 'Export failed.');
+      if (!opt.batch) finishedAlert(false, away ? 'Stopped while MacroCut was in the background. Open it and tap Render again.' : 'Export failed.');
+      exportAbort = null; awake();
+      await resume();
+      return { ok: false, error: lost ? 'lost access to the file' : away ? 'stopped while MacroCut was off screen' : (e && e.message) || String(e) };
     }
-    exportAbort = null; awake();
-    await resume();
   }
   $('exportSheet').addEventListener('click', e => { if (e.target === $('exportSheet') && !exportAbort) $('exportSheet').classList.remove('open'); });
   $('btnSave').onclick = () => exportResult && download(exportResult.blob, exportResult.name);

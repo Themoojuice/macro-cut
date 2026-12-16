@@ -3,7 +3,7 @@
 import { SOUND_DEFAULTS } from '../sound.js';
 import { SoundCleaner, CleanPlayer } from '../soundctl.js';
 import { $, anySlow, fmt, persist, state, toast, video } from './base.js';
-import { loadFile, parked, pause, reviving } from './clip.js';
+import { parked, pause, reviving } from './clip.js';
 import { pills } from './controls.js';
 
 // ───────────── sound clean-up ─────────────
@@ -126,7 +126,7 @@ export function initSound() {
     toast(`Learning the bang just before ${fmt(state.sound.teachAt)}…`, 1800);
   };
   $('btnOpen').onclick = pick;   $('btnOpen2').onclick = pick;
-  $('fileInput').onchange = e => loadFile(e.target.files && e.target.files[0]);
+  // $('fileInput').onchange: set in batch.js (one clip opens it, several start a batch)
 }
 
 export { cleanedForExport, player, refreshSound, renderSound, resetSoundFor, snd, soundKey, syncSound };
