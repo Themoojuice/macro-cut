@@ -24,6 +24,12 @@ export const loadProject = key => tx('readonly', s => s.get(key));
 export const saveProject = (key, p) => tx('readwrite', s => s.put(p, key));
 export const deleteProject = key => tx('readwrite', s => s.delete(key));
 
+// Stack scores (the stacking game): one record per stacked still, keyed 'stack:<time>' in the same store as the edits.
+const STACK_RANGE = () => IDBKeyRange.bound('stack:', 'stack:\uffff');
+export const saveStackEntry = e => tx('readwrite', s => s.put(e, e.id));
+export const deleteStackEntry = id => tx('readwrite', s => s.delete(id));
+export const loadStackEntries = () => tx('readonly', s => s.getAll(STACK_RANGE())).then(a => a || []);
+
 const LOOKS = 'macrocut.looks';
 export function savedLooks() { try { return JSON.parse(localStorage.getItem(LOOKS) || '[]'); } catch (e) { return []; } }
 export function setSavedLooks(list) { try { localStorage.setItem(LOOKS, JSON.stringify(list)); } catch (e) { /* storage full / blocked */ } }

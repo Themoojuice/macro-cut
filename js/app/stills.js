@@ -9,6 +9,7 @@ import { keepAwake, parkVideo, pause, seek } from './clip.js';
 import { renderSegments } from './timeline.js';
 import { analyse } from './controls.js';
 import { scheduleSave } from './history.js';
+import { scoreAndKeep, scoreLookOf, showLeaderboard, showScoreCard, stackCount } from './stackgame.js';
 
 // Wait for (or start) the shake/focus measurement that several tools rely on.
 async function ensureAnalysis(why) {
@@ -36,6 +37,12 @@ async function renderShotCard(shot, prepend) {
   let showing = 'after';
   const holder = document.createElement('div'); holder.style.position = 'relative'; holder.appendChild(after);
   const tag = document.createElement('span'); tag.className = 'shot-tag';
+  if (before && shot.score) {   // the score, tappable to see the card again
+    const sb = document.createElement('button'); sb.type = 'button'; sb.className = `shot-score g-${shot.score.grade}`;
+    sb.textContent = `${shot.score.total} · ${shot.score.grade}`; sb.title = 'Stack score';
+    sb.onclick = ev => { ev.stopPropagation(); showScoreCard({ entry: { ...shot.scoreEntry, id: shot.scoreEntry && shot.scoreEntry.id }, score: shot.score }); };
+    holder.appendChild(sb);
+  }
   if (before) {
     tag.textContent = `STACKED ×${shot.frames} · tap to compare`; holder.appendChild(tag);
     holder.onclick = () => {
@@ -164,8 +171,9 @@ async function stackShot(shot) {
   try {
     if (planDirty) recompute();
     const [w, h] = outputDims(4320);
+    const look = lookAtTime(c.times[i]);
     const res = await stackStill(c, i, {
-      M: Array.from(state.plan.M.subarray(4 * i, 4 * i + 4)), look: lookAtTime(c.times[i]), outW: w, outH: h,
+      M: Array.from(state.plan.M.subarray(4 * i, 4 * i + 4)), look, scoreLook: scoreLookOf(look), outW: w, outH: h,
       onProgress: p => { const t = `Stacking… ${Math.round(p * 100)}%`; msg.textContent = t; if (prog) prog.textContent = t; },
     });
     if (!res) return;
@@ -174,8 +182,19 @@ async function stackShot(shot) {
     await renderShotCard(shot, true);
     $('btnShotsSaveAll').style.display = '';
     msg.textContent = `Stacked ${res.frames} frames into one ${w}×${h} still. Tap the picture to compare with the single frame.`;
+    // the game: score it, keep it, show the score card then the ranking
+    msg.textContent += ' Scoring…';
+    const sc = await scoreAndKeep(shot, res).catch(e => { console.error(e); return null; });
+    msg.textContent = msg.textContent.replace(' Scoring…', '');
+    if (sc) { shot.score = sc.score; shot.scoreEntry = sc.entry; await renderShotCard(shot, true); showScoreCard(sc); updateBoardBtn(); }
+    else toast('This one couldn\'t be scored (no detail found in it)', 2500);
   } catch (e) { console.error(e); msg.textContent = lostAccess(e) ? LOST_ACCESS : 'Couldn\'t stack: ' + e.message; if (prog) prog.remove(); }
   finally { awake(); await resume(); shotsBusy = false; }
+}
+
+async function updateBoardBtn() {
+  const n = await stackCount();
+  $('btnBoard').textContent = n ? `🏆 Stack leaderboard (${n})` : '🏆 Stack leaderboard';
 }
 
 // ───────────── auto-trim ─────────────
@@ -219,6 +238,8 @@ export function initStills() {
     finally { shotsBusy = false; }
   };
   $('btnShotsClose').onclick = () => { if (!shotsBusy) $('shotsSheet').classList.remove('open'); };
+  $('btnBoard').onclick = () => { if (!shotsBusy) showLeaderboard(); };
+  updateBoardBtn();
   $('shotsSheet').addEventListener('click', e => { if (e.target === $('shotsSheet') && !shotsBusy) $('shotsSheet').classList.remove('open'); });
   $('btnThisFrame').onclick = async () => {
     const [w, h] = outputDims(4320);

@@ -186,7 +186,11 @@ function draw() {
   const [, eh] = exportDims();
   renderer.render(currentM(), lookAtTime(state.mediaTime), { raw: state.compare, pxScale: renderer.size[1] / eh, split: state.compare ? null : state.split });
   if (state.split != null) layoutSplit();
+  for (const fn of drawnHooks) fn();
 }
+// things that follow the picture (the Look tab's histogram)
+const drawnHooks = [];
+function onDrawn(fn) { drawnHooks.push(fn); }
 
 export function initBase() {
   video = $('video');
@@ -211,4 +215,4 @@ export function initBase() {
   });
 }
 
-export { $, DEST, LEVELS, LOST_ACCESS, RES, STORE, activeFreezes, activeSeg, anySlow, freezeHere, silentBits, applyPreviewRate, currentIndex, currentM, draw, editableLook, effLook, effSpeed, exportDims, fmt, hideToast, invalidate, keptMask, lookAtTime, lostAccess, markPlanDirty, outAspect, outputDims, partMode, persist, planDirty, prefsJSON, previewDims, progress, recompute, renderScope, renderer, requestDraw, setEditableLook, setRenderer, srcAspect, state, syncPartControls, targetBitrate, toast, video, view };
+export { $, DEST, onDrawn, LEVELS, LOST_ACCESS, RES, STORE, activeFreezes, activeSeg, anySlow, freezeHere, silentBits, applyPreviewRate, currentIndex, currentM, draw, editableLook, effLook, effSpeed, exportDims, fmt, hideToast, invalidate, keptMask, lookAtTime, lostAccess, markPlanDirty, outAspect, outputDims, partMode, persist, planDirty, prefsJSON, previewDims, progress, recompute, renderScope, renderer, requestDraw, setEditableLook, setRenderer, srcAspect, state, syncPartControls, targetBitrate, toast, video, view };

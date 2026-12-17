@@ -1,6 +1,6 @@
 """Look tab: presets toggle on/off, Off is a lossless bypass, sliders start at 0 (= preset), double-tap and
 Reset put them back, labels match what's rendered, undo covers preset taps, new clips start fresh,
-Light / Detail / Colour sections, no Detail size, ⓘ explains a slider.
+White balance / Light / Detail / Colour … sections, no Detail size, ⓘ explains a slider.
 Usage: look_ui.py clip.mp4"""
 import asyncio, json, os, sys
 os.environ.setdefault('PLAYWRIGHT_BROWSERS_PATH', '/opt/pw-browsers')
@@ -38,7 +38,7 @@ async def main():
         await pg.click('#lookPresets [data-preset="natural"]'); await settle()
         check('tap lit Natural -> no preset', await active() == '' and json.loads(await look())['preset'] is None)
         check('no preset: sharpen slider is one-sided (0..100)', await pg.evaluate('[...document.querySelectorAll("#lookSliders .control-row")].find(r => r.textContent.trim().startsWith("Sharpen")).querySelector("input").min') == '0')
-        check('exposure stays two-sided with no preset', await pg.evaluate('document.querySelector("#lookSliders .control-row input").min') == '-100')
+        check('exposure stays two-sided with no preset', await pg.evaluate('document.querySelector(\'#lookSliders .look-row[data-key="exposure"] input\').min') == '-100')
         await pg.click('#lookPresets [data-preset="pop"]'); await settle()
         check('tap Spood pop -> pop', await active() == 'pop')
         await pg.click('#lookPresets [data-preset="pop"]'); await settle()
@@ -52,7 +52,7 @@ async def main():
         await pg.mouse.move(box['x'] + box['width'] * 0.75, y, steps=6); await pg.mouse.up(); await settle()
         L = json.loads(await look()); exp = L['adj'].get('exposure', 0)
         check(f'exposure drag -> positive tweak ({exp:.2f})', 0.3 < exp < 0.7)
-        lab = (await labels())[0]
+        lab = await pg.evaluate('document.querySelector(\'#lookSliders .look-row[data-key="exposure"] b\').textContent')
         check(f'label matches tweak ({lab})', lab == f'+{round(exp * 100)}')
         check('Reset sliders button shows', await pg.is_visible('#btnLookReset'))
         rendered = await pg.evaluate('window.__macrocut.lookNow().exposure')
@@ -79,7 +79,7 @@ async def main():
         await sl.scroll_into_view_if_needed(); box = await sl.bounding_box(); y = box['y'] + box['height'] / 2
         cx = box['x'] + box['width'] * 0.75
         await pg.touchscreen.tap(cx, y); await pg.wait_for_timeout(120); await pg.touchscreen.tap(cx, y); await settle()
-        check('double-tap puts slider back to 0', json.loads(await look())['adj'].get('exposure', 0) == 0 and (await vals())[0] == 0)
+        check('double-tap puts slider back to 0', json.loads(await look())['adj'].get('exposure', 0) == 0 and await pg.evaluate('+document.querySelector(\'#lookSliders .look-row[data-key="exposure"] input\').value') == 0)
         # undo walks back the reset and the preset tap
         await pg.click('#btnUndo'); await settle()
         check('undo restores tweak', abs(json.loads(await look())['adj'].get('exposure', 0) - exp) < 1e-9 and (await active()) == 'pop')
@@ -96,16 +96,16 @@ async def main():
         check(f'old saved look -> pop + exposure tweak ({L3})', L3['preset'] == 'pop' and abs(rn['exposure'] - 0.5) < 1e-9 and abs(rn['cas'] - pop_cas) < 1e-9)
         check('its preset lights up', await active() == 'pop')
         # sections, no Detail size, ⓘ
-        secs = await pg.evaluate('[...document.querySelectorAll("#lookSliders .look-section")].map(e => e.textContent)')
-        check(f'Light / Detail / Colour sections ({secs})', secs == ['Light', 'Detail', 'Colour'])
-        names = await pg.evaluate('[...document.querySelectorAll("#lookSliders .control-row span")].map(e => e.firstChild.textContent.trim())')
-        check(f'slider names ({names})', names[:4] == ['Exposure', 'Contrast', 'Brighten shadows', 'Calm bright areas'] and 'Detail size' not in names and len(names) == 11)
+        secs = await pg.evaluate('[...document.querySelectorAll("#lookSliders .look-sec-head .t")].map(e => e.textContent)')
+        check(f'White balance / Light / Detail / Colour … sections ({secs})', secs[:4] == ['White balance', 'Light', 'Detail', 'Colour'])
+        names = await pg.evaluate('[...document.querySelectorAll("#lookSliders .look-row")].filter(r => !/(Hue|Sat|Lum)$/.test(r.dataset.key)).map(r => r.querySelector("span").firstChild.textContent.trim())')
+        check(f'slider names ({names})', names[:8] == ['Temperature', 'Tint', 'Exposure', 'Contrast', 'Brighten shadows', 'Calm bright areas', 'Whites', 'Blacks'] and 'Detail size' not in names and len(names) == 14)
         await pg.click('#lookSliders .control-row:has-text("Sharpen") .look-info'); await pg.wait_for_timeout(300)
         check('ⓘ explains the slider', 'edges' in (await pg.evaluate('document.getElementById("toast").textContent')))
         await pg.click('#lookPresets [data-preset="natural"]'); await settle()
         sl2 = pg.locator('#lookSliders .control-row:has-text("Hair") input'); await sl2.scroll_into_view_if_needed(); bx = await sl2.bounding_box()
         await pg.mouse.click(bx['x'] + bx['width'] * 0.8, bx['y'] + bx['height'] / 2); await settle()
-        await pg.locator('#lookSliders .look-section >> nth=1').scroll_into_view_if_needed()
+        await pg.locator('.look-sec[data-sec="detail"]').scroll_into_view_if_needed()
         await pg.screenshot(path=os.environ.get('SHOT', 'look_shot.png'))
         check('no page errors', not errs); print('  errors:', errs)
         await b.close()

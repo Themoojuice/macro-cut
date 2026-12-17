@@ -6,7 +6,7 @@
   <meta name="theme-color" content="#0b0d10" />
   <title>MacroCut</title>
   <link rel="manifest" href="manifest.json" />
-  <link rel="stylesheet" href="css/app.css?v=34" />
+  <link rel="stylesheet" href="css/app.css?v=35" />
   <script src="vendor/mp4box.all.min.js"></script>
   <script src="vendor/mp4-muxer.js"></script>
 </head>
@@ -33,6 +33,8 @@
     <canvas id="view" width="640" height="360"></canvas>
     <div id="reticle"></div>
     <div class="compare-tag" id="compareTag">ORIGINAL</div>
+    <div class="look-scope" id="lookScope" style="display:none" title="Tap to hide"><canvas id="lookScopeCanvas" width="264" height="108"></canvas><div class="look-scope-note" id="lookScopeNote"></div></div>
+    <button class="look-scope-chip" id="lookScopeChip" style="display:none" aria-label="Show histogram">📊</button>
     <div id="splitLine" style="display:none"><span class="split-tag left">WITHOUT LOOK</span><span class="split-tag right">WITH LOOK</span><div class="split-grip">⇔</div></div>
     <div class="empty-state" id="emptyState">
       <div class="big">🕷️</div>
@@ -167,10 +169,10 @@
         <button class="btn-primary" id="btnSaveLookGo">Save</button>
       </div>
       <div class="look-tweaks-head">
-        <div class="hint">Double-tap a slider to put it back to 0. Press and hold a saved look to delete it.</div>
+        <div class="hint">Tap a heading to open or fold it. Double-tap a slider to put it back to 0. Press and hold a saved look to delete it.</div>
         <button class="btn-ghost" id="btnLookReset" style="display:none">Reset sliders</button>
       </div>
-      <div id="lookSliders" style="display:flex;flex-direction:column;gap:6px"></div>
+      <div id="lookSliders" style="display:flex;flex-direction:column;gap:4px"></div>
     </div>
 
     <!-- SPEED -->
@@ -253,6 +255,7 @@
         <button class="pill-btn active" id="btnFindBest">✨ Find the sharpest shots</button>
       </div>
       <button class="pill-btn" id="btnStackHere" style="flex:none">📚 Stack this moment: combine nearby frames for more in focus</button>
+      <button class="pill-btn" id="btnBoard" style="flex:none">🏆 Stack leaderboard</button>
       <div class="hint" id="shotsMsg">Full resolution, with your steadying, colour and sharpening applied. Great for iNaturalist.</div>
       <div class="shots-grid" id="shotsGrid"></div>
       <div id="inatBox" style="display:none;flex-direction:column;gap:6px">
@@ -359,6 +362,6 @@
   </div>
 
   <video id="video" playsinline muted preload="auto" style="position:fixed;left:-9999px;top:-9999px;width:2px;height:2px;opacity:0;pointer-events:none"></video>
-  <script type="module" src="js/app.js?v=34"></script>
+  <script type="module" src="js/app.js?v=35"></script>
 </body>
 </html>

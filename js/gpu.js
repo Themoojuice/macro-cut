@@ -1,6 +1,6 @@
 // WebGL2 pipeline: orientation-aware sampling, bicubic stabilising warp,
 // soft-knee sharpening + texture, background smoothing, OKLab grading.
-import { NATURAL_LOOK } from './look.js';
+import { NATURAL_LOOK, wbMatrix, HSL_BANDS, HSL_CENTRES, GRADE_KEYS } from './look.js';
 
 const VS = `#version 300 es
 void main(){ vec2 p = vec2(float((gl_VertexID << 1) & 2), float(gl_VertexID & 2)); gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0); }`;
@@ -481,7 +481,11 @@ precision highp float;
 uniform sampler2D u_a; uniform sampler2D u_s; uniform sampler2D u_w; uniform int u_useBlur, u_useWide, u_smode; uniform int u_raw;
 uniform vec2 u_size; uniform int u_dbg; uniform float u_sd; uniform vec2 u_sw;
 uniform float u_cas, u_detail, u_denoise;
-uniform float u_exposure, u_contrast, u_shadows, u_highlights, u_sat, u_vib, u_warm, u_tint;
+uniform float u_exposure, u_contrast, u_shadows, u_highlights, u_whites, u_blacks, u_sat, u_vib, u_vignette;
+uniform mat3 u_wb; uniform int u_wbOn, u_hslOn, u_gradeOn;
+uniform vec3 u_hsl[8];          // per colour band: hue shift, saturation, brightness (each −1…+1)
+uniform float u_hslC[8];        // band centres, OKLab hue in degrees, ascending
+uniform vec2 u_gS, u_gM, u_gH;  // colour wheels: shadows, midtones, highlights (OKLab a/b direction, |v| ≤ 1)
 out vec4 o;
 float luma(vec3 c){ return dot(c, vec3(0.2126, 0.7152, 0.0722)); }
 vec3 toLin(vec3 c){ return mix(c / 12.92, pow((c + 0.055) / 1.055, vec3(2.4)), step(0.04045, c)); }
@@ -535,16 +539,43 @@ void main(){
   dF *= smoothstep(0.001, 0.006, abs(dF));
   float boost = 6.0 * u_cas * dF / (1.0 + abs(dF) * 15.0) + 4.0 * u_detail * dM / (1.0 + abs(dM) * 20.0);
   col += boost * (1.0 - bg) * mix(0.35, 1.0, subj);   // out-of-focus background: grain isn't detail
-  vec3 lin = expose(toLin(clamp(col, 0.0, 1.0)), exp2(u_exposure));
-  lin *= vec3(1.0 + 0.15 * u_warm + 0.06 * u_tint, 1.0 - 0.12 * u_tint, 1.0 - 0.15 * u_warm + 0.06 * u_tint);
+  vec3 lin = toLin(clamp(col, 0.0, 1.0));
+  // white balance first, on the light as filmed (a von Kries shift between two whites, made in JS: look.js wbMatrix)
+  if (u_wbOn == 1) lin = max(u_wb * lin, 0.0);
+  lin = expose(lin, exp2(u_exposure));
+  if (u_vignette != 0.0) {   // − darkens the corners, + lightens them (up to 1.6 stops), round on any frame shape
+    vec2 q = (gl_FragCoord.xy / u_size - 0.5) * vec2(u_size.x / u_size.y, 1.0);
+    float r = length(q) / length(vec2(0.5 * u_size.x / u_size.y, 0.5)), f = smoothstep(0.3, 1.0, r);
+    lin *= exp2(u_vignette * 1.6 * f * f);
+  }
   vec3 lab = lin2lab(max(lin, 0.0));
   float L = lab.x;
   L += u_shadows * 1.4 * L * pow(max(1.0 - L / 0.75, 0.0), 2.0);   // lifts darks, black stays black
   L -= u_highlights * 0.2 * smoothstep(0.5, 1.0, L);
+  // blacks move the darkest tones (black point), whites the brightest; mid-tones are left alone
+  float tb = max(1.0 - L / 0.5, 0.0), tw = max(1.0 - (1.0 - L) / 0.4, 0.0);
+  L += u_blacks * 0.15 * tb * tb + u_whites * 0.15 * tw * tw;
   L = 0.55 + (L - 0.55) * (1.0 + u_contrast);
   float C = length(lab.yz);
+  if (u_hslOn == 1 && C > 1e-5) {   // colour mixer: settings blend smoothly between the two nearest band centres
+    float h = degrees(atan(lab.z, lab.y)); if (h < 0.0) h += 360.0;
+    int k0 = 7;
+    for (int i = 0; i < 8; i++) if (h >= u_hslC[i]) k0 = i;
+    int k1 = k0 == 7 ? 0 : k0 + 1;
+    float span = mod(u_hslC[k1] - u_hslC[k0] + 360.0, 360.0), t = mod(h - u_hslC[k0] + 360.0, 360.0) / span;
+    vec3 a = mix(u_hsl[k0], u_hsl[k1], smoothstep(0.0, 1.0, t));
+    float wc = smoothstep(0.015, 0.07, C);   // greys and near-greys stay put
+    h = radians(h + a.x * 25.0 * wc);
+    C *= max(1.0 + a.y * wc, 0.0);
+    L += a.z * 0.15 * wc * smoothstep(0.0, 0.15, L);
+    lab.yz = C * vec2(cos(h), sin(h));
+  }
   float k = u_sat * (1.0 + u_vib * (1.0 - smoothstep(0.0, 0.18, C)));
   lab = vec3(max(L, 0.0), lab.yz * k);
+  if (u_gradeOn == 1) {   // colour wheels: tint shadows / midtones / highlights; pure black stays black
+    float ws = 1.0 - smoothstep(0.0, 0.55, lab.x), wh = smoothstep(0.45, 1.0, lab.x), wm = max(1.0 - ws - wh, 0.0);
+    lab.yz += 0.07 * (ws * u_gS + wm * u_gM + wh * u_gH) * min(lab.x / 0.15, 1.0);
+  }
   o = vec4(clamp(toSrgb(lab2lin(lab)), 0.0, 1.0), 1.0);
 }`;
 
@@ -949,6 +980,22 @@ export class Renderer extends Base {
     this.size = [0, 0];
     this.outFB = null;   // null = draw finished frames onto the canvas
   }
+  // Look v3 colour: white balance matrix, colour mixer and colour wheels (each switched off when untouched)
+  setColourUniforms(u, L) {
+    const gl = this.gl, wkey = `${L.temp || 0}/${L.wbTint || 0}`;
+    if (this._wbKey !== wkey) { this._wbKey = wkey; this._wb = wbMatrix(L.temp || 0, L.wbTint || 0); }
+    const on = !!(L.temp || L.wbTint);
+    gl.uniform1i(u.u_wbOn, on ? 1 : 0);
+    if (on) { const m = this._wb; gl.uniformMatrix3fv(u.u_wb, false, [m[0], m[3], m[6], m[1], m[4], m[7], m[2], m[5], m[8]]); }
+    const hsl = new Float32Array(24); let any = false;
+    HSL_BANDS.forEach((b, i) => { hsl[3 * i] = L[b + 'Hue'] || 0; hsl[3 * i + 1] = L[b + 'Sat'] || 0; hsl[3 * i + 2] = L[b + 'Lum'] || 0; });
+    for (const v of hsl) if (v) { any = true; break; }
+    gl.uniform1i(u.u_hslOn, any ? 1 : 0);
+    if (any) { gl.uniform3fv(u['u_hsl[0]'], hsl); gl.uniform1fv(u['u_hslC[0]'], HSL_CENTRES); }
+    const g = GRADE_KEYS.map(k => L[k] || 0), gon = g.some(v => v);
+    gl.uniform1i(u.u_gradeOn, gon ? 1 : 0);
+    if (gon) { gl.uniform2f(u.u_gS, g[0], g[1]); gl.uniform2f(u.u_gM, g[2], g[3]); gl.uniform2f(u.u_gH, g[4], g[5]); }
+  }
   setSize(w, h) {
     if (this.size[0] === w && this.size[1] === h) return;
     const gl = this.gl;
@@ -1112,7 +1159,8 @@ export class Renderer extends Base {
     gl.uniform1f(u.u_exposure, L.exposure); gl.uniform1f(u.u_contrast, L.contrast);
     gl.uniform1f(u.u_shadows, L.shadows); gl.uniform1f(u.u_highlights, L.highlights);
     gl.uniform1f(u.u_sat, 1 + L.saturation); gl.uniform1f(u.u_vib, L.vibrance);
-    gl.uniform1f(u.u_warm, L.warmth); gl.uniform1f(u.u_tint, L.tint);
+    gl.uniform1f(u.u_whites, L.whites || 0); gl.uniform1f(u.u_blacks, L.blacks || 0); gl.uniform1f(u.u_vignette, L.vignette || 0);
+    this.setColourUniforms(u, L);
     // opts.split (0..1): the left part without the look (same framing), the rest with it, for comparing
     const split = opts.split;
     if (!raw && split > 0 && split < 1) {
