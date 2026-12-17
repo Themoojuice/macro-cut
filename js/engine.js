@@ -916,7 +916,8 @@ export function grainOfFrame(f) {
 
 /**
  * Stacked still: frames within ±radius of frame c are lined up on it and fused, keeping the sharpest version
- * of each region. Returns { blob, before, frames }. opts: { M, look, outW, outH, radius, maxFrames, onProgress, signal }
+ * of each region. Returns { blob, before, frames, stats }. opts: { M, look, outW, outH, radius, maxFrames, onProgress, signal,
+ * scoreLook } — with scoreLook, stats also holds the still and the centre frame rendered with it at HD size, for scoring.
  */
 export async function stackStill(clip, c, opts) {
   const { M, look, outW, outH, radius = 0.3, maxFrames = 20, onProgress = () => {}, signal } = opts;
@@ -948,19 +949,30 @@ export async function stackStill(clip, c, opts) {
   if (signal && signal.aborted) { R.dispose(); return null; }
   if (!pyr.has(c)) { R.dispose(); throw new Error('Couldn\'t read the chosen frame.'); }
   sharpC = frameSharpness(pyr.get(c)[0].d, aw, ah);
-  const flows = new Map(), order = [...keep].sort((a, b) => Math.abs(a - c) - Math.abs(b - c));
+  const flows = new Map(), order = [...keep].sort((a, b) => Math.abs(a - c) - Math.abs(b - c)), moves = [];
   let n = 0;
   for (const i of order) {
     if (!pyr.has(i)) continue;
     if (i === c) { flows.set(i, null); continue; }
     const F = denseFlow(null, null, aw, ah, { pyrA: pyr.get(c), pyrB: pyr.get(i), guess: globalShift(pyr.get(c), pyr.get(i), 16) });
     if (F.validFrac >= 0.2) flows.set(i, F);
+    // for the stack score: how far this frame sat from the centre one (median of the reliable motion), and when
+    const mx = [], my = [];
+    for (let k = 0; k < F.gw * F.gh; k++) if (F.valid[k]) { mx.push(F.fx[k]); my.push(F.fy[k]); }
+    if (mx.length) { mx.sort((a, b) => a - b); my.sort((a, b) => a - b); moves.push([T[i] - T[c], mx[mx.length >> 1], my[my.length >> 1], F.validFrac]); }
     onProgress(0.4 * (++n) / order.length);
     await tick();
   }
   // pass 2: line every frame up on the centre and fuse
   const toBlob = () => canvas.convertToBlob ? canvas.convertToBlob({ type: 'image/png' }) : new Promise(r => canvas.toBlob(r, 'image/png'));
-  let before = null, used = 0, info = null;
+  // for the stack score (opts.scoreLook): the picture as it is now on the canvas, shrunk to HD size (short side ≤ 1080)
+  const scoreK = Math.min(1, (opts.scoreShort || 1080) / Math.min(outW, outH)), sw = Math.max(16, Math.round(outW * scoreK)), sh = Math.max(16, Math.round(outH * scoreK));
+  const grab = () => {
+    const c2 = typeof OffscreenCanvas !== 'undefined' ? new OffscreenCanvas(sw, sh) : Object.assign(document.createElement('canvas'), { width: sw, height: sh });
+    const g = c2.getContext('2d', { willReadFrequently: true }); g.imageSmoothingQuality = 'high'; g.drawImage(canvas, 0, 0, sw, sh);
+    return { w: sw, h: sh, data: g.getImageData(0, 0, sw, sh).data };
+  };
+  let before = null, used = 0, info = null, scoreSingle = null, scoreStill = null;
   try {
     const frameTex = R.makeTex(), flowTex = R.makeTex(), grayTex = R.makeTex();
     R.setGrayTex(grayTex, aw, ah, cGray); R.stackCentre(centreTex);
@@ -994,6 +1006,7 @@ export async function stackStill(clip, c, opts) {
         if (mode === 1 && i === c) {   // the plain centre frame, for before/after
           R.useSrc(frameTex, info, Math.hypot(M[0], M[1]) * info.dispH / outH > 1.25);
           R.render(M, look, { pxScale: 1 }); before = await toBlob();
+          if (opts.scoreLook) { R.render(M, opts.scoreLook, { pxScale: 1 }); scoreSingle = grab(); }
         }
         onProgress(0.4 + 0.3 * mode + 0.3 * used / flows.size);
         await tick();
@@ -1007,7 +1020,13 @@ export async function stackStill(clip, c, opts) {
     R.useSrc(out.t, info, mip);
     R.render(M, look, { pxScale: 1 });
     const blob = await toBlob();
+    if (opts.scoreLook) { R.render(M, opts.scoreLook, { pxScale: 1 }); scoreStill = grab(); }
     onProgress(1);
-    return { blob, before, frames: used, sharpC, sigma };
+    // what the stack score needs from the stacking itself: frames offered / lined up, and each frame's offset from the
+    // centre in "HD pixels" of the finished still (1080 to its height), so shake reads the same at any size or zoom
+    const hd = 1080 / (ah * Math.hypot(M[0], M[1]));
+    const stats = { offered: keep.size, lined: flows.size, moves: moves.map(([dt, dx, dy, v]) => [dt, dx * hd, dy * hd, v]), sigma,
+      still: scoreStill, single: scoreSingle, outShort: Math.min(outW, outH) };
+    return { blob, before, frames: used, sharpC, sigma, stats };
   } finally { R.dispose(); }
 }
