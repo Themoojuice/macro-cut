@@ -19,6 +19,9 @@ async def main():
         t0 = time.time(); await pg.click('#btnStackHere')
         await pg.wait_for_function('document.getElementById("shotsMsg").textContent.startsWith("Stacked") || document.getElementById("shotsMsg").textContent.startsWith("Couldn")', timeout=3000000)
         print(f'{time.time()-t0:.0f}s |', await pg.inner_text('#shotsMsg'), flush=True)
+        # every stack is scored now: the score card comes up over the sheet; close it
+        try: await pg.wait_for_selector('#scoreOverlay.open', timeout=20000); await pg.click('#scClose')
+        except Exception: pass
         await pg.screenshot(path=OUT + '_ui.png')
         async with pg.expect_download() as dl: await pg.click('.shot .shot-btns button:last-child')
         await (await dl.value).save_as(OUT + '_stacked.png')
