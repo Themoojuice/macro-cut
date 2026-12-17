@@ -157,9 +157,9 @@ export function measureStill(ys, yc, mx, w, h, hd = 1) {
     if (!detail[i]) continue;
     const qc = qOf(C, sgC, i);
     if (!(qc >= qmin && qc > 0)) continue;
-    // what grain alone would make the two differ by here (two independent grains, smoothed 6 px; ×2 because phone and
+    // what grain alone would make the two differ by here (two independent grains, smoothed 6 px; ×3 because phone and
     // compression grain is blotchier than white noise), taken off first
-    const c = Math.max(C.s4[i], 0.04), slope = 2.4 / 1.055 * ((c + 0.055) / 1.055) ** 1.4, g = 2 * 1.13 * sgC[i] * slope / 21.3;
+    const c = Math.max(C.s4[i], 0.04), slope = 2.4 / 1.055 * ((c + 0.055) / 1.055) ** 1.4, g = 3 * 1.13 * sgC[i] * slope / 21.3;
     dif += Math.max(Math.abs(LS[i] - LC[i]) - g, 0) / (LC[i] + 0.02); nOK++;
   }
   const mismatch = nOK > nd * 0.02 ? dif / nOK : 0;

@@ -17,7 +17,7 @@ async def main():
         if not ok: fails.append(name)
     async with async_playwright() as p:
         b = await p.chromium.launch(args=['--use-gl=angle', '--use-angle=swiftshader', '--enable-unsafe-swiftshader'])
-        ctx = await b.new_context(viewport={'width': 412, 'height': 915}, has_touch=True, device_scale_factor=2)
+        ctx = await b.new_context(viewport={'width': 412, 'height': 915}, has_touch=True, device_scale_factor=2, accept_downloads=True)
         pg = await ctx.new_page(); errs = []
         pg.on('pageerror', lambda e: errs.append(str(e)))
         await pg.goto('http://localhost:8765/app/index.html'); await pg.evaluate('localStorage.clear(); indexedDB.deleteDatabase("macrocut")')
@@ -138,7 +138,24 @@ async def main():
         check('histogram hidden on other tabs', not await pg.is_visible('#lookScope') and not await pg.is_visible('#lookScopeChip'))
         await pg.click('.dock-item[data-tab="tab-look"]'); await settle()
         if SHOTS: await pg.screenshot(path=f'{SHOTS}/look_v3_5_scope.png')
-        # the still made from the frame matches the preview (same shader, same uniforms)
+        # the export gets the same white balance: pick white again, colour mixer and wheels on, export, measure the card
+        await pg.click('#btnLookReset'); await settle()
+        await pg.click('#btnPickWhite'); await settle()
+        r = await pg.evaluate('(() => { const r = document.getElementById("view").getBoundingClientRect(); return [r.left, r.top, r.width, r.height]; })()')
+        await pg.mouse.click(r[0] + r[2] * 130 / 1280, r[1] + r[3] * 140 / 720); await pg.wait_for_timeout(900)
+        await pg.locator('.look-row[data-key="greenSat"] input').evaluate('(el) => { el.value = -60; el.dispatchEvent(new Event("input", { bubbles: true })); }'); await settle()
+        prev = await card(); leafp = await patch(700 / 1280, 520 / 720, 900 / 1280, 560 / 720)
+        await pg.click('#btnExport'); await pg.wait_for_timeout(300)
+        async with pg.expect_download(timeout=900000) as dl:
+            await pg.click('#btnExportGo')
+        path = await (await dl.value).path()
+        import subprocess, numpy as np
+        raw = subprocess.run(['ffmpeg', '-v', 'error', '-ss', '1.0', '-i', path, '-frames:v', '1', '-vf', 'scale=1280:720:in_color_matrix=bt709:in_range=tv,format=rgb24', '-f', 'rawvideo', '-'], capture_output=True).stdout
+        fr = np.frombuffer(raw, np.uint8).reshape(720, 1280, 3).astype(float)
+        ex = fr[95:185, 75:185].reshape(-1, 3).mean(0); exl = fr[520:560, 700:900].reshape(-1, 3).mean(0)
+        check(f'exported grey card is grey ({[round(x) for x in ex]}, spread {spread(ex):.1f})', spread(ex) < 5)
+        check(f'export matches the preview: card ({[round(x) for x in prev]} vs {[round(x) for x in ex]}), leaf ({[round(x) for x in leafp]} vs {[round(x) for x in exl]})',
+              max(abs(a - b) for a, b in zip(prev, ex)) < 6 and max(abs(a - b) for a, b in zip(leafp, exl)) < 8)
         check(f'no page errors ({errs[:2]})', not errs)
         await b.close()
     print('ALL PASS' if not fails else f'{len(fails)} FAILED: {fails}')

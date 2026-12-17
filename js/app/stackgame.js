@@ -25,6 +25,7 @@ async function thumbJpeg(blob, px = 320) {
 export async function scoreAndKeep(shot, res) {
   const st = res.stats;
   if (!st || !st.still || !st.single) return null;
+  await new Promise(r => setTimeout(r, 30));   // let "Scoring…" show: the measuring takes about half a second
   const { w, h } = st.still, a = lumaOf(st.still.data, w, h), b = lumaOf(st.single.data, w, h);
   // measured at HD size; a still smaller than HD is judged as it would look shown at HD (its blur scaled up)
   const short = st.outShort || Math.min(w, h);
@@ -115,7 +116,7 @@ export async function showRankCard(entry) {
   if (pos >= 5) rows += `<div class="lb-gap">⋯</div>` + row(me, pos + 1);
   card.innerHTML = `<div class="sc-kicker">RANKING</div>
     <div class="rk-big">${ordinal(rank)}<span> of ${of}</span></div>
-    <div class="rk-sub">${of === 1 ? 'Your first scored stack: the bar is set.' : best ? '🏆 New personal best!' : `Top ${top}% of your stacks`}${avg != null ? ` · ${me.total >= avg ? '+' : '−'}${Math.round(Math.abs(me.total - avg))} on your average` : ''}</div>
+    <div class="rk-sub">${of === 1 ? 'Your first scored stack: the bar is set.' : best ? '🏆 New personal best!' : rank <= of / 2 ? `Top ${top}% of your stacks` : `Beats ${of - rank} of your ${of - 1} other stack${of > 2 ? 's' : ''}`}${avg != null ? ` · ${me.total >= avg ? '+' : '−'}${Math.round(Math.abs(me.total - avg))} on your average` : ''}</div>
     ${records.length ? `<div class="rk-badges">${records.map(r => `<span>${esc(r)}</span>`).join('')}</div>` : ''}
     <div class="lb">${rows}</div>
     <div class="sc-btns"><button class="btn-ghost" id="rkBack" type="button">◂ Score</button><button class="btn-primary" id="rkDone" type="button">Done</button></div>`;
