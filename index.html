@@ -6,7 +6,7 @@
   <meta name="theme-color" content="#0b0d10" />
   <title>MacroCut</title>
   <link rel="manifest" href="manifest.json" />
-  <link rel="stylesheet" href="css/app.css?v=35" />
+  <link rel="stylesheet" href="css/app.css?v=36" />
   <script src="vendor/mp4box.all.min.js"></script>
   <script src="vendor/mp4-muxer.js"></script>
 </head>
@@ -101,6 +101,7 @@
         <button class="pill-btn" data-level="max">Max</button>
       </div>
       <div class="hint" id="levelDesc"></div>
+      <label class="toggle" id="darkRow" style="display:none"><input type="checkbox" id="stabDark" /> Black background: steady without zooming in. Follows the glowing subject; the clip's edges fade into the black.</label>
       <div class="stat" id="stabStatus"></div>
       <button class="btn-ghost" id="btnBatchPick" style="align-self:flex-start">🎞️ Steady several clips at once…</button>
       <details id="stabMore">
@@ -159,9 +160,17 @@
       <div class="pill-group" id="lookPresets">
         <button class="pill-btn" data-preset="natural">Natural</button>
         <button class="pill-btn" data-preset="pop">Spood pop</button>
+        <button class="pill-btn" data-preset="uv">UV glow</button>
         <button class="pill-btn" data-preset="off">Off</button>
       </div>
       <div class="hint" id="lookStatus"></div>
+      <div class="stripes-box" id="stripesBox" style="display:none">
+        <div class="section-label">Flicker stripes</div>
+        <label class="toggle" id="stripesRow"><input type="checkbox" id="stripesOn" /> Remove flicker stripes</label>
+        <div class="control-row" id="stripesStrRow"><div class="control-label">Strength <b id="v-stripesStr"></b></div><input type="range" id="stripesStr" min="0" max="1.5" step="0.05" value="1" /></div>
+        <div class="hint" id="stripesInfo"></div>
+        <button class="pill-btn" id="btnStripesCheck" style="flex:none;align-self:flex-start">🔍 Check this clip for flicker stripes</button>
+      </div>
       <div class="section-label">My looks</div>
       <div class="pill-group my-looks" id="myLooks"></div>
       <div class="save-look-row" id="saveLookRow" style="display:none">
@@ -193,6 +202,7 @@
         <button class="pill-btn active" data-speed="1">Normal</button>
         <button class="pill-btn" data-speed="2">2×</button>
       </div>
+      <div class="pill-group" id="conformGroup"></div>
       <label class="toggle"><input type="checkbox" id="smoothSlow" /> Smooth slow motion: create in-between frames when exporting</label>
       <div class="stat" id="speedInfo"></div>
       <div class="freeze-box" id="freezeBox">
@@ -287,6 +297,8 @@
         <div class="section-label">Frame rate</div>
         <div class="pill-group" id="fpsGroup">
           <button class="pill-btn" data-fps="auto">Auto</button>
+          <button class="pill-btn" data-fps="24">24</button>
+          <button class="pill-btn" data-fps="25">25</button>
           <button class="pill-btn" data-fps="30">30</button>
           <button class="pill-btn" data-fps="60">60</button>
         </div>
@@ -362,6 +374,6 @@
   </div>
 
   <video id="video" playsinline muted preload="auto" style="position:fixed;left:-9999px;top:-9999px;width:2px;height:2px;opacity:0;pointer-events:none"></video>
-  <script type="module" src="js/app.js?v=35"></script>
+  <script type="module" src="js/app.js?v=36"></script>
 </body>
 </html>

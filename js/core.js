@@ -639,6 +639,15 @@ export function computeStabilisation(o) {
   const M = new Float64Array(N * 4);
   const zFrame = needZoom(IDENT, fr);
   const zFloor = Math.max(o.zoomUser || 1, zFrame);
+  // o.free (black background): the picture may move past the clip's edges (they're filled black), so no zoom-in;
+  // instead each frame's view may wander at most o.drift (0.3) of the picture from where it was filmed.
+  const free = !!o.free, drift = o.drift || 0.3;
+  const p0 = apply(IDENT, fr.panX, fr.panY);
+  const need = W => {
+    if (!free) return needZoom(W, fr);
+    const s = apply(W, fr.panX, fr.panY);
+    return Math.abs(s[0] - p0[0]) <= drift * fr.A && Math.abs(s[1] - p0[1]) <= drift ? zFloor : Infinity;
+  };
   const W = new Array(N);
   const haveStab = !!(o.C && o.C.length === N);
   let Z = zFloor, adjusted = 0, touching = 0, paths = null;
@@ -666,18 +675,18 @@ export function computeStabilisation(o) {
     });
     const L = [mkPath(ladder[0])];
     const warp = (i, Sx) => compose(invert(C[i]), fromParams(Sx[0][i], Sx[1][i], Sx[2][i], Sx[3][i]));
-    const zMax = zFloor * (1 + Math.max(0, o.maxCrop ?? 0.2));
-    let need = 0;
-    for (let i = 0; i < N; i++) if (!o.kept || o.kept[i]) need = Math.max(need, needZoom(warp(i, L[0]), fr));
-    Z = Math.min(Math.max(need, zFloor), zMax);
+    const zMax = free ? zFloor : zFloor * (1 + Math.max(0, o.maxCrop ?? 0.2));
+    let needMax = 0;
+    for (let i = 0; i < N; i++) if (!o.kept || o.kept[i]) needMax = Math.max(needMax, need(warp(i, L[0])));
+    Z = Math.min(Math.max(needMax, zFloor), zMax);
     let S = L[0].map(a => Float64Array.from(a));
-    if (need > Z * 1.0001) {
+    if (needMax > Z * 1.0001) {
       // feasible level per frame (0 = strongest smoothing)
       const nL = ladder.length, feas = new Float64Array(N);
       for (let j = 1; j < nL; j++) L.push(mkPath(ladder[j]));
       for (let i = 0; i < N; i++) {
         let j = 0;
-        while (j < nL - 1 && needZoom(warp(i, L[j]), fr) > Z) j++;
+        while (j < nL - 1 && need(warp(i, L[j])) > Z) j++;
         feas[i] = (o.kept && !o.kept[i]) ? 0 : j;
       }
       // spread + ease the level changes in time so the switch itself is invisible.
@@ -696,9 +705,9 @@ export function computeStabilisation(o) {
       const S0 = S.map(a => Float64Array.from(a)), pull = new Float64Array(N);
       const pulled = (i, m) => { for (let c = 0; c < 4; c++) S[c][i] = S0[c][i] + m * (P[c][i] - S0[c][i]); };
       for (let i = 0; i < N; i++) {
-        if ((o.kept && !o.kept[i]) || needZoom(warp(i, S0), fr) <= Z * 1.0001) continue;
+        if ((o.kept && !o.kept[i]) || need(warp(i, S0)) <= Z * 1.0001) continue;
         let lo = 0, hi = 1;   // lo = too little pull, hi = enough
-        for (let it = 0; it < 16; it++) { const m = (lo + hi) / 2; pulled(i, m); if (needZoom(warp(i, S), fr) <= Z) hi = m; else lo = m; }
+        for (let it = 0; it < 16; it++) { const m = (lo + hi) / 2; pulled(i, m); if (need(warp(i, S)) <= Z) hi = m; else lo = m; }
         pull[i] = hi; pulled(i, 0); touching++;
       }
       if (touching) {
@@ -719,6 +728,22 @@ export function computeStabilisation(o) {
 }
 
 // Clamp a pan so that the un-stabilised view fits at zoom z.
+// Black background: a "camera" per frame that follows the glowing subject's centre (cx, cy: height units, centred;
+// NaN where nothing glowed, filled from the nearest measured frames), for computeStabilisation with o.free.
+export function glowCameras(cx, cy) {
+  const N = cx.length, X = Float64Array.from(cx), Y = Float64Array.from(cy), ok = [];
+  for (let i = 0; i < N; i++) if (X[i] === X[i] && Y[i] === Y[i]) ok.push(i);
+  if (!ok.length) return null;
+  for (let i = 0, j = 0; i < N; i++) {
+    if (X[i] === X[i] && Y[i] === Y[i]) continue;
+    while (j + 1 < ok.length && ok[j + 1] < i) j++;
+    const a = ok[j], b = ok[Math.min(ok.length - 1, j + 1)];
+    const u = b > a && i > a ? Math.min(1, (i - a) / (b - a)) : 0;   // before the first / after the last: hold
+    X[i] = X[a] + u * (X[b] - X[a]); Y[i] = Y[a] + u * (Y[b] - Y[a]);
+  }
+  return Array.from({ length: N }, (_, i) => [1, 0, -X[i], -Y[i]]);
+}
+
 export function clampPan(A, Ao, quarter, rot, z, panX, panY) {
   const base = framingBase(A, Ao, quarter);
   const fr = { A, Ao, base, rot: rot + quarter * Math.PI / 2, panX, panY };
@@ -776,6 +801,31 @@ export function suggestCuts(times, sharp, ok, C, o = {}) {
 
 // ───────────────────────── per-part settings ─────────────────────────
 // Segments may carry their own `look` and `speed`; everything else uses the whole-clip values.
+// ── every frame once ──
+// A slowed part whose real frames per second (speed × the clip's frame rate) land on a standard frame rate plays at
+// that rate with each real frame shown once: no made-up in-between frames, none repeated.
+export const CONFORM_RATES = [24, 25, 30, 48, 50, 60];
+export function conformRate(speed, fps, tol = 0.003) {
+  if (!(speed > 0) || !(fps > 0)) return null;
+  for (const r of CONFORM_RATES) if (Math.abs(speed * fps / r - 1) < tol) return r;
+  return null;
+}
+// Export parts (after withFreezes) → the same, with slowed parts that match outFps marked conform and their speed set
+// so they last exactly (frames ÷ outFps): their frames' own timing (30.003 fps on a phone, a little jitter) is ignored.
+export function conformSegments(segments, base, times, outFps, tol = 0.003) {
+  return segments.map(sg => {
+    const sp = sg.speed != null ? sg.speed : base;
+    if (sg.freeze || !(sp < 0.999)) return sg;
+    let first = frameAt(times, sg.start); if (times[first] < sg.start - 1e-4 && first < times.length - 1) first++;
+    let last = frameAt(times, sg.end); if (times[last] > sg.end + 1e-4 && last > 0) last--;
+    const count = last - first + 1;
+    if (count < 2) return sg;
+    const rate = (count - 1) / Math.max(1e-6, times[last] - times[first]);
+    if (Math.abs(sp * rate / outFps - 1) >= tol) return sg;
+    return { ...sg, speed: (sg.end - sg.start) * outFps / count, conform: true };
+  });
+}
+
 export function segmentAt(segments, t) {
   // half-open [start, end): a playhead sitting exactly on a split belongs to the part that starts there
   for (let k = 0; k < segments.length; k++) {

@@ -2,7 +2,8 @@
 // Part of the app split out of js/app.js; js/app.js runs every part's init() in order.
 import { Renderer } from '../gpu.js';
 import { defaultLook, cloneLook, resolveLook } from '../look.js';
-import { computeStabilisation, frameAt, lookAt, speedAt, segmentAt } from '../core.js';
+import { computeStabilisation, frameAt, glowCameras, lookAt, speedAt, segmentAt } from '../core.js';
+import { debander, darkBackground } from '../band.js';
 import { SOUND_DEFAULTS } from '../sound.js';
 import { layoutSplit, updateStabChip } from './clip.js';
 import { drawMotionGraph, renderSegments } from './timeline.js';
@@ -19,7 +20,8 @@ let video, view;   // set in initBase()
 const state = {
   clip: null, segments: [], sel: 0, freezes: [],   // freezes: [{ t: a frame's time, secs }]
   analysis: null, analysing: null,
-  stab: { on: false, level: 'medium', maxCrop: 0.22, rotation: true, zoom: true, roiMode: 'all', roi: null },
+  stab: { on: false, level: 'medium', maxCrop: 0.22, rotation: true, zoom: true, roiMode: 'all', roi: null, dark: null },
+  deband: { on: null, strength: 1 },   // flicker stripes: on null = automatic (on when the measurement finds them)
   frame: { aspect: 'native', rot: 0, quarter: 0, zoom: 1, panX: 0, panY: 0 },
   look: defaultLook(),
   speed: 1, scope: 'part', smoothSlow: true,
@@ -93,12 +95,36 @@ function keptMask() {
   return m;
 }
 
+// ── flicker stripes (js/band.js): found by the shake measurement, removed from every frame while on ──
+function stripesFound() { const b = state.analysis && state.analysis.band; return !!(b && b.found); }
+function stripesOn() { return stripesFound() && (state.deband.on == null ? true : !!state.deband.on); }
+let dbCache = { key: null, fn: null };
+// (time, frame info) → the GPU's correction for that frame, or null when stripes aren't being removed
+function debandFn() {
+  if (!stripesOn()) return null;
+  const b = state.analysis.band, key = b.t0 + '/' + b.F + '/' + state.deband.strength;
+  if (dbCache.key !== key || dbCache.band !== b) dbCache = { key, band: b, fn: debander(b, state.deband.strength) };
+  return dbCache.fn;
+}
+function debandAt(i, info) { const f = debandFn(); return f && state.clip ? f(state.clip.times[i], info) : null; }
+// ── black background (UV / night clips): steady by following the glow, onto black, without zooming in ──
+function darkFound() { return !!(state.analysis && state.analysis.glow && darkBackground(state.analysis.glow)); }
+function darkMode() { return !!(state.analysis && state.analysis.glow && state.analysis.glow.cx) && (state.stab.dark == null ? darkFound() : !!state.stab.dark); }
+let glowCache = { a: null, C: null };
+function glowC() {
+  const a = state.analysis;
+  if (glowCache.a !== a) glowCache = { a, C: a && a.glow && a.glow.cx ? glowCameras(a.glow.cx, a.glow.cy) : null };
+  return glowCache.C;
+}
+
 function planOpts(withStab) {
   const st = state.stab, fr = state.frame, c = state.clip;
+  const dark = withStab && st.on && darkMode() && !!glowC();
   return {
-    C: withStab && state.analysis && st.on ? state.analysis.C : null,
+    C: withStab && state.analysis && st.on ? (dark ? glowC() : state.analysis.C) : null,
+    free: dark,
     times: c.times, kept: keptMask(), mode: LEVELS[st.level].mode, sigma: LEVELS[st.level].sigma, strength: 1,
-    rotation: st.rotation, zoom: st.zoom, maxCrop: st.maxCrop,
+    rotation: dark ? false : st.rotation, zoom: dark ? false : st.zoom, maxCrop: st.maxCrop,
     A: srcAspect(), Ao: outAspect(), quarter: fr.quarter, rot: fr.rot * Math.PI / 180,
     zoomUser: fr.zoom, panX: fr.panX, panY: fr.panY,
   };
@@ -184,7 +210,7 @@ function draw() {
   state.draws = (state.draws || 0) + 1;
   if (planDirty) recompute();
   const [, eh] = exportDims();
-  renderer.render(currentM(), lookAtTime(state.mediaTime), { raw: state.compare, pxScale: renderer.size[1] / eh, split: state.compare ? null : state.split });
+  renderer.render(currentM(), lookAtTime(state.mediaTime), { raw: state.compare, pxScale: renderer.size[1] / eh, split: state.compare ? null : state.split, black: !state.compare && darkMode() && state.stab.on });
   if (state.split != null) layoutSplit();
   for (const fn of drawnHooks) fn();
 }
@@ -215,4 +241,4 @@ export function initBase() {
   });
 }
 
-export { $, DEST, onDrawn, LEVELS, LOST_ACCESS, RES, STORE, activeFreezes, activeSeg, anySlow, freezeHere, silentBits, applyPreviewRate, currentIndex, currentM, draw, editableLook, effLook, effSpeed, exportDims, fmt, hideToast, invalidate, keptMask, lookAtTime, lostAccess, markPlanDirty, outAspect, outputDims, partMode, persist, planDirty, prefsJSON, previewDims, progress, recompute, renderScope, renderer, requestDraw, setEditableLook, setRenderer, srcAspect, state, syncPartControls, targetBitrate, toast, video, view };
+export { $, DEST, darkFound, darkMode, debandAt, debandFn, glowC, onDrawn, stripesFound, stripesOn, LEVELS, LOST_ACCESS, RES, STORE, activeFreezes, activeSeg, anySlow, freezeHere, silentBits, applyPreviewRate, currentIndex, currentM, draw, editableLook, effLook, effSpeed, exportDims, fmt, hideToast, invalidate, keptMask, lookAtTime, lostAccess, markPlanDirty, outAspect, outputDims, partMode, persist, planDirty, prefsJSON, previewDims, progress, recompute, renderScope, renderer, requestDraw, setEditableLook, setRenderer, srcAspect, state, syncPartControls, targetBitrate, toast, video, view };

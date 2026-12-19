@@ -1,0 +1,451 @@
+// Flicker stripes (pure maths, no DOM, no GPU; used by the motion worker and the app).
+//
+// A light that flickers (a torch's driver, LED room lighting) and a rolling shutter (the sensor reads its rows one
+// after another) leave bright and dark stripes across the picture that drift up or down. They are a rigid wave: the
+// same spacing in every frame, drifting at a nearly steady speed, the same depth in every colour. So instead of
+// guessing frame by frame, MacroCut measures that wave over the whole clip and divides it out.
+//
+//   brightness gain of sensor row u (0 = first row read, 1 = last) at time t:   g = exp(h)
+//   h(u, t) = Σ_m  a_m(t)·cos(2πm(F·u + ν·t)) − b_m(t)·sin(2πm(F·u + ν·t))
+//
+// F = stripes per picture height (along the sensor's rows), ν = how fast they drift (cycles per second, the sign is
+// the direction), a_m + i·b_m = strength and phase of harmonic m, slowly changing (a cubic spline with a knot every
+// second: it follows the light's frequency wandering and the phone changing its exposure).
+//
+// Measured on the small greyscale frames the shake measurement reads anyway: line each frame up with the one before
+// (the tracker's camera), and per sensor row take the median of log(brightness now / brightness before) over the
+// pixels that are neither black nor blown. Rows don't move with the picture, so those row profiles are
+//   r_k(u) = h(u, t_k) − h(u + δ_k, t_{k−1}) + an offset for the whole frame
+// (δ_k: how far the picture moved along the sensor rows, because the previous frame was moved to line it up).
+// Stripes are found as the strongest peak of the profiles' 2-D spectrum (rows × time), sharpened by search, then
+// a(t), b(t) come from one linear least-squares fit. Three more profiles split by brightness give how deep the
+// stripes are in dark, middle and bright tones (the phone's tone curve), so the correction follows it.
+//
+// The correction itself (js/gpu.js FS_DEBAND): out = (c + 1/255)·exp(−s(luma)·h(u, t)) − 1/255 on every channel,
+// applied to each decoded frame before anything else sees it.
+
+import { compose, invert, apply } from './core.js';
+
+export const BAND_V = 1;
+const HB = 128, HR = 0.25;          // per-row histograms for the medians: 128 bins over ±0.25 (natural-log ratio)
+const SCALE = 8192, NONE = -32768;  // profiles are kept as Int16: value × 8192, NONE = no data in that row
+const LO = 25, HI = 245;            // pixels used: neither near black nor near blown (0…255)
+const BIN_EDGES = [70, 140];        // brightness split: dark < 70 ≤ mid < 140 ≤ bright
+export const TONE_N = 16;           // tone-scale lookup entries over 0…1
+
+// Which way the sensor's rows run in a picture that is `q` quarter turns (clockwise) from the sensor's own
+// orientation: returns u (0…1 along the rows) for picture coordinates x, y in 0…1 (y down).
+export const codedU = (q, x, y) => [y, 1 - x, 1 - y, x][q & 3];
+
+// ── per-frame measurement ──
+export class BandProbe {
+  // w × h: the analysis frame (display orientation). q: the clip's rotation in quarter turns (display vs sensor).
+  constructor(w, h, q = 0, { edge = 0.08 } = {}) {
+    this.w = w; this.h = h; this.q = q & 3; this.edge = edge;
+    this.n = (this.q & 1) ? w : h;                 // samples along the sensor's rows
+    this.nb = Math.max(8, this.n >> 2);            // coarser rows for the brightness-split profiles
+    this.len = this.n + 3 * this.nb;
+    this.hist = new Uint16Array(this.len * HB);
+    this.cnt = new Uint32Array(this.len);
+    const N = w * h, row = new Uint16Array(N), brow = new Uint16Array(N);
+    for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+      const r = [y, w - 1 - x, h - 1 - y, x][this.q];
+      row[y * w + x] = r; brow[y * w + x] = Math.min(this.nb - 1, Math.floor(r * this.nb / this.n));
+    }
+    this.row = row; this.brow = brow;
+    this.prev = null; this.prevC = null; this.prevOk = false;
+    this.lg = new Float32Array(256); for (let v = 0; v < 256; v++) this.lg[v] = Math.log(v + 1);
+  }
+  // gray: Uint8Array | Float32Array (0…255), C: the tracker's camera for this frame ([a, b, tx, ty], frame → world,
+  // height-normalised units) or null, ok: whether the tracker trusted it.
+  // Returns { prof: Int16Array(len) | null, shift: δ (fraction of the sensor's rows) | NaN, glow: [cx, cy, glow, dark] }.
+  push(gray, C, ok = true) {
+    const { w, h } = this, N = w * h;
+    // ── glow and darkness (for "steady on a black background"): brightness-weighted centre of the glowing parts ──
+    let sw = 0, sx = 0, sy = 0, dark = 0;
+    for (let y = 0, i = 0; y < h; y++) {
+      let rw = 0, rx = 0;
+      for (let x = 0; x < w; x++, i++) {
+        const v = gray[i];
+        if (v < 20) dark++;
+        const g = v - LO; if (g > 0) { rw += g; rx += g * x; }
+      }
+      sw += rw; sx += rx; sy += rw * y;
+    }
+    const glow = sw > 0 ? [((sx / sw + 0.5) - w / 2) / h, ((sy / sw + 0.5) - h / 2) / h, sw / (N * 230), dark / N] : [NaN, NaN, 0, dark / N];
+    // ── stripes: row profile of log(now / before), the previous frame lined up on this one ──
+    let prof = null, shift = NaN;
+    const prev = this.prev, pc = this.prevC;
+    if (prev && pc && C && (ok || this.prevOk)) {
+      const rel = compose(invert(pc), C);   // this frame's (normalised) point → where it was in the previous frame
+      const a = rel[0], b = rel[1];
+      // previous-frame pixel = A·(x, y) + t, in pixels
+      const tx = rel[2] * h + w / 2 - 0.5, ty = rel[3] * h + h / 2 - 0.5;
+      const ox = -(w / 2 - 0.5) / h, oy = -(h / 2 - 0.5) / h;   // pixel (0, 0) in normalised units
+      const X0 = (a * ox - b * oy) * h + tx, Y0 = (b * ox + a * oy) * h + ty;
+      const dXx = a, dYx = b, dXy = -b, dYy = a;   // per pixel step in x and in y
+      const hist = this.hist, cnt = this.cnt, row = this.row, brow = this.brow, lg = this.lg, n = this.n, nb = this.nb, edge = this.edge;
+      hist.fill(0); cnt.fill(0);
+      const k = HB / (2 * HR);
+      for (let y = 0, i = 0; y < h; y++) {
+        let X = X0 + dXy * y, Y = Y0 + dYy * y;
+        for (let x = 0; x < w; x++, i++, X += dXx, Y += dYx) {
+          const v = gray[i];
+          if (v < LO || v > HI || X < 0 || Y < 0 || X >= w - 1 || Y >= h - 1 || x < 1 || y < 1 || x >= w - 1 || y >= h - 1) continue;
+          // edges: a fraction of a pixel of misalignment there swamps the stripes; flat areas carry them cleanly
+          if (edge > 0 && Math.abs(gray[i + 1] - gray[i - 1]) + Math.abs(gray[i + w] - gray[i - w]) > edge * v) continue;
+          const xi = X | 0, yi = Y | 0, fx = X - xi, fy = Y - yi, j = yi * w + xi;
+          const p = (prev[j] * (1 - fx) + prev[j + 1] * fx) * (1 - fy) + (prev[j + w] * (1 - fx) + prev[j + w + 1] * fx) * fy;
+          if (p < LO || p > HI) continue;
+          const d = lg[v] - Math.log(p + 1);
+          let bin = Math.floor((d + HR) * k); if (bin < 0) bin = 0; else if (bin >= HB) bin = HB - 1;
+          const r = row[i]; hist[r * HB + bin]++; cnt[r]++;
+          const m = v > p ? v : p, s = m < BIN_EDGES[0] ? 0 : m < BIN_EDGES[1] ? 1 : 2, rb = n + s * nb + brow[i];
+          hist[rb * HB + bin]++; cnt[rb]++;
+        }
+      }
+      prof = new Int16Array(this.len);
+      const minAll = Math.max(20, Math.round(0.03 * ((this.q & 1) ? h : w))), minBin = Math.max(12, Math.round(minAll / 2));
+      let good = 0;
+      for (let r = 0; r < this.len; r++) {
+        const c = cnt[r], need = r < n ? minAll : minBin;
+        if (c < need) { prof[r] = NONE; continue; }
+        // interquartile mean (the middle half of the values): robust to misaligned edges like a median, but it
+        // doesn't stick to whole brightness levels the way a median does in dark, flat, compressed areas
+        const base = r * HB, q1 = c / 4, q3 = 3 * c / 4; let acc = 0, sum = 0;
+        for (let bi = 0; bi < HB && acc < q3; bi++) {
+          const hv = hist[base + bi]; if (!hv) continue;
+          const lo = Math.max(acc, q1), hi = Math.min(acc + hv, q3);
+          if (hi > lo) sum += (hi - lo) * ((bi + 0.5) / k - HR);
+          acc += hv;
+        }
+        const med = sum / (q3 - q1);
+        prof[r] = Math.max(-32767, Math.min(32767, Math.round(med * SCALE)));
+        if (r < n) good++;
+      }
+      if (good < 0.15 * n) prof = null;
+      else {
+        // how far the picture moved along the sensor's rows (frame centre), as a fraction of them
+        const pp = apply(rel, 0, 0), dx = pp[0] * h, dy = pp[1] * h;
+        shift = [dy, -dx, -dy, dx][this.q] / n;
+      }
+    }
+    // keep this frame for the next one (a copy: the caller reuses its buffer)
+    if (!this.prev) this.prev = new Float32Array(N);
+    for (let i = 0; i < N; i++) this.prev[i] = gray[i];
+    this.prevC = C ? C.slice() : null; this.prevOk = !!ok;
+    return { prof, shift, glow };
+  }
+}
+
+// ── small numerical helpers ──
+function fft(re, im) {   // in place, length a power of two
+  const n = re.length;
+  for (let i = 1, j = 0; i < n; i++) {
+    let bit = n >> 1; for (; j & bit; bit >>= 1) j ^= bit; j ^= bit;
+    if (i < j) { let t = re[i]; re[i] = re[j]; re[j] = t; t = im[i]; im[i] = im[j]; im[j] = t; }
+  }
+  for (let len = 2; len <= n; len <<= 1) {
+    const ang = -2 * Math.PI / len, wr = Math.cos(ang), wi = Math.sin(ang), half = len >> 1;
+    for (let i = 0; i < n; i += len) {
+      let cr = 1, ci = 0;
+      for (let j = 0; j < half; j++) {
+        const a = i + j, b = a + half, xr = re[b] * cr - im[b] * ci, xi = re[b] * ci + im[b] * cr;
+        re[b] = re[a] - xr; im[b] = im[a] - xi; re[a] += xr; im[a] += xi;
+        const t = cr * wr - ci * wi; ci = cr * wi + ci * wr; cr = t;
+      }
+    }
+  }
+}
+const pow2 = x => { let p = 1; while (p < x) p <<= 1; return p; };
+const median = a => { const s = Float64Array.from(a).sort(); return s.length ? s[s.length >> 1] : 0; };
+
+// Centred cubic B-spline (support ±2).
+function bsp(x) { x = Math.abs(x); return x < 1 ? (4 - 6 * x * x + 3 * x * x * x) / 6 : x < 2 ? (2 - x) ** 3 / 6 : 0; }
+// Spline knots: centres at t0 + (j − 1)·dt, j = 0…J−1, so the four non-zero weights at any t in [t0, t1] add up to 1.
+function knots(t0, t1, dt) { return { t0, dt, J: Math.ceil((t1 - t0) / dt) + 3 }; }
+function weightsAt(K, t) {   // → [j0, w0, w1, w2, w3]: the four non-zero weights, for j0…j0+3
+  const x = (t - K.t0) / K.dt + 1, j0 = Math.floor(x) - 1, out = [j0];
+  for (let d = 0; d < 4; d++) { const j = j0 + d; out.push(j >= 0 && j < K.J ? bsp(x - j) : 0); }
+  return out;
+}
+
+// Banded symmetric positive definite solve (Cholesky). A: Float64Array P×(bw+1), A[i*(bw+1)+d] = A_{i,i−d}.
+function bandSolve(A, P, bw, y) {
+  const W = bw + 1, L = new Float64Array(P * W);
+  for (let i = 0; i < P; i++) {
+    for (let j = Math.max(0, i - bw); j <= i; j++) {
+      let s = A[i * W + (i - j)];
+      for (let k = Math.max(0, i - bw, j - bw); k < j; k++) s -= L[i * W + (i - k)] * L[j * W + (j - k)];
+      if (i === j) L[i * W] = Math.sqrt(Math.max(s, 1e-12));
+      else L[i * W + (i - j)] = s / L[j * W];
+    }
+  }
+  const z = new Float64Array(P);
+  for (let i = 0; i < P; i++) { let s = y[i]; for (let k = Math.max(0, i - bw); k < i; k++) s -= L[i * W + (i - k)] * z[k]; z[i] = s / L[i * W]; }
+  const x = new Float64Array(P);
+  for (let i = P - 1; i >= 0; i--) { let s = z[i]; for (let k = i + 1; k <= Math.min(P - 1, i + bw); k++) s -= L[k * W + (k - i)] * x[k]; x[i] = s / L[i * W]; }
+  return x;
+}
+
+// ── fitting ──
+// frames: array (per frame index) of { prof: Int16Array | null, shift } (null where not measured)
+// times: Float64Array (s) of every frame. q, n, nb: as the probe. Returns the stripe model, or
+// { found: false, peak, ... } when there are none worth removing.
+export function fitBands(frames, times, { n, nb, q = 0, M = 2, knotSec = 1, minPeak = 25, minDepth = 0.004, fixF = null, fixNu = null } = {}) {
+  const K = times.length;
+  const ok = new Uint8Array(K);
+  let nOk = 0;
+  for (let k = 1; k < K; k++) if (frames[k] && frames[k].prof && isFinite(frames[k].shift)) { ok[k] = 1; nOk++; }
+  if (nOk < 40) return { found: false, why: 'too few measured frames', frames: nOk };
+  const dts = []; for (let k = 1; k < K; k++) dts.push(times[k] - times[k - 1]);
+  const fps = 1 / Math.max(1e-4, median(dts));
+  const val = (k, r) => { const v = frames[k].prof[r]; return v === NONE ? NaN : v / SCALE; };
+
+  // 1. find the stripes: strongest peak of the 2-D spectrum over a window of up to 2048 frames with the most data
+  const WIN = Math.min(2048, K);
+  let best0 = 0, bestN = -1;
+  for (let s = 0; s + WIN <= K || s === 0; s += Math.max(1, WIN >> 2)) {
+    let c = 0; for (let k = s; k < Math.min(K, s + WIN); k++) c += ok[k];
+    if (c > bestN) { bestN = c; best0 = s; }
+    if (s + WIN >= K) break;
+  }
+  const NR = pow2(n) * 4, nF = NR >> 1, KT = pow2(Math.min(WIN, K)), Kw = Math.min(WIN, K - best0);
+  const SR = new Float32Array(nF * KT), SI = new Float32Array(nF * KT);
+  const re = new Float64Array(NR), im = new Float64Array(NR);
+  const hannR = Float64Array.from({ length: n }, (_, r) => 0.5 - 0.5 * Math.cos(2 * Math.PI * (r + 0.5) / n));
+  for (let kk = 0; kk < Kw; kk++) {
+    const k = best0 + kk; if (!ok[k]) continue;
+    const ht = 0.5 - 0.5 * Math.cos(2 * Math.PI * (kk + 0.5) / Kw);
+    let m = 0, c = 0; for (let r = 0; r < n; r++) { const v = val(k, r); if (v === v) { m += v; c++; } }
+    m /= Math.max(1, c);
+    re.fill(0); im.fill(0);
+    for (let r = 0; r < n; r++) { const v = val(k, r); if (v === v) re[r] = (v - m) * hannR[r] * ht; }
+    fft(re, im);
+    for (let f = 0; f < nF; f++) { SR[f * KT + kk] = re[f]; SI[f * KT + kk] = im[f]; }
+  }
+  const P = new Float32Array(nF * KT), tr = new Float64Array(KT), ti = new Float64Array(KT);
+  for (let f = 1; f < nF; f++) {
+    for (let k = 0; k < KT; k++) { tr[k] = SR[f * KT + k]; ti[k] = SI[f * KT + k]; }
+    fft(tr, ti);
+    for (let k = 0; k < KT; k++) P[f * KT + k] = tr[k] * tr[k] + ti[k] * ti[k];
+  }
+  const fMin = Math.max(2, Math.ceil(0.75 * NR / n)), fMax = Math.min(nF - 3, Math.floor(nF * 0.8));
+  const tMin = Math.max(2, Math.ceil(0.01 * KT));
+  let pf = 0, pt = 0, pv = -1;
+  for (let f = fMin; f <= fMax; f++) for (let k = 0; k < KT; k++) {
+    const tk = k <= KT / 2 ? k : k - KT; if (Math.abs(tk) < tMin) continue;
+    const v = P[f * KT + k]; if (v > pv) { pv = v; pf = f; pt = k; }
+  }
+  // background: median power around the peak (excluding the peak's own few bins)
+  const bg = [];
+  for (let f = Math.max(1, pf - 12); f <= Math.min(nF - 1, pf + 12); f++) for (let dk = -48; dk <= 48; dk++) {
+    if (Math.abs(f - pf) <= 3 && Math.abs(dk) <= 3) continue;
+    bg.push(P[f * KT + ((pt + dk) % KT + KT) % KT]);
+  }
+  // peak energy: the bins around the peak (a wave slightly off-grid spreads over its neighbours)
+  let pe = 0; for (let f = pf - 2; f <= pf + 2; f++) for (let dk = -2; dk <= 2; dk++) pe += P[Math.max(0, Math.min(nF - 1, f)) * KT + ((pt + dk) % KT + KT) % KT];
+  const peak = pe / 25 / Math.max(1e-30, median(bg));
+  let F = pf * n / NR, nuF = (pt <= KT / 2 ? pt : pt - KT) / KT;   // stripes per picture height, cycles per frame
+  if (!(peak >= minPeak)) return { found: false, why: 'no clear stripes', peak, F, nu: nuF * fps, frames: nOk };
+
+  // 2. sharpen F and ν: windows of ~2 s, constant strength in each; maximise the variance explained
+  const rows = []; for (let r = 0; r < n; r += 2) rows.push(r);
+  const ur = Float64Array.from(rows, r => (r + 0.5) / n);
+  const winLen = Math.max(20, Math.round(2 * fps));
+  const usable = []; for (let k = 1; k < K; k++) if (ok[k]) usable.push(k);
+  const pick = usable.length > 3000 ? usable.filter((_, i) => i % Math.ceil(usable.length / 3000) === 0) : usable;
+  const TAU = 2 * Math.PI;
+  // per-frame sums for a fit with per-frame offsets: Σx, Σr, Σxxᵀ, Σxr, then centred
+  const explained = (Fv, nu) => {
+    let tot = 0;
+    const A = new Float64Array(16), y = new Float64Array(4), x = new Float64Array(4), s1 = new Float64Array(4), sxx = new Float64Array(16), sxr = new Float64Array(4);
+    for (let w0 = 0; w0 < pick.length; w0 += winLen) {
+      A.fill(0); y.fill(0);
+      for (let ii = w0; ii < Math.min(pick.length, w0 + winLen); ii++) {
+        const k = pick[ii], d = frames[k].shift, p1 = nu * times[k], p0 = nu * times[k - 1];
+        s1.fill(0); sxx.fill(0); sxr.fill(0); let sr = 0, cnt = 0;
+        for (let ri = 0; ri < rows.length; ri++) {
+          const v = val(k, rows[ri]); if (v !== v) continue;
+          const t1 = TAU * (Fv * ur[ri] + p1), t0 = TAU * (Fv * (ur[ri] + d) + p0);
+          x[0] = Math.cos(t1) - Math.cos(t0); x[1] = Math.sin(t0) - Math.sin(t1);
+          x[2] = Math.cos(2 * t1) - Math.cos(2 * t0); x[3] = Math.sin(2 * t0) - Math.sin(2 * t1);
+          for (let c = 0; c < 4; c++) { s1[c] += x[c]; sxr[c] += x[c] * v; for (let e = 0; e <= c; e++) sxx[c * 4 + e] += x[c] * x[e]; }
+          sr += v; cnt++;
+        }
+        if (cnt < 10) continue;
+        for (let c = 0; c < 4; c++) { y[c] += sxr[c] - s1[c] * sr / cnt; for (let e = 0; e <= c; e++) A[c * 4 + e] += sxx[c * 4 + e] - s1[c] * s1[e] / cnt; }
+      }
+      for (let c = 0; c < 4; c++) for (let e = 0; e < c; e++) A[e * 4 + c] = A[c * 4 + e];
+      const b = solveSmall(A, y, 4); if (b) tot += b[0] * y[0] + b[1] * y[1] + b[2] * y[2] + b[3] * y[3];
+    }
+    return tot;
+  };
+  let nu = nuF * fps;
+  const golden = (f, lo, hi, it = 14) => {
+    const g = (Math.sqrt(5) - 1) / 2;
+    let a = lo, b = hi, c = b - g * (b - a), d = a + g * (b - a), fc = f(c), fd = f(d);
+    for (let i = 0; i < it; i++) {
+      if (fc > fd) { b = d; d = c; fd = fc; c = b - g * (b - a); fc = f(c); }
+      else { a = c; c = d; fc = fd; d = a + g * (b - a); fd = f(d); }
+    }
+    return fc > fd ? c : d;
+  };
+  const dF = n / NR, dNu = fps / KT;
+  if (fixF != null) { F = fixF; nu = fixNu; }
+  else {
+    F = golden(x => explained(x, nu), F - 1.5 * dF, F + 1.5 * dF);
+    nu = golden(x => explained(F, x), nu - 1.5 * dNu, nu + 1.5 * dNu);
+    F = golden(x => explained(x, nu), F - 0.4 * dF, F + 0.4 * dF, 10);
+  }
+
+  // 3. strength and phase over time: one least-squares fit, a cubic spline with a knot every knotSec seconds
+  const Kn = knots(times[0], times[K - 1], knotSec), J = Kn.J, PU = 2 * M * J, bw = 2 * M * 6;
+  const Wd = bw + 1, A = new Float64Array(PU * Wd), yv = new Float64Array(PU);
+  const NC = 2 * M * 6, xs = new Float64Array(NC), s1 = new Float64Array(NC), sxr = new Float64Array(NC), sxx = new Float64Array(NC * NC);
+  const cs1 = new Float64Array(M), sn1 = new Float64Array(M), cs0 = new Float64Array(M), sn0 = new Float64Array(M);
+  // long clips: every other (third…) frame is plenty for a knot a second, and keeps the fit to a few seconds on a phone
+  const fitFrames = usable.length > 6000 ? usable.filter((_, i) => i % Math.ceil(usable.length / 6000) === 0) : usable;
+  for (const k of fitFrames) {
+    const d = frames[k].shift, w1 = weightsAt(Kn, times[k]), w0 = weightsAt(Kn, times[k - 1]);
+    if (Math.abs(w1[0] - w0[0]) > 1) continue;   // a gap in the clip: this pair spans too many knots
+    const jlo = Math.max(0, Math.min(w1[0], w0[0])), jhi = Math.min(J - 1, Math.max(w1[0], w0[0]) + 3), nj = jhi - jlo + 1, nc = nj * 2 * M;
+    const b1 = new Float64Array(nj), b0 = new Float64Array(nj);
+    for (let j = jlo; j <= jhi; j++) {
+      b1[j - jlo] = j >= w1[0] && j < w1[0] + 4 ? w1[1 + j - w1[0]] : 0;
+      b0[j - jlo] = j >= w0[0] && j < w0[0] + 4 ? w0[1 + j - w0[0]] : 0;
+    }
+    s1.fill(0, 0, nc); sxr.fill(0, 0, nc); sxx.fill(0, 0, nc * nc); let sr = 0, cnt = 0;
+    const p1 = nu * times[k], p0 = nu * times[k - 1];
+    for (let ri = 0; ri < rows.length; ri++) {
+      const v = val(k, rows[ri]); if (v !== v) continue;
+      for (let m = 0; m < M; m++) {
+        const t1 = TAU * (m + 1) * (F * ur[ri] + p1), t0 = TAU * (m + 1) * (F * (ur[ri] + d) + p0);
+        cs1[m] = Math.cos(t1); sn1[m] = Math.sin(t1); cs0[m] = Math.cos(t0); sn0[m] = Math.sin(t0);
+      }
+      let ci = 0;
+      for (let jj = 0; jj < nj; jj++) for (let m = 0; m < M; m++) {
+        xs[ci++] = b1[jj] * cs1[m] - b0[jj] * cs0[m];
+        xs[ci++] = b0[jj] * sn0[m] - b1[jj] * sn1[m];
+      }
+      for (let a = 0; a < nc; a++) { const xa = xs[a]; if (!xa) continue; s1[a] += xa; sxr[a] += xa * v; for (let b = 0; b <= a; b++) sxx[a * nc + b] += xa * xs[b]; }
+      sr += v; cnt++;
+    }
+    if (cnt < 10) continue;
+    const base = jlo * 2 * M;
+    for (let a = 0; a < nc; a++) {
+      yv[base + a] += sxr[a] - s1[a] * sr / cnt;
+      for (let b = 0; b <= a; b++) A[(base + a) * Wd + (a - b)] += sxx[a * nc + b] - s1[a] * s1[b] / cnt;
+    }
+  }
+  // smoothness: second differences of each coefficient over the knots, plus a tiny ridge
+  const lam = 50 * (rows.length / 180);
+  const idx = (j, m, c) => (j * M + m) * 2 + c;
+  for (let m = 0; m < M; m++) for (let c = 0; c < 2; c++) for (let j = 0; j + 2 < J; j++) {
+    const ids = [idx(j, m, c), idx(j + 1, m, c), idx(j + 2, m, c)], wts = [1, -2, 1];
+    for (let a = 0; a < 3; a++) for (let b = 0; b <= a; b++) A[ids[a] * Wd + (ids[a] - ids[b])] += lam * wts[a] * wts[b];
+  }
+  for (let i = 0; i < PU; i++) A[i * Wd] += 1e-3;
+  const coef = bandSolve(A, PU, bw, yv);
+
+  const model = { v: BAND_V, found: true, F, nu, M, q: q & 3, t0: Kn.t0, dt: Kn.dt, J, coef: Float32Array.from(coef), peak, fps };
+  // strength over the clip, and a cap against the spline's ends overshooting
+  const amps = []; for (let m = 0; m < M; m++) amps.push([]);
+  for (const k of usable) { const c = coefAt(model, times[k]); for (let m = 0; m < M; m++) amps[m].push(Math.hypot(c[2 * m], c[2 * m + 1])); }
+  model.cap = Float32Array.from(amps.map(a => 2 * median(a)));
+  model.depth = median(amps[0]);
+
+  // 4. tone: how deep the stripes are in dark, middle and bright parts, relative to all of them together
+  const gains = [1, 1, 1];
+  for (let s = 0; s < 3; s++) {
+    let num = 0, den = 0;
+    for (const k of usable) {
+      const d = frames[k].shift, c1 = coefAt(model, times[k]), c0 = coefAt(model, times[k - 1]);
+      let sp = 0, sv = 0, spp = 0, spv = 0, c = 0;
+      for (let i = 0; i < nb; i++) {
+        const v = val(k, n + s * nb + i); if (v !== v) continue;
+        const u = (i + 0.5) / nb, p = hWith(model, c1, u, times[k]) - hWith(model, c0, u + d, times[k - 1]);
+        sp += p; sv += v; spp += p * p; spv += p * v; c++;
+      }
+      if (c < 4) continue;
+      num += spv - sp * sv / c; den += spp - sp * sp / c;
+    }
+    if (den > 0) gains[s] = Math.max(0.3, Math.min(2, num / den));
+  }
+  const cen = [(LO + BIN_EDGES[0]) / 2 / 255, (BIN_EDGES[0] + BIN_EDGES[1]) / 2 / 255, (BIN_EDGES[1] + HI) / 2 / 255];
+  model.gains = gains;
+  model.tone = Float32Array.from({ length: TONE_N }, (_, i) => {
+    const v = i / (TONE_N - 1);
+    const g = v <= cen[0] ? gains[0] : v <= cen[1] ? gains[0] + (gains[1] - gains[0]) * (v - cen[0]) / (cen[1] - cen[0])
+      : v <= cen[2] ? gains[1] + (gains[2] - gains[1]) * (v - cen[1]) / (cen[2] - cen[1]) : gains[2];
+    const t = Math.max(0, Math.min(1, (v - 0.93) / 0.06));   // blown highlights: nothing to correct (it would add stripes)
+    return g * (1 - t * t * (3 - 2 * t));
+  });
+  model.found = model.depth >= minDepth;
+  if (!model.found) model.why = 'stripes too faint to matter';
+  return model;
+}
+
+function solveSmall(A, y, n) {   // Gaussian elimination with partial pivoting (tiny systems)
+  const a = Float64Array.from(A), b = Float64Array.from(y);
+  for (let i = 0; i < n; i++) a[i * n + i] += 1e-12;
+  for (let c = 0; c < n; c++) {
+    let p = c; for (let r = c + 1; r < n; r++) if (Math.abs(a[r * n + c]) > Math.abs(a[p * n + c])) p = r;
+    if (Math.abs(a[p * n + c]) < 1e-18) return null;
+    if (p !== c) { for (let k = 0; k < n; k++) { const t = a[c * n + k]; a[c * n + k] = a[p * n + k]; a[p * n + k] = t; } const t = b[c]; b[c] = b[p]; b[p] = t; }
+    for (let r = c + 1; r < n; r++) { const f = a[r * n + c] / a[c * n + c]; for (let k = c; k < n; k++) a[r * n + k] -= f * a[c * n + k]; b[r] -= f * b[c]; }
+  }
+  const x = new Float64Array(n);
+  for (let r = n - 1; r >= 0; r--) { let s = b[r]; for (let k = r + 1; k < n; k++) s -= a[r * n + k] * x[k]; x[r] = s / a[r * n + r]; }
+  return x;
+}
+
+// ── using a model ──
+// [a1, b1, a2, b2, …] at time t (clamped to the clip, capped against overshoot at the ends)
+export function coefAt(model, t) {
+  const Kn = { t0: model.t0, dt: model.dt, J: model.J }, t1 = model.t0 + (model.J - 3) * model.dt;
+  const w = weightsAt(Kn, Math.max(model.t0, Math.min(t1, t))), M = model.M, out = new Float64Array(2 * M);
+  for (let d = 0; d < 4; d++) {
+    const j = w[0] + d, wt = w[1 + d]; if (!wt || j < 0 || j >= model.J) continue;
+    for (let m = 0; m < M; m++) { out[2 * m] += wt * model.coef[(j * M + m) * 2]; out[2 * m + 1] += wt * model.coef[(j * M + m) * 2 + 1]; }
+  }
+  if (model.cap) for (let m = 0; m < M; m++) {
+    const a = Math.hypot(out[2 * m], out[2 * m + 1]), cap = model.cap[m];
+    if (cap > 0 && a > cap) { out[2 * m] *= cap / a; out[2 * m + 1] *= cap / a; }
+  }
+  return out;
+}
+// log gain h at sensor row u (0…1) and time t (c: coefAt(model, t))
+function hWith(model, c, u, t) {
+  let h = 0;
+  for (let m = 1; m <= model.M; m++) { const th = 2 * Math.PI * m * (model.F * u + model.nu * t); h += c[2 * m - 2] * Math.cos(th) - c[2 * m - 1] * Math.sin(th); }
+  return h;
+}
+export const hAt = (model, u, t) => hWith(model, coefAt(model, t), u, t);
+// What the GPU needs to correct the frame at time t, shown in a texture `texRot` quarter turns from the display
+// (info.rot). Returns null when there's nothing to do.
+export function bandUniforms(model, t, texRot = 0, strength = 1) {
+  if (!model || !model.found || !(strength > 0)) return null;
+  const c = coefAt(model, t), ph = model.nu * t;
+  return { q: ((model.q - texRot) % 4 + 4) % 4, F: model.F, ph: ph - Math.floor(ph), c: Float32Array.from(c), M: model.M, tone: model.tone, k: strength };
+}
+// The correction for each frame of a clip: (time, frame info) → GPU settings, or null when there's nothing to do.
+export function debander(model, strength = 1) {
+  if (!model || !model.found || !(strength > 0)) return null;
+  return (t, info) => {
+    const u = bandUniforms(model, t, info ? info.rot : 0, strength);
+    if (u && info) { u.w = info.texW; u.h = info.texH; }
+    return u;
+  };
+}
+// Whether the clip's background is mostly black (UV / night footage), from the analysis' darkness per frame.
+export function darkBackground(glow) {
+  if (!glow || !glow.dark || !glow.dark.length) return false;
+  return median(Array.from(glow.dark).filter(v => v === v)) >= 0.5;
+}
+// For saving with the edit (plain arrays) and back.
+export const bandToJSON = m => m && ({ ...m, coef: Array.from(m.coef || []), tone: m.tone ? Array.from(m.tone) : undefined, cap: m.cap ? Array.from(m.cap) : undefined });
+export function bandFromJSON(o) {
+  if (!o || o.v !== BAND_V) return null;
+  return { ...o, coef: Float32Array.from(o.coef || []), tone: o.tone ? Float32Array.from(o.tone) : null, cap: o.cap ? Float32Array.from(o.cap) : null };
+}

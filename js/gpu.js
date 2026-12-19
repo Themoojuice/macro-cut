@@ -37,6 +37,29 @@ void main(){
   o = vec4(l, l, l, 1.0);
 }`;
 
+// Flicker stripes (js/band.js): divide a decoded frame by the measured stripe pattern, before anything else sees it.
+// u: position along the sensor's rows (which texture axis that is depends on how the texture is turned, u_q);
+// h = Σ_m a_m cos(2πm(F·u + ph)) − b_m sin(2πm(F·u + ph)); out = (c + 1/255)·exp(−s(luma)·k·h) − 1/255.
+const FS_DEBAND = `#version 300 es
+precision highp float;
+uniform sampler2D u_src; uniform vec2 u_out; uniform int u_q, u_M; uniform float u_F, u_ph, u_k; uniform vec2 u_c[3]; uniform float u_tone[16];
+out vec4 o;
+void main(){
+  vec2 uv = gl_FragCoord.xy / u_out;   // row 0 = the picture's top (uploaded without flipping)
+  vec4 c = texture(u_src, uv);         // nearest texel: same size in and out
+  float u = u_q == 0 ? uv.y : u_q == 1 ? 1.0 - uv.x : u_q == 2 ? 1.0 - uv.y : uv.x;
+  float h = 0.0;
+  for (int m = 0; m < 3; m++) {
+    if (m >= u_M) break;
+    float th = 6.28318530718 * float(m + 1) * (u_F * u + u_ph);
+    h += u_c[m].x * cos(th) - u_c[m].y * sin(th);
+  }
+  float L = clamp(dot(c.rgb, vec3(0.299, 0.587, 0.114)), 0.0, 1.0) * 15.0;
+  int i0 = int(min(floor(L), 14.0));
+  float s = mix(u_tone[i0], u_tone[i0 + 1], L - float(i0));
+  o = vec4(clamp((c.rgb + 1.0 / 255.0) * exp(-s * u_k * h) - 1.0 / 255.0, 0.0, 1.0), c.a);
+}`;
+
 // Undo a BT.709 interpretation of an HDR (BT.2020 HLG/PQ) signal, then convert to SDR BT.709:
 // HLG inverse OETF + OOTF (1000 nit) or PQ EOTF, ref-white 203 nit → 1.0, 2020→709 gamut,
 // Möbius highlight roll-off on the max channel (hue/saturation preserving), sRGB encode.
@@ -72,6 +95,8 @@ uniform sampler2D u_src; uniform vec2 u_out; uniform mat2 u_L; uniform vec2 u_t;
 uniform sampler2D u_srcB; uniform sampler2D u_flow; uniform int u_interp; uniform float u_it;
 // focus build-up overlay: stored canvas (rgb + coverage), take-map (g), frame → canvas similarity
 uniform int u_fo, u_fcubic; uniform sampler2D u_facc, u_fdec; uniform mat2 u_G; uniform vec2 u_Gt, u_fC;
+// outside the clip: u_fill (slate; black on a black background, where the clip's own edge fades into it over u_feather px)
+uniform vec3 u_fill; uniform float u_feather;
 ${ORIENT}
 ${HDR}
 out vec4 o;
@@ -118,7 +143,7 @@ void main(){
   vec2 on = vec2((q.x / u_out.x - 0.5) * (u_out.x / u_out.y), q.y / u_out.y - 0.5);
   vec2 s = u_L * on + u_t;
   vec2 uv = dispToUV(s);
-  if (any(lessThan(uv, vec2(-0.002))) || any(greaterThan(uv, vec2(1.002)))) { o = vec4(0.06, 0.07, 0.08, 1.0); return; }
+  if (any(lessThan(uv, vec2(-0.002))) || any(greaterThan(uv, vec2(1.002)))) { o = vec4(u_fill, 1.0); return; }
   vec3 c;
   if (u_interp == 1) {
     // in-between frame: move both neighbouring frames along the measured motion and blend
@@ -133,6 +158,10 @@ void main(){
   }
   if (u_fo == 1) c = focusOverlay(c, s);
   if (u_hdr > 0) c = hdrFix(c);
+  if (u_feather > 0.0) {   // the clip's edge fades into the black around it instead of ending in a straight line
+    vec2 e = clamp(min(uv, 1.0 - uv), 0.0, 1.0) * u_texSize;
+    c = mix(u_fill, c, smoothstep(0.0, u_feather, min(e.x, e.y)));
+  }
   o = vec4(c, 1.0);
 }`;
 
@@ -653,11 +682,45 @@ class Base {
     for (const [k, v] of [[gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE], [gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE], [gl.TEXTURE_MAG_FILTER, gl.LINEAR], [gl.TEXTURE_MIN_FILTER, gl.LINEAR]]) gl.texParameteri(gl.TEXTURE_2D, k, v);
     return t;
   }
-  uploadTex(tex, source) {
+  // db: flicker-stripe correction for this frame (js/band.js bandUniforms), or null to upload it as it is
+  uploadTex(tex, source, db = null) {
     const gl = this.gl;
+    if (db) { this.debandInto(tex, source, db); return; }
+    if (this._dbFB) { const x = this._dbFB.get(tex); if (x) { gl.deleteFramebuffer(x.fb); this._dbFB.delete(tex); } }
     gl.bindTexture(gl.TEXTURE_2D, tex);
     gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false); gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, source);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+  }
+  // The frame goes into a scratch texture as it is, then is drawn into tex with the stripes divided out.
+  debandInto(tex, source, db) {
+    const gl = this.gl;
+    if (!this.dbP) { this.dbP = compile(gl, VS, FS_DEBAND); this.dbS = this.makeTex(); this._dbFB = new WeakMap(); }
+    gl.bindTexture(gl.TEXTURE_2D, this.dbS);
+    gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false); gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, source);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+    const w = db.w || source.displayWidth || source.videoWidth || source.width, h = db.h || source.displayHeight || source.videoHeight || source.height;
+    let t = this._dbFB.get(tex);
+    if (!t || t.w !== w || t.h !== h) {
+      if (t) gl.deleteFramebuffer(t.fb);
+      gl.bindTexture(gl.TEXTURE_2D, tex);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+      const fb = gl.createFramebuffer();
+      gl.bindFramebuffer(gl.FRAMEBUFFER, fb);
+      gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
+      t = { fb, w, h }; this._dbFB.set(tex, t);
+    }
+    const u = this.dbP.u;
+    gl.useProgram(this.dbP.p);
+    gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, this.dbS); gl.uniform1i(u.u_src, 0);
+    gl.uniform2f(u.u_out, w, h); gl.uniform1i(u.u_q, db.q); gl.uniform1i(u.u_M, Math.min(3, db.M));
+    gl.uniform1f(u.u_F, db.F); gl.uniform1f(u.u_ph, db.ph); gl.uniform1f(u.u_k, db.k);
+    const c = new Float32Array(6); c.set(db.c.subarray ? db.c.subarray(0, Math.min(6, db.c.length)) : db.c.slice(0, 6));
+    gl.uniform2fv(u['u_c[0]'], c);
+    gl.uniform1fv(u['u_tone[0]'], db.tone);
+    this.draw(t.fb, w, h);
+    gl.bindTexture(gl.TEXTURE_2D, tex);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
   }
   makeTarget(w, h) {
@@ -888,12 +951,17 @@ class Base {
     gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.RG16F, gw, gh, 0, gl.RG, gl.FLOAT, data);
   }
-  upload(source, info, mip = false) {
+  upload(source, info, mip = false, db = null) {
     const gl = this.gl;
+    if (db) this.debandInto(this.src, source, db);
+    else {
+      if (this._dbFB) { const x = this._dbFB.get(this.src); if (x) { gl.deleteFramebuffer(x.fb); this._dbFB.delete(this.src); } }
+      gl.bindTexture(gl.TEXTURE_2D, this.src);
+      gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
+      gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, source);
+    }
     gl.bindTexture(gl.TEXTURE_2D, this.src);
-    gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
-    gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
-    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, source);
     if (mip) { gl.generateMipmap(gl.TEXTURE_2D); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR); }
     else gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
     this.srcInfo = info; this.mip = mip;
@@ -1069,6 +1137,9 @@ export class Renderer extends Base {
     gl.uniform2f(this.warp.u.u_t, M[2], M[3]);
     gl.uniform1i(this.warp.u.u_cubic, !this.mip && scale < 1.25 ? 1 : 0);
     gl.uniform1i(this.warp.u.u_hdr, info.hdr || 0);
+    // opts.black: a black background, steadied without zooming in: past the clip's edges is black, its edge feathered
+    if (opts.black) { gl.uniform3f(this.warp.u.u_fill, 0, 0, 0); gl.uniform1f(this.warp.u.u_feather, 0.033 * Math.min(info.texW, info.texH)); }
+    else { gl.uniform3f(this.warp.u.u_fill, 0.06, 0.07, 0.08); gl.uniform1f(this.warp.u.u_feather, 0); }
     const it = opts.interp;
     gl.uniform1i(this.warp.u.u_interp, it != null ? 1 : 0);
     if (it != null) {

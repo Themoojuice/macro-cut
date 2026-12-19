@@ -37,6 +37,12 @@ export const NATURAL_LOOK = Object.freeze({ ...NATURAL });
 export const PRESETS = {
   natural: { ...NATURAL },
   pop: { ...NATURAL, cas: 0.5, detail: 0.6, denoise: 0.35, contrast: 0.12, shadows: 0.25, highlights: 0.3, saturation: 0.15, vibrance: 0.45 },
+  // UV fluorescence on a black background (Dec 2026, tuned on a 396 nm torch clip): true black background (Blacks pull the
+  // compression noise in the dark down to 0), bright glow calmed so its colour shows, stronger colour, but the pale mint
+  // patches kept from going blotchy cyan (the colour is stored at half resolution): aquas desaturated and nudged green,
+  // greens nudged towards lime. = Natural with Exposure −5, Contrast +15, Calm bright areas +30, Blacks −50,
+  // Saturation +15, Vibrance +30, Aqua hue −30 / saturation −45, Green hue −20, a little more Smooth background.
+  uv: { ...NATURAL, denoise: 0.3, exposure: -0.1, contrast: 0.1325, highlights: 0.44, blacks: -0.5, saturation: 0.235, vibrance: 0.625, aquaHue: -0.3, aquaSat: -0.45, greenHue: -0.2 },
 };
 
 // ── white balance ──

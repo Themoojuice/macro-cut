@@ -4,7 +4,7 @@ import { decodeRange } from '../media.js';
 import { Renderer } from '../gpu.js';
 import { suggestCuts } from '../core.js';
 import { frameInfo, stackStill } from '../engine.js';
-import { $, LOST_ACCESS, currentIndex, currentM, fmt, invalidate, keptMask, lookAtTime, lostAccess, outputDims, planDirty, recompute, state, toast, video } from './base.js';
+import { $, LOST_ACCESS, currentIndex, currentM, darkMode, debandAt, debandFn, fmt, invalidate, keptMask, lookAtTime, lostAccess, outputDims, planDirty, recompute, state, toast, video } from './base.js';
 import { keepAwake, parkVideo, pause, seek } from './clip.js';
 import { renderSegments } from './timeline.js';
 import { analyse } from './controls.js';
@@ -174,6 +174,7 @@ async function stackShot(shot) {
     const look = lookAtTime(c.times[i]);
     const res = await stackStill(c, i, {
       M: Array.from(state.plan.M.subarray(4 * i, 4 * i + 4)), look, scoreLook: scoreLookOf(look), outW: w, outH: h,
+      deband: debandFn(), black: !!(state.analysis && state.stab.on && darkMode()),
       onProgress: p => { const t = `Stacking… ${Math.round(p * 100)}%`; msg.textContent = t; if (prog) prog.textContent = t; },
     });
     if (!res) return;
@@ -246,8 +247,8 @@ export function initStills() {
     const c = typeof OffscreenCanvas !== 'undefined' ? new OffscreenCanvas(w, h) : Object.assign(document.createElement('canvas'), { width: w, height: h });
     const R = new Renderer(c); R.setSize(w, h);
     const m = currentM();
-    R.upload(video, state.previewInfo, Math.hypot(m[0], m[1]) * state.previewInfo.dispH / h > 1.25);
-    R.render(m, lookAtTime(state.mediaTime), { pxScale: 1, raw: state.compare });
+    R.upload(video, state.previewInfo, Math.hypot(m[0], m[1]) * state.previewInfo.dispH / h > 1.25, state.compare ? null : debandAt(currentIndex(), state.previewInfo));
+    R.render(m, lookAtTime(state.mediaTime), { pxScale: 1, raw: state.compare, black: !state.compare && state.stab.on && darkMode() });
     const blob = c.convertToBlob ? await c.convertToBlob({ type: 'image/png' }) : await new Promise(r => c.toBlob(r, 'image/png'));
     R.dispose();
     const shot = { i: currentIndex(), t: state.mediaTime, blob, name: `MacroCut_${stem()}_${fmt(state.mediaTime).replace(/[:.]/g, '-')}.png` };
@@ -283,7 +284,7 @@ export function initStills() {
           await decodeRange(c, { fromUs: ts, toUs: ts, onFrame: f => {
             if (!got && f.timestamp === ts) {
               const info = frameInfo(c, f), m = state.plan.M.subarray(4 * i, 4 * i + 4);
-              R.upload(f, info, Math.hypot(m[0], m[1]) * info.dispH / h > 1.25); R.render(m, lookAtTime(T[i]), { pxScale: 1 }); got = true;
+              R.upload(f, info, Math.hypot(m[0], m[1]) * info.dispH / h > 1.25, debandAt(i, info)); R.render(m, lookAtTime(T[i]), { pxScale: 1, black: state.stab.on && darkMode() }); got = true;
             }
             f.close();
           } });
