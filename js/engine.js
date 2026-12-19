@@ -5,6 +5,7 @@ import { decodeAudio } from './soundctl.js';
 import { Downscaler, Renderer, yieldNow } from './gpu.js';
 import { MotionTracker, frameSharpness, frameAt, fillGaps, denseFlow, buildPyramid, globalShift, chainField, grainSigma } from './core.js';
 import { FocusBuild } from './focus.js';
+import { BandProbe, fitBands } from './band.js';
 import { Stopwatch } from './stopwatch.js';
 
 export function frameInfo(clip, f) {
@@ -24,29 +25,46 @@ export function analysisSize(clip) {
   return A >= 1 ? [Math.round(short * A / 2) * 2, short] : [short, Math.round(short / A / 2) * 2];
 }
 
-// Tracks motion on a background thread (falls back to this thread if workers are unavailable).
-function makeTrackerChannel(w, h, roi) {
+// Tracks motion on a background thread (falls back to this thread if workers are unavailable). The same thread
+// measures flicker stripes and the glow on each frame, and fits the stripes once every frame is in (fit()).
+function makeTrackerChannel(w, h, roi, q = 0) {
   return new Promise(resolve => {
     let worker = null;
     try { worker = new Worker(new URL('./track-worker.js', import.meta.url), { type: 'module' }); } catch (e) { worker = null; }
     if (!worker) return resolve(makeInline());
-    const handlers = { result: null };
+    const handlers = { result: null, fit: null };
     const free = [];
     let ready = false;
     const t = setTimeout(() => { if (!ready) { worker.terminate(); worker = null; resolve(makeInline()); } }, 4000);
     function makeInline() {
-      const tr = new MotionTracker(w, h, { roi }), g = new Float32Array(w * h);
-      return { inline: true, push(i, px, onResult) { for (let k = 0; k < g.length; k++) g[k] = px[k]; const r = tr.push(g); onResult({ i, C: r.C, ok: r.ok, inliers: r.inliers, sharp: frameSharpness(g, w, h) }); }, close() {} };
+      const tr = new MotionTracker(w, h, { roi }), g = new Float32Array(w * h), probe = new BandProbe(w, h, q), store = [];
+      let lastI = -2;
+      return {
+        inline: true,
+        push(i, px, onResult) {
+          for (let k = 0; k < g.length; k++) g[k] = px[k];
+          const r = tr.push(g);
+          if (i !== lastI + 1) probe.prev = null;
+          lastI = i;
+          let b = null;
+          try { b = probe.push(px, r.C, r.ok); store[i] = b.prof ? { prof: b.prof, shift: b.shift } : null; } catch (e) { b = null; }
+          onResult({ i, C: r.C, ok: r.ok, inliers: r.inliers, sharp: frameSharpness(g, w, h), glow: b ? b.glow : null });
+        },
+        async fit(times) { try { return fitBands(store, times, { n: probe.n, nb: probe.nb, q }); } catch (e) { return { found: false, why: String(e && e.message || e) }; } },
+        close() {},
+      };
     }
     worker.onmessage = e => {
       const m = e.data;
       if (m.type === 'ready') { ready = true; clearTimeout(t); resolve(chan); }
       else if (m.type === 'result') { free.push(m.buf); handlers.result && handlers.result(m); }
+      else if (m.type === 'fit') { const f = handlers.fit; handlers.fit = null; if (f) f(m.model); }
     };
     worker.onerror = e => {
       if (!ready) { clearTimeout(t); resolve(makeInline()); return; }
       chan.failed = (e && e.message) || 'motion tracker crashed';
       handlers.result && handlers.result(null);
+      if (handlers.fit) { const f = handlers.fit; handlers.fit = null; f(null); }
     };
     const chan = {
       inline: false,
@@ -56,28 +74,35 @@ function makeTrackerChannel(w, h, roi) {
         new Uint8Array(buf).set(px);
         worker.postMessage({ type: 'frame', i, buf }, [buf]);
       },
+      fit(times) { return new Promise(res => { handlers.fit = res; worker.postMessage({ type: 'fit', times }); }); },
       close() { worker.terminate(); },
     };
-    worker.postMessage({ type: 'init', w, h, roi });
+    worker.postMessage({ type: 'init', w, h, roi, q });
   });
 }
 
-// Returns { C: Array<[a,b,tx,ty]>, ok: Uint8Array, sharp: Float32Array, inliers: Uint16Array }
+// Returns { C: Array<[a,b,tx,ty]>, ok: Uint8Array, sharp: Float32Array, inliers: Uint16Array, band (flicker stripes,
+// js/band.js; null if not measured), glow: { cx, cy, g, dark } per frame (glow centre, height units; glow amount; dark share) }
 export async function analyseClip(clip, { roi = null, onProgress = () => {}, signal } = {}) {
   const [w, h] = analysisSize(clip);
   const ds = new Downscaler(w, h);
-  const chan = await makeTrackerChannel(w, h, roi);
+  const chan = await makeTrackerChannel(w, h, roi, (clip.rotation / 90) & 3);
   const N = clip.times.length;
+  const glow = { cx: new Float32Array(N).fill(NaN), cy: new Float32Array(N).fill(NaN), g: new Float32Array(N), dark: new Float32Array(N).fill(NaN) };
   const idx = new Map();
   clip.times.forEach((t, i) => idx.set(Math.round(t * 1e6), i));
   const C = new Array(N).fill(null), ok = new Uint8Array(N), sharp = new Float32Array(N), inl = new Uint16Array(N);
   const px = new Uint8Array(w * h), rgba = new Uint8Array(w * h * 4);
+  let band = null;
   // small copies are read back without stalling: a few frames in flight between the GPU and the tracker
   const FLY = 3, ring = [], flying = [];
   for (let k = 0; k < FLY; k++) ring.push(ds.makePackBuffer(w * h * 4));
   let sent = 0, done = 0, last = performance.now(), wake = null, slot = 0;
   const onResult = r => {
-    if (r) { C[r.i] = r.C; ok[r.i] = r.ok ? 1 : 0; inl[r.i] = r.inliers; sharp[r.i] = r.sharp; done++; }
+    if (r) {
+      C[r.i] = r.C; ok[r.i] = r.ok ? 1 : 0; inl[r.i] = r.inliers; sharp[r.i] = r.sharp; done++;
+      if (r.glow) { glow.cx[r.i] = r.glow[0]; glow.cy[r.i] = r.glow[1]; glow.g[r.i] = r.glow[2]; glow.dark[r.i] = r.glow[3]; }
+    }
     if (wake) { const f = wake; wake = null; f(); }
   };
   const waitFor = cond => new Promise((res, rej) => {
@@ -107,12 +132,16 @@ export async function analyseClip(clip, { roi = null, onProgress = () => {}, sig
     });
     while (flying.length) await sendOldest();
     await waitFor(() => done >= sent);
+    if (!(signal && signal.aborted)) {
+      onProgress(1);
+      try { band = await chan.fit(Float64Array.from(clip.times)); } catch (e) { console.warn('flicker stripes: fit failed', e); band = null; }
+    }
   } finally { ds.dispose(); chan.close(); }
   if (signal && signal.aborted) return null;
   // any frame the decoder never produced: hold previous camera
   for (let i = 0; i < N; i++) if (!C[i]) { C[i] = i ? C[i - 1].slice() : [1, 0, 0, 0]; ok[i] = 0; }
   // camera over blurred / lost frames is interpolated between the good frames either side
-  return { C: fillGaps(C, ok, clip.times), ok, sharp, inliers: inl, w, h };
+  return { C: fillGaps(C, ok, clip.times), ok, sharp, inliers: inl, w, h, band, glow };
 }
 
 // Output timeline: which source frame feeds each output tick.
@@ -127,6 +156,11 @@ export function buildTimeline(clip, segments, speed, fps, opts = {}) {
     let first = frameAt(T, seg.start); if (T[first] < seg.start - 1e-4 && first < T.length - 1) first++;
     let lastF = frameAt(T, seg.end); if (T[lastF] > seg.end + 1e-4 && lastF > 0) lastF--;
     const interp = opts.interp && sp < 0.999 && !seg.freeze;   // a freeze shows its one frame, no in-betweens
+    if (seg.conform) {   // every frame once (core.js conformSegments): each real frame in turn, at the output rate
+      for (let fi = first; fi <= lastF; fi++) { ticks.push([fi, Math.round(j * 1e6 / fps), 0]); j++; }
+      outT += len;
+      continue;
+    }
     while (j / fps < outT + len - 1e-6) {
       const src = seg.start + (j / fps - outT) * sp;
       let fi, u = 0;
@@ -592,7 +626,7 @@ async function exportOnce(clip, plan, { onProgress = () => {}, signal } = {}, ro
     }
   };
   // draw one output frame and encode it (nothing on the first, "dry" pass of focus build-up)
-  const show = async (m, look, opts, ts) => { if (dry) return; const r0 = activeNow(); SW.sync('draw', () => R.render(m, look, opts)); T.render += activeNow() - r0; await emit(ts); };
+  const show = async (m, look, opts, ts) => { if (dry) return; const r0 = activeNow(); SW.sync('draw', () => R.render(m, look, plan.black ? { ...opts, black: true } : opts)); T.render += activeNow() - r0; await emit(ts); };
   // focus build-up: add a frame to the canvas. On the dry pass nothing else paces the GPU (no frame is encoded), so
   // keep at most two frames of focus work queued: otherwise decoding races ahead and queues minutes of GPU work.
   const dryFences = [];
@@ -603,6 +637,8 @@ async function exportOnce(clip, plan, { onProgress = () => {}, signal } = {}, ro
   };
   const focusGrain = f => { if (fb && !fb.grainSet) { try { fb.setGrain(SW.sync('grain', () => grainOfFrame(f))); } catch (e) { fb.grainSet = true; } } };
   const Mi = i => plan.M.subarray(4 * i, 4 * i + 4);
+  // flicker stripes: each decoded frame is corrected as it goes onto the GPU (plan.deband: js/band.js debander)
+  const db = (k, info) => (plan.deband ? plan.deband(clip.times[k], info) : null);
   const lerpM = (a, b, u) => [a[0] + u * (b[0] - a[0]), a[1] + u * (b[1] - a[1]), a[2] + u * (b[2] - a[2]), a[3] + u * (b[3] - a[3])];
   // In-between frames and Extra clean need a small greyscale copy of each frame to measure motion.
   const [aw, ah] = analysisSize(clip);
@@ -671,7 +707,7 @@ async function exportOnce(clip, plan, { onProgress = () => {}, signal } = {}, ro
       const mip = Math.hypot(m[0], m[1]) * info.dispH / outH > 1.25;
       const u0 = activeNow();
       const tex = texPool.pop() || R.makeTex();
-      SW.sync('upload', () => { R.uploadTex(tex, f); if (mip) R.mipTex(tex); });
+      SW.sync('upload', () => { R.uploadTex(tex, f, db(k, info)); if (mip) R.mipTex(tex); });
       T.upload += activeNow() - u0;
       focusGrain(f);
       const needLum = motion && !dry && (betweens(k) || betweens(k - 1));
@@ -752,7 +788,7 @@ async function exportOnce(clip, plan, { onProgress = () => {}, signal } = {}, ro
       if (grainChecks === 0 || (k % 30 === 0 && grainChecks < 20)) SW.sync('grain', () => measureGrain(f));
       const u0 = activeNow();
       const tex = texPool.pop() || R.makeTex();
-      SW.sync('upload', () => R.uploadTex(tex, f));
+      SW.sync('upload', () => R.uploadTex(tex, f, db(k, info)));
       T.upload += activeNow() - u0;
       const lum = lumaOf(tex, info, false);
       f.close();
@@ -941,7 +977,7 @@ export async function stackStill(clip, c, opts) {
       if (keep.has(i)) {
         ds.grabBytes(f, frameInfo(clip, f), gb);
         pyr.set(i, buildPyramid(Float32Array.from(gb), aw, ah, 4));
-        if (i === c) { cGray = gb.slice(); R.uploadTex(centreTex, f); R.mipTex(centreTex); try { sigma = grainOfFrame(f); } catch (e) { /* keep default */ } }
+        if (i === c) { cGray = gb.slice(); R.uploadTex(centreTex, f, opts.deband ? opts.deband(T[i], frameInfo(clip, f)) : null); R.mipTex(centreTex); try { sigma = grainOfFrame(f); } catch (e) { /* keep default */ } }
       }
       f.close();
     } });
@@ -992,7 +1028,7 @@ export async function stackStill(clip, c, opts) {
         if (!flows.has(i)) { f.close(); return; }
         info = frameInfo(clip, f);
         if (!started) { R.stackBegin(info.texW, info.texH); started = true; }
-        R.uploadTex(frameTex, f); f.close(); R.mipTex(frameTex);
+        R.uploadTex(frameTex, f, opts.deband ? opts.deband(T[i], info) : null); f.close(); R.mipTex(frameTex);
         const F = flows.get(i);
         if (F) {
           const d = new Float32Array(F.gw * F.gh * 2);
@@ -1005,8 +1041,8 @@ export async function stackStill(clip, c, opts) {
         used++;
         if (mode === 1 && i === c) {   // the plain centre frame, for before/after
           R.useSrc(frameTex, info, Math.hypot(M[0], M[1]) * info.dispH / outH > 1.25);
-          R.render(M, look, { pxScale: 1 }); before = await toBlob();
-          if (opts.scoreLook) { R.render(M, opts.scoreLook, { pxScale: 1 }); scoreSingle = grab(); }
+          R.render(M, look, { pxScale: 1, black: !!opts.black }); before = await toBlob();
+          if (opts.scoreLook) { R.render(M, opts.scoreLook, { pxScale: 1, black: !!opts.black }); scoreSingle = grab(); }
         }
         onProgress(0.4 + 0.3 * mode + 0.3 * used / flows.size);
         await tick();
@@ -1018,9 +1054,9 @@ export async function stackStill(clip, c, opts) {
     const out = R.makeTarget(info.texW, info.texH);
     R.stackFinish(out, mip);
     R.useSrc(out.t, info, mip);
-    R.render(M, look, { pxScale: 1 });
+    R.render(M, look, { pxScale: 1, black: !!opts.black });
     const blob = await toBlob();
-    if (opts.scoreLook) { R.render(M, opts.scoreLook, { pxScale: 1 }); scoreStill = grab(); }
+    if (opts.scoreLook) { R.render(M, opts.scoreLook, { pxScale: 1, black: !!opts.black }); scoreStill = grab(); }
     onProgress(1);
     // what the stack score needs from the stacking itself: frames offered / lined up, and each frame's offset from the
     // centre in "HD pixels" of the finished still (1080 to its height), so shake reads the same at any size or zoom

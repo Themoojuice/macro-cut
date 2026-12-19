@@ -1,10 +1,11 @@
 // MacroCut: Undo / redo, saving edits per clip, and saved looks.
 // Part of the app split out of js/app.js; js/app.js runs every part's init() in order.
 import { defaultLook, cloneLook, normLook } from '../look.js';
+import { bandToJSON, bandFromJSON } from '../band.js';
 import { saveProject, deleteProject, savedLooks, setSavedLooks } from '../store.js';
 import { SOUND_DEFAULTS } from '../sound.js';
 import { $, STORE, applyPreviewRate, effLook, invalidate, partMode, prefsJSON, setEditableLook, state, syncPartControls, toast } from './base.js';
-import { pause, seek, updateStabChip } from './clip.js';
+import { pause, seek, updateStabChip, uploadVideo } from './clip.js';
 import { renderSegments } from './timeline.js';
 import { lookChanged, setStabOn, syncControls, syncLookUI } from './controls.js';
 import { refreshSound, renderSound } from './sound.js';
@@ -22,7 +23,8 @@ function editState() {
     segments: state.segments.map(x => ({ start: x.start, end: x.end, speed: x.speed, look: x.look })),
     freezes: state.freezes.map(f => ({ t: f.t, secs: f.secs })),
     frame: state.frame, look: state.look, speed: state.speed, smoothSlow: state.smoothSlow,
-    stab: { on: st.on, level: st.level, maxCrop: st.maxCrop, rotation: st.rotation, zoom: st.zoom },
+    stab: { on: st.on, level: st.level, maxCrop: st.maxCrop, rotation: st.rotation, zoom: st.zoom, dark: st.dark },
+    deband: state.deband,
     sound: state.sound,
   });
 }
@@ -49,6 +51,7 @@ function describeChange(a, b) {
   if (!eq('freezes')) what.push('freeze frame');
   if (!eq('frame')) what.push('framing'); if (!eq('look')) what.push('look'); if (!eq('stab')) what.push('stabilise');
   if (!eq('speed') || !eq('smoothSlow')) what.push('speed');
+  if (!eq('deband')) what.push('flicker stripes');
   if (!eq('sound')) what.push('sound');
   return [...new Set(what)].join(' + ') || 'edit';
 }
@@ -60,12 +63,13 @@ function applyEditState(json) {
     state.sel = Math.min(state.sel, state.segments.length - 1);
     state.freezes = (p.freezes || []).map(f => ({ t: f.t, secs: f.secs }));
     state.frame = { ...p.frame }; state.look = normLook(p.look); state.speed = p.speed; state.smoothSlow = p.smoothSlow;
-    Object.assign(state.stab, p.stab);
+    Object.assign(state.stab, { dark: null }, p.stab);
+    state.deband = { on: null, strength: 1, ...(p.deband || {}) };
     state.sound = { ...SOUND_DEFAULTS, ...(p.sound || {}) }; renderSound(); refreshSound();
     if (undoSegs) clearUndo();   // the auto-cut button's own one-shot undo is superseded
     renderSegments(); syncControls(); syncPartControls(); applyPreviewRate();
     if (state.stab.on !== wasOn) setStabOn(state.stab.on); else invalidate();
-    updateStabChip(); syncLookUI();
+    updateStabChip(); syncLookUI(); uploadVideo();
     const t = state.mediaTime;
     if (!state.segments.some(s => t >= s.start && t <= s.end)) seek(state.segments[0].start);
   } finally { restoring = false; }
@@ -106,7 +110,7 @@ function snapshot() {
   if (a) {
     const C = new Float64Array(a.C.length * 4);
     a.C.forEach((m, i) => C.set(m, 4 * i));
-    ana = { C, ok: a.ok, sharp: a.sharp, inliers: a.inliers, w: a.w, h: a.h };
+    ana = { C, ok: a.ok, sharp: a.sharp, inliers: a.inliers, w: a.w, h: a.h, band: a.band ? bandToJSON(a.band) : null, glow: a.glow || null };
   }
   const st = state.stab;
   return {
@@ -114,7 +118,8 @@ function snapshot() {
     segments: state.segments.map(x => ({ start: x.start, end: x.end, speed: x.speed, look: x.look ? cloneLook(x.look) : undefined })),
     freezes: state.freezes.length ? state.freezes.map(f => ({ t: f.t, secs: f.secs })) : undefined,
     frame: { ...state.frame }, look: cloneLook(state.look), speed: state.speed,
-    stab: { on: st.on, level: st.level, maxCrop: st.maxCrop, rotation: st.rotation, zoom: st.zoom, roi: st.roi, roiMode: st.roiMode },
+    stab: { on: st.on, level: st.level, maxCrop: st.maxCrop, rotation: st.rotation, zoom: st.zoom, roi: st.roi, roiMode: st.roiMode, dark: st.dark },
+    deband: { ...state.deband },
     sound: { ...state.sound },
     inat: state.inat && state.inat.key === state.key ? { species: state.inat.species, place: state.inat.place, date: state.inat.date, label: state.inat.label } : undefined,
     analysis: ana,
@@ -136,13 +141,16 @@ function applyProject(p) {
   if (p.frame) state.frame = { ...state.frame, ...p.frame };
   if (p.look) state.look = normLook(p.look);
   if (typeof p.speed === 'number') state.speed = p.speed;
-  if (p.stab) Object.assign(state.stab, p.stab);
+  if (p.stab) Object.assign(state.stab, { dark: null }, p.stab);
+  state.deband = { on: null, strength: 1, ...(p.deband || {}) };
   if (p.sound) state.sound = { ...SOUND_DEFAULTS, ...p.sound };
   if (p.inat) state.inat = { ...p.inat, key: state.key };
   const a = p.analysis;
   if (a && a.C && a.C.length === state.clip.times.length * 4) {
     const C = []; for (let i = 0; i < a.C.length; i += 4) C.push([a.C[i], a.C[i + 1], a.C[i + 2], a.C[i + 3]]);
-    state.analysis = { C, ok: a.ok, sharp: a.sharp, inliers: a.inliers, w: a.w, h: a.h };
+    // stripes and glow: measured by analyses from Dec 2026 on (older saves: Re-measure to get them)
+    const glow = a.glow && a.glow.cx && a.glow.cx.length === state.clip.times.length ? a.glow : null;
+    state.analysis = { C, ok: a.ok, sharp: a.sharp, inliers: a.inliers, w: a.w, h: a.h, band: bandFromJSON(a.band), glow, old: !a.glow };
   } else if (state.stab.on) state.stab.on = false;   // measurement missing: switch on again to re-measure
 }
 
@@ -187,7 +195,8 @@ export function initHistory() {
     try { await deleteProject(state.key); } catch (e) { /* nothing saved */ }
     state.segments = [{ start: 0, end: state.clip.duration }]; state.sel = 0; state.freezes = []; clearUndo();
     state.frame = { aspect: 'native', rot: 0, quarter: 0, zoom: 1, panX: 0, panY: 0 };
-    state.look = defaultLook(); state.speed = 1; state.stab.on = false; state.stab.roi = null; state.stab.roiMode = 'all';
+    state.look = defaultLook(); state.speed = 1; state.stab.on = false; state.stab.roi = null; state.stab.roiMode = 'all'; state.stab.dark = null;
+    state.deband = { on: null, strength: 1 };
     state.sound = { ...state.sound, on: false, teachAt: null, bangs: state.sound.bangs === 'teach' ? 'auto' : state.sound.bangs };
     renderSegments(); syncControls(); updateStabChip(); invalidate(); renderSound(); refreshSound();
     toast('Started over. The shake measurement is kept, so switching Stabilise on is instant.', 3500);

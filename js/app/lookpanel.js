@@ -40,6 +40,7 @@ const WHEELS_HINT = 'Tint the shadows, midtones and highlights separately: drag 
 const PRESET_NOTE = {
   natural: '<b>Natural</b>: crisp edges, a little hair detail, gentle colour.',
   pop: '<b>Spood pop</b>: strong hair and eye detail, smoother background, punchier colour and shine.',
+  uv: '<b>UV glow</b>: for glowing (UV-lit) spiders on black: a true black background, the glow\'s colour brought out without blowing out, pale patches kept from going blotchy cyan.',
   none: '<b>No preset</b>: the clip as filmed, plus only your changes.',
 };
 // coloured tracks: what direction each end goes (as in other editors)

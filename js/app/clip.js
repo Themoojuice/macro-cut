@@ -5,7 +5,7 @@ import { Renderer } from '../gpu.js';
 import { defaultLook } from '../look.js';
 import { frameInfo } from '../engine.js';
 import { clipKey, loadProject, dropClipCopies } from '../store.js';
-import { $, LEVELS, LOST_ACCESS, activeFreezes, applyPreviewRate, currentIndex, draw, fmt, hideToast, lostAccess, markPlanDirty, previewDims, recompute, renderer, requestDraw, setRenderer, state, toast, video, view } from './base.js';
+import { $, LEVELS, LOST_ACCESS, activeFreezes, applyPreviewRate, currentIndex, darkMode, debandAt, draw, fmt, hideToast, lostAccess, markPlanDirty, previewDims, recompute, renderer, requestDraw, setRenderer, state, toast, video, view } from './base.js';
 import { clearHeatmap, drawHeatmap, renderSegments, updatePlayhead } from './timeline.js';
 import { syncControls, updateSpeedInfo } from './controls.js';
 import { player, refreshSound, renderSound, resetSoundFor, syncSound } from './sound.js';
@@ -41,7 +41,7 @@ async function loadFile(file) {
     // it needs. Free the space of any earlier working copy (older versions copied whole clips).
     dropClipCopies().catch(() => {});
     const clip = await openClip(file, msg => toast(msg));
-    state.analysis = null; state.stab.roi = null; state.stab.on = false;
+    state.analysis = null; state.stab.roi = null; state.stab.on = false; state.stab.dark = null; state.deband = { on: null, strength: 1 };
     state.segments = [{ start: 0, end: clip.duration }]; state.sel = 0; state.freezes = []; clearUndo();
     state.look = defaultLook();   // every new clip starts at Natural with all sliders at 0
     resetSoundFor(clip);
@@ -204,7 +204,8 @@ function uploadVideo() {
   const [, ph] = renderer.size.length ? renderer.size : previewDims();
   const i = currentIndex(), m = state.plan ? state.plan.M.subarray(4 * i, 4 * i + 4) : [1, 0, 0, 0];
   const scale = Math.hypot(m[0], m[1]) * state.previewInfo.dispH / ph;
-  renderer.upload(video, state.previewInfo, scale > 1.25);
+  // flicker stripes come out of the preview too (not in ❖ Original, which shows the clip as filmed)
+  renderer.upload(video, state.previewInfo, scale > 1.25, state.compare ? null : debandAt(i, state.previewInfo));
 }
 
 // frame callbacks (preview). Re-arm first and never let an exception break the chain.
@@ -303,7 +304,7 @@ function step(d) {
   seek(state.clip.times[i] + 0.0005);
 }
 let cmp;   // set in initClip()
-const setCompare = v => { state.compare = v; cmp.classList.toggle('held', v); updateStabChip(); draw(); syncSound(); };
+const setCompare = v => { state.compare = v; cmp.classList.toggle('held', v); updateStabChip(); uploadVideo(); draw(); syncSound(); };
 // tap = toggle before/after, press-and-hold = peek at the original while held
 let cmpDown = 0, cmpWas = false;
 const cmpUp = () => {
@@ -317,7 +318,7 @@ function updateStabChip() {
   const stab = state.analysis && state.stab.on;
   tag.style.display = 'block';
   tag.className = 'compare-tag' + (state.compare ? '' : stab ? ' on' : '');
-  tag.textContent = state.compare ? 'ORIGINAL' : stab ? `STABILISED · ${LEVELS[state.stab.level].label.toUpperCase()}` : state.analysing ? 'MEASURING SHAKE…' : 'NOT STABILISED';
+  tag.textContent = state.compare ? 'ORIGINAL' : stab ? `STABILISED · ${LEVELS[state.stab.level].label.toUpperCase()}${darkMode() ? ' · BLACK BACKGROUND' : ''}` : state.analysing ? 'MEASURING SHAKE…' : 'NOT STABILISED';
 }
 
 export function initClip() {
@@ -387,4 +388,4 @@ export function initClip() {
   window.addEventListener('pointercancel', cmpUp);
 }
 
-export { keepAwake, layoutSplit, loadFile, parkVideo, parked, pause, reviving, seek, updateStabChip };
+export { keepAwake, layoutSplit, loadFile, parkVideo, parked, pause, reviving, seek, updateStabChip, uploadVideo };
