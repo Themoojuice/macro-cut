@@ -41,7 +41,7 @@ async function loadFile(file) {
     // it needs. Free the space of any earlier working copy (older versions copied whole clips).
     dropClipCopies().catch(() => {});
     const clip = await openClip(file, msg => toast(msg));
-    state.analysis = null; state.stab.roi = null; state.stab.on = false; state.stab.dark = null; state.deband = { on: null, strength: 1 };
+    state.analysis = null; state.stab.roi = null; state.stab.on = false; state.stab.dark = null; state.deband = { on: null, strength: 1 }; state.joins = false;
     state.segments = [{ start: 0, end: clip.duration }]; state.sel = 0; state.freezes = []; clearUndo();
     state.look = defaultLook();   // every new clip starts at Natural with all sliders at 0
     resetSoundFor(clip);
@@ -318,7 +318,7 @@ function updateStabChip() {
   const stab = state.analysis && state.stab.on;
   tag.style.display = 'block';
   tag.className = 'compare-tag' + (state.compare ? '' : stab ? ' on' : '');
-  tag.textContent = state.compare ? 'ORIGINAL' : stab ? `STABILISED · ${LEVELS[state.stab.level].label.toUpperCase()}${darkMode() ? ' · BLACK BACKGROUND' : ''}` : state.analysing ? 'MEASURING SHAKE…' : 'NOT STABILISED';
+  tag.textContent = state.compare ? 'ORIGINAL' : stab ? `STABILISED · ${darkMode() && state.joins ? 'HELD STILL' : LEVELS[state.stab.level].label.toUpperCase()}${darkMode() ? ' · BLACK BACKGROUND' : ''}` : state.analysing ? 'MEASURING SHAKE…' : 'NOT STABILISED';
 }
 
 export function initClip() {

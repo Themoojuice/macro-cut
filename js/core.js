@@ -799,6 +799,116 @@ export function suggestCuts(times, sharp, ok, C, o = {}) {
   return segs.length ? segs : [{ start: times[0], end: times[N - 1] + dt }];
 }
 
+// ───────────────────────── best bits ─────────────────────────
+// Per analysis frame (RGBA rows from FS_ANALYSIS: red = luma, green = brightest channel; row 0 = top, display-oriented):
+// [share of the lit picture that's blown out, share of the top / bottom / left / right edge the lit picture touches].
+// On a black background "lit" is the subject, so the edge shares say whether the frame cuts it off.
+export const FRAMING_N = 5;
+export function frameFraming(rgba, w, h, lit = 45) {
+  let n = 0, hot = 0;
+  for (let i = 0, end = w * h * 4; i < end; i += 4) if (rgba[i] > lit) { n++; if (rgba[i + 1] >= 250) hot++; }
+  const on = (x, y) => rgba[4 * (y * w + x)] > lit;
+  let t = 0, b = 0, l = 0, r = 0;
+  for (let x = 0; x < w; x++) { if (on(x, 0) || on(x, 1)) t++; if (on(x, h - 1) || on(x, h - 2)) b++; }
+  for (let y = 0; y < h; y++) { if (on(0, y) || on(1, y)) l++; if (on(w - 1, y) || on(w - 2, y)) r++; }
+  return [n > 0.002 * w * h ? hot / n : 0, t / w, b / w, l / h, r / h];
+}
+
+// Best bits: the moments worth keeping, as parts in clip order, for a short cut joined with dissolves.
+// A frame is good when it is sharp for this clip (o.sharp × its 85th-percentile sharpness), tracked, not in a fast
+// sweep, not blown out and (o.dark: black background) not cut off by the frame. Runs of good frames carry on through
+// short soft spells (a subject swinging through focus), take a little padding into the soft dips either side (the
+// dissolves blend there), and the best runs are kept, in clip order, until o.target seconds of the clip (0: all).
+// Returns { segments, hold (time of the frame to hold at the end), stats }.
+export function bestBits(times, a, o = {}) {
+  const N = times.length;
+  if (N < 3) return { segments: [{ start: 0, end: times[N - 1] || 0 }], hold: null, stats: null };
+  const dt = medianStep(times);
+  const thr = o.sharp ?? 0.7, minShot = o.minShot ?? 0.6, bridge = Math.round((o.bridge ?? 0.4) / dt);
+  const pad = Math.round((o.pad ?? 0.12) / dt), hotMax = o.hot ?? 0.12, edgeMax = o.edge ?? 0.1;
+  const { sharp, ok, C } = a, frm = a.frm && a.frm.length === N * FRAMING_N ? a.frm : null;
+  const okS = []; for (let k = 0; k < N; k++) if (ok[k]) okS.push(sharp[k]);
+  okS.sort((x, y) => x - y);
+  let top = 0; for (let k = 0; k < N; k++) if (sharp[k] > top) top = sharp[k];
+  const ref = okS[Math.floor(0.85 * (okS.length - 1))] || top || 1;
+  // sharpness for this clip, median of three (one odd frame neither makes nor breaks a moment)
+  const s = Float64Array.from(sharp, v => v / ref), sm = new Float64Array(N);
+  for (let k = 0; k < N; k++) {
+    const x = s[Math.max(0, k - 1)], y = s[k], z = s[Math.min(N - 1, k + 1)];
+    sm[k] = Math.max(Math.min(x, y), Math.min(Math.max(x, y), z));
+  }
+  // fast sweeps, as in suggestCuts
+  const speed = new Float64Array(N);
+  for (let k = 1; k < N; k++) speed[k] = Math.hypot(C[k][2] - C[k - 1][2], C[k][3] - C[k - 1][3]) / Math.max(1e-3, times[k] - times[k - 1]);
+  speed[0] = speed[1];
+  const medSpeed = Array.from(speed).sort((x, y) => x - y)[N >> 1];
+  const spS = boxSmooth3(speed, 0.15 / dt, null), sweep = o.sweep ?? Math.max(1.2, 3 * medSpeed);
+  // why each frame is out (for the summary): 1 lost track, 2 sweep, 3 blown out, 4 cut off, 5 soft; 0 good
+  const why = new Uint8Array(N);
+  for (let k = 0; k < N; k++) {
+    const e = frm ? Math.max(frm[5 * k + 1], frm[5 * k + 2], frm[5 * k + 3], frm[5 * k + 4]) : 0;
+    why[k] = !ok[k] ? 1 : spS[k] > sweep ? 2 : frm && frm[5 * k] > hotMax ? 3 : o.dark && e > edgeMax ? 4 : sm[k] < thr ? 5 : 0;
+  }
+  // runs: good frames, carried across soft gaps up to `bridge` frames long (any other kind of bad frame ends a run)
+  let runs = [];
+  for (let k = 0; k < N;) {
+    if (why[k]) { k++; continue; }
+    let last = k, j = k + 1;
+    while (j < N) {
+      if (!why[j]) { last = j; j++; continue; }
+      let g = j; while (g < N && why[g] === 5 && g - j < bridge) g++;
+      if (g < N && !why[g] && g - j <= bridge) { j = g; continue; }
+      break;
+    }
+    runs.push({ a: k, b: last }); k = last + 1;
+  }
+  // padding into the soft dips either side, never into a neighbour or a frame that's out for another reason
+  for (let r = 0; r < runs.length; r++) {
+    const R = runs[r], lo = r ? runs[r - 1].b + 1 : 0, hi = r < runs.length - 1 ? runs[r + 1].a - 1 : N - 1;
+    let a0 = R.a; while (a0 > lo && R.a - a0 < pad && why[a0 - 1] === 5) a0--;
+    let b0 = R.b; while (b0 < hi && b0 - R.b < pad && why[b0 + 1] === 5) b0++;
+    R.pa = a0; R.pb = b0;
+  }
+  const len = R => times[R.pb] - times[R.pa] + dt;
+  runs = runs.filter(R => len(R) >= minShot);
+  for (const R of runs) {
+    let t = 0, g = 0; for (let k = R.a; k <= R.b; k++) { t += Math.min(sm[k], 1.5); if (!why[k]) g++; }
+    R.q = (t / (R.b - R.a + 1)) * (g / (R.b - R.a + 1));
+  }
+  // keep the best until the target is reached; a long run is cut down to its best stretch when only part is needed
+  let keep = runs;
+  if (o.target > 0 && runs.reduce((x, R) => x + len(R), 0) > o.target + 0.5) {
+    keep = []; let total = 0;
+    for (const R of [...runs].sort((x, y) => y.q - x.q)) {
+      const rest = o.target - total; if (rest < minShot * 0.75) break;
+      if (len(R) > rest + 0.5) {
+        const n = Math.max(Math.round(Math.max(rest, 1.5 * minShot) / dt), 2);
+        if (R.pb - R.pa + 1 > n) {
+          let best = -1, at = R.pa, acc = 0;
+          for (let k = R.pa; k <= R.pb; k++) {
+            acc += why[k] ? 0 : Math.min(sm[k], 1.5); if (k - n >= R.pa) acc -= why[k - n] ? 0 : Math.min(sm[k - n], 1.5);
+            if (k - R.pa + 1 >= n && acc > best) { best = acc; at = k - n + 1; }
+          }
+          keep.push({ ...R, a: at, b: at + n - 1, pa: at, pb: at + n - 1 }); total += n * dt; continue;
+        }
+      }
+      keep.push(R); total += len(R);
+    }
+    keep.sort((x, y) => x.a - y.a);
+  }
+  if (!keep.length) return { segments: [], hold: null, stats: stats() };
+  // end on a sharp frame (the one held at the end): the last part stops at the sharpest of its last good frames
+  const L = keep[keep.length - 1];
+  let h = L.b; for (let k = L.b; k >= Math.max(L.a, L.b - Math.round(0.4 / dt)); k--) if (!why[k] && sm[k] > sm[h] + 0.02) h = k;
+  L.pb = h;
+  const segments = keep.map(R => ({ start: times[R.pa], end: R.pb < N - 1 ? times[R.pb + 1] : times[R.pb] + dt }));
+  return { segments, hold: times[h], stats: stats() };
+  function stats() {
+    const c = [0, 0, 0, 0, 0, 0]; for (let k = 0; k < N; k++) c[why[k]]++;
+    return { good: c[0] / N, lost: c[1] / N, sweep: c[2] / N, blown: c[3] / N, cutOff: c[4] / N, soft: c[5] / N, runs: runs.length };
+  }
+}
+
 // ───────────────────────── per-part settings ─────────────────────────
 // Segments may carry their own `look` and `speed`; everything else uses the whole-clip values.
 // ── every frame once ──
@@ -818,6 +928,7 @@ export function conformSegments(segments, base, times, outFps, tol = 0.003) {
     if (sg.freeze || !(sp < 0.999)) return sg;
     let first = frameAt(times, sg.start); if (times[first] < sg.start - 1e-4 && first < times.length - 1) first++;
     let last = frameAt(times, sg.end); if (times[last] > sg.end + 1e-4 && last > 0) last--;
+    if (times[last] >= sg.end - 1e-4 && last > first) last--;   // [start, end): the frame at the end isn't this part's
     const count = last - first + 1;
     if (count < 2) return sg;
     const rate = (count - 1) / Math.max(1e-6, times[last] - times[first]);
@@ -865,6 +976,12 @@ export function withFreezes(segments, freezes, times, base = 1) {
     if (cur.end - cur.start > 1e-6) out.push(cur);
   }
   return out;
+}
+// Joins between parts that are cuts (the next part starts somewhere else in the clip): where soft joins dissolve.
+export function joinCount(segments, times) {
+  const dt = times && times.length > 1 ? (times[times.length - 1] - times[0]) / (times.length - 1) : 1 / 30;
+  let n = 0; for (let i = 1; i < segments.length; i++) if (segments[i].start - segments[i - 1].end >= 1.5 * dt) n++;
+  return n;
 }
 // Output length of a list of parts (whole-clip speed `base` where a part has none), freezes included.
 export function outDuration(segments, base, freezes, times) {

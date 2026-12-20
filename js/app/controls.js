@@ -27,6 +27,8 @@ function setStabOn(on) {
   invalidate(); updateStabStatus(); updateStabChip(); persist();
 }
 
+// other parts' controls that follow the state (e.g. best bits), refreshed with these
+function onSync(f) { syncers.push(f); }
 function syncControls() {
   syncers.forEach(f => f());
   $('stabRot').checked = state.stab.rotation; $('stabZoom').checked = state.stab.zoom;
@@ -79,7 +81,7 @@ function updateStabStatus() {
   if (!state.clip) { el.textContent = 'Open a clip, then switch this on.'; return; }
   if (!st.on) { el.textContent = a ? 'Switch on to use the steadied version.' : 'Switch on to steady the shake. The first time, it measures the shake in your clip (takes about as long as the clip).'; return; }
   if (!a) { el.textContent = ''; return; }
-  const parts = [darkMode() ? '<b>✓ Steadied on a black background</b> · follows the glow, no zoom-in; the clip\'s edges fade into the black.' : `<b>✓ Steadied</b> · zoomed in ${Math.round(p.cropPct)}% to hide the moving edges.`];
+  const parts = [darkMode() ? `<b>✓ Steadied on a black background</b> · ${state.joins ? 'holds the glow in one place (soft joins: each dissolve lands it on itself)' : 'follows the glow'}, no zoom-in; the clip's edges fade into the black.` : `<b>✓ Steadied</b> · zoomed in ${Math.round(p.cropPct)}% to hide the moving edges.`];
   const weak = a.ok.reduce((s, v) => s + (v ? 0 : 1), 0);
   if (weak > a.ok.length * 0.02 && !darkMode()) parts.push('Some blurry moments couldn\'t be measured; they\'re smoothed over.');
   if (p.limitedFrames > a.ok.length * 0.1) parts.push(darkMode() ? '<span class="warn">It swings a lot in places, so those bits follow it more closely.</span>' : `<span class="warn">Your camera moved a lot in places, so those bits are a little less steady.${st.level !== 'max' ? ' Max (or more zoom-in) helps.' : ''}</span>`);
@@ -277,4 +279,4 @@ export function initControls() {
   $('stabDark').onchange = e => { state.stab.dark = e.target.checked; invalidate(); updateStabStatus(); updateStabChip(); persist(); };
 }
 
-export { analyse, lookChanged, pills, setSpeed, setStabOn, speedLabel, speedSync, syncControls, syncLookUI, syncStripes, updateReticle, updateSpeedInfo, updateStabStatus };
+export { analyse, lookChanged, onSync, pills, setSpeed, setStabOn, speedLabel, speedSync, syncControls, syncLookUI, syncStripes, updateReticle, updateSpeedInfo, updateStabStatus };

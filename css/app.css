@@ -294,6 +294,9 @@ details#stabMore summary { font-size: 13px; color: var(--text-muted); cursor: po
 .stripes-box { flex-direction: column; gap: 6px; border: 1px solid #262c36; border-radius: 10px; padding: 8px 10px; }
 .stripes-box.found { border-color: #3a5a44; }
 #conformGroup:empty { display: none; }
+.bb-box { display: flex; flex-direction: column; gap: 8px; border: 1px solid #262c36; border-radius: 10px; padding: 8px 10px; }
+.bb-box #btnBestBits { flex: none; }
+#bbInfo:empty { display: none; }
 .freeze-box { display: flex; flex-direction: column; gap: 8px; border-top: 1px solid #262c36; padding-top: 10px; margin-top: 2px; }
 .freeze-box #btnFreeze { flex: none; }
 .freeze-box #freezeEdit { display: flex; flex-direction: column; gap: 8px; }
