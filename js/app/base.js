@@ -22,10 +22,11 @@ const state = {
   analysis: null, analysing: null,
   stab: { on: false, level: 'medium', maxCrop: 0.22, rotation: true, zoom: true, roiMode: 'all', roi: null, dark: null },
   deband: { on: null, strength: 1 },   // flicker stripes: on null = automatic (on when the measurement finds them)
+  joins: false,   // soft joins (best bits): parts dissolve into each other, fade in and out, in the saved video
   frame: { aspect: 'native', rot: 0, quarter: 0, zoom: 1, panX: 0, panY: 0 },
   look: defaultLook(),
   speed: 1, scope: 'part', smoothSlow: true,
-  exp: { res: 'source', fps: 'auto', audio: true, clean: false, focus: 'off', hevc: false },
+  exp: { res: 'source', fps: 'auto', audio: true, clean: false, focus: 'off', hevc: false, bbLen: 30 },
   sound: { ...SOUND_DEFAULTS }, soundPrefs: { voice: true, hiss: 'low', bangs: 'auto' },
   muted: false, playing: false, compare: false,
   mediaTime: 0, plan: null, planRaw: null, previewInfo: null, tab: 'tab-trim',
@@ -117,13 +118,23 @@ function glowC() {
   return glowCache.C;
 }
 
+// ── soft joins: lengths in output frames for the export (js/engine.js applyJoins). Each dissolve keeps its outgoing
+// frames on the GPU (output size, 4 bytes a pixel): at most ~256 MB of them, so at 4K a dissolve is a little shorter. ──
+const JOIN_SECS = 0.3, FADE_IN_SECS = 0.25, FADE_OUT_SECS = 0.6;
+function joinsFor(fps, w, h) {
+  if (!state.joins) return null;
+  const mem = Math.max(1, Math.floor(256e6 / (w * h * 4)));
+  return { n: Math.min(Math.round(JOIN_SECS * fps), mem), fadeIn: Math.round(FADE_IN_SECS * fps), fadeOut: Math.round(FADE_OUT_SECS * fps) };
+}
+
 function planOpts(withStab) {
   const st = state.stab, fr = state.frame, c = state.clip;
   const dark = withStab && st.on && darkMode() && !!glowC();
   return {
     C: withStab && state.analysis && st.on ? (dark ? glowC() : state.analysis.C) : null,
     free: dark,
-    times: c.times, kept: keptMask(), mode: LEVELS[st.level].mode, sigma: LEVELS[st.level].sigma, strength: 1,
+    // black background with soft joins: hold the subject in one place, so each dissolve lands it on itself
+    times: c.times, kept: keptMask(), mode: dark && state.joins ? 'lock' : LEVELS[st.level].mode, sigma: LEVELS[st.level].sigma, strength: 1,
     rotation: dark ? false : st.rotation, zoom: dark ? false : st.zoom, maxCrop: st.maxCrop,
     A: srcAspect(), Ao: outAspect(), quarter: fr.quarter, rot: fr.rot * Math.PI / 180,
     zoomUser: fr.zoom, panX: fr.panX, panY: fr.panY,
@@ -241,4 +252,4 @@ export function initBase() {
   });
 }
 
-export { $, DEST, darkFound, darkMode, debandAt, debandFn, glowC, onDrawn, stripesFound, stripesOn, LEVELS, LOST_ACCESS, RES, STORE, activeFreezes, activeSeg, anySlow, freezeHere, silentBits, applyPreviewRate, currentIndex, currentM, draw, editableLook, effLook, effSpeed, exportDims, fmt, hideToast, invalidate, keptMask, lookAtTime, lostAccess, markPlanDirty, outAspect, outputDims, partMode, persist, planDirty, prefsJSON, previewDims, progress, recompute, renderScope, renderer, requestDraw, setEditableLook, setRenderer, srcAspect, state, syncPartControls, targetBitrate, toast, video, view };
+export { $, DEST, JOIN_SECS, darkFound, joinsFor, darkMode, debandAt, debandFn, glowC, onDrawn, stripesFound, stripesOn, LEVELS, LOST_ACCESS, RES, STORE, activeFreezes, activeSeg, anySlow, freezeHere, silentBits, applyPreviewRate, currentIndex, currentM, draw, editableLook, effLook, effSpeed, exportDims, fmt, hideToast, invalidate, keptMask, lookAtTime, lostAccess, markPlanDirty, outAspect, outputDims, partMode, persist, planDirty, prefsJSON, previewDims, progress, recompute, renderScope, renderer, requestDraw, setEditableLook, setRenderer, srcAspect, state, syncPartControls, targetBitrate, toast, video, view };

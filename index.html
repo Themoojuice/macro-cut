@@ -6,7 +6,7 @@
   <meta name="theme-color" content="#0b0d10" />
   <title>MacroCut</title>
   <link rel="manifest" href="manifest.json" />
-  <link rel="stylesheet" href="css/app.css?v=36" />
+  <link rel="stylesheet" href="css/app.css?v=37" />
   <script src="vendor/mp4box.all.min.js"></script>
   <script src="vendor/mp4-muxer.js"></script>
 </head>
@@ -74,6 +74,16 @@
     <!-- TRIM -->
     <div class="tab-pane active" id="tab-trim">
       <button class="btn-primary" id="btnAutoTrim" style="padding:10px">✨ Cut out the blurry &amp; searching bits</button>
+      <div class="bb-box" id="bbBox">
+        <button class="btn-primary" id="btnBestBits" style="padding:10px">🎬 Best bits: a short cut of the good moments</button>
+        <div class="pill-group" id="bbLen">
+          <button class="pill-btn" data-len="15">About 15 s</button>
+          <button class="pill-btn active" data-len="30">About 30 s</button>
+          <button class="pill-btn" data-len="0">All the good bits</button>
+        </div>
+        <label class="toggle"><input type="checkbox" id="softJoins" /> Soft joins: the parts dissolve into each other and the video fades in and out. In the saved video only; the preview just cuts.</label>
+        <div class="hint" id="bbInfo"></div>
+      </div>
       <div class="pill-group">
         <button class="pill-btn" id="btnStartHere">⇤ Start here</button>
         <button class="pill-btn" id="btnEndHere">End here ⇥</button>
@@ -374,6 +384,6 @@
   </div>
 
   <video id="video" playsinline muted preload="auto" style="position:fixed;left:-9999px;top:-9999px;width:2px;height:2px;opacity:0;pointer-events:none"></video>
-  <script type="module" src="js/app.js?v=36"></script>
+  <script type="module" src="js/app.js?v=37"></script>
 </body>
 </html>

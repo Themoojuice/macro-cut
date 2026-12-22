@@ -26,15 +26,29 @@ void main(){
   // row 0 of readPixels = top of image
   vec2 q = gl_FragCoord.xy;
   float A = u_dispSize.x / u_dispSize.y;
-  float acc = 0.0;
+  float acc = 0.0, mx = 0.0;
   for (int j = 0; j < 4; j++) for (int i = 0; i < 4; i++) {
     vec2 off = (vec2(float(i), float(j)) + 0.5) / 4.0 - 0.5;
     vec2 pn = vec2(((q.x + off.x) / u_out.x - 0.5) * A, (q.y + off.y) / u_out.y - 0.5);
     vec3 c = texture(u_src, dispToUV(pn)).rgb;
     acc += dot(c, vec3(0.299, 0.587, 0.114));
+    mx += max(c.r, max(c.g, c.b));
   }
+  // red (and blue): luma; green: the brightest channel (one channel blowing out, e.g. a green glow, shows there)
   float l = acc / 16.0;
-  o = vec4(l, l, l, 1.0);
+  o = vec4(l, mx / 16.0, l, 1.0);
+}`;
+
+// Soft joins (export): finished frame B mixed with a kept finished frame A, in linear light, then faded by u_g.
+// w = 0 shows A, 1 shows B. texelFetch: both are the same size as the output, read pixel for pixel.
+const FS_MIX = `#version 300 es
+precision highp float;
+uniform sampler2D u_a; uniform sampler2D u_b; uniform float u_w; uniform float u_g;
+out vec4 o;
+void main(){
+  ivec2 p = ivec2(gl_FragCoord.xy);
+  vec3 a = pow(texelFetch(u_a, p, 0).rgb, vec3(2.2)), b = pow(texelFetch(u_b, p, 0).rgb, vec3(2.2));
+  o = vec4(pow(mix(a, b, u_w) * u_g, vec3(1.0 / 2.2)), 1.0);
 }`;
 
 // Flicker stripes (js/band.js): divide a decoded frame by the measured stripe pattern, before anything else sees it.
@@ -1103,6 +1117,39 @@ export class Renderer extends Base {
     this.O = makeTex(gl, w, h); this.P = makeTex(gl, TW, TH); this.outFB = this.O.fb;
     this.yuv = { S, Q, TW, TH, bytes: S * TH, W: w, H: h };
     return this.yuv;
+  }
+  // ── soft joins (export, js/engine.js applyJoins): finished frames kept for a dissolve, mixed under later ones ──
+  // copy the finished frame (the canvas, or the export's output texture) into fb
+  copyFinished(fb) {
+    const gl = this.gl, [w, h] = this.size;
+    gl.bindFramebuffer(gl.READ_FRAMEBUFFER, this.outFB); gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, fb);
+    gl.blitFramebuffer(0, 0, w, h, 0, 0, w, h, gl.COLOR_BUFFER_BIT, gl.NEAREST);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+  }
+  sizedTex(t) {
+    const gl = this.gl, [w, h] = this.size;
+    if (t && t.w === w && t.h === h) return t;
+    if (t) { gl.deleteTexture(t.t); gl.deleteFramebuffer(t.fb); }
+    return makeTex(gl, w, h);
+  }
+  // keep the frame just drawn as the outgoing frame `slot` of a dissolve
+  keepFinished(slot) {
+    this.kept = this.kept || [];
+    this.kept[slot] = this.sizedTex(this.kept[slot]);
+    this.copyFinished(this.kept[slot].fb);
+  }
+  // mix the frame just drawn (weight w) with kept frame `slot` (1 − w; slot < 0: none), times g (fade), in place
+  mixFinished(slot, w, g = 1) {
+    const gl = this.gl, [W, H] = this.size;
+    if (!this.mixP) this.mixP = compile(gl, VS, FS_MIX);
+    this.mixS = this.sizedTex(this.mixS);
+    this.copyFinished(this.mixS.fb);
+    const A = slot >= 0 && this.kept && this.kept[slot] ? this.kept[slot] : null, P = this.mixP;
+    gl.useProgram(P.p);
+    gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, this.mixS.t); gl.uniform1i(P.u.u_b, 1);
+    gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, (A || this.mixS).t); gl.uniform1i(P.u.u_a, 0);
+    gl.uniform1f(P.u.u_w, A ? w : 1); gl.uniform1f(P.u.u_g, g);
+    this.draw(this.outFB, W, H);
   }
   // pack the last rendered frame and start reading it into pack buffer pb; returns a fence
   readYuvAsync(pb) {

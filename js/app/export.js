@@ -1,13 +1,13 @@
 // MacroCut: Export sheet, keeping the last video, speed test settings and the speed report.
 // Part of the app split out of js/app.js; js/app.js runs every part's init() in order.
 import { resolveLook } from '../look.js';
-import { conformRate, conformSegments, lookAt, outDuration, withFreezes } from '../core.js';
+import { conformRate, conformSegments, joinCount, lookAt, outDuration, withFreezes } from '../core.js';
 import { exportClip, hevcHardware, probeCaps } from '../engine.js';
 import { BUCKET_WORDS } from '../stopwatch.js';
 import { saveLastExport, loadLastExport, copyRange } from '../store.js';
 import { holdPage } from './guard.js';
 import { wasHidden, resetHidden, bytesNeeded } from '../media.js';
-import { $, DEST, LEVELS, RES, activeFreezes, darkMode, debandFn, exportDims, silentBits, outputDims, persist, planDirty, recompute, state, stripesOn, targetBitrate, toast } from './base.js';
+import { $, DEST, LEVELS, RES, activeFreezes, darkMode, debandFn, exportDims, joinsFor, silentBits, outputDims, persist, planDirty, recompute, state, stripesOn, targetBitrate, toast } from './base.js';
 import { keepAwake, parkVideo, pause } from './clip.js';
 import { pills, speedLabel } from './controls.js';
 import { cleanedForExport } from './sound.js';
@@ -67,10 +67,11 @@ function renderExportOptions() {
   pills('focusGroup', 'focus', state.exp.focus);
   $('focusHint').innerHTML = FOCUS_HINT[state.exp.focus] + (state.exp.focus !== 'off' ? FOCUS_NOTE : '');
   $('expAudio').disabled = !state.clip.audio;
-  const total = outDuration(state.segments, state.speed, state.freezes, state.clip.times), nfz = activeFreezes().length, quiet = silentBits();
+  const nj = state.joins ? joinCount(state.segments, state.clip.times) : 0, jn = nj ? joinsFor(exportFps(), ...exportDims()) : null;
+  const total = outDuration(state.segments, state.speed, state.freezes, state.clip.times) - (jn ? nj * jn.n / exportFps() : 0), nfz = activeFreezes().length, quiet = silentBits();
   const speeds = new Set(state.segments.map(x => x.speed != null ? x.speed : state.speed));
   const fpsNow = exportFps(), everyFrame = [...speeds].some(sp => sp < 0.999 && conformRate(sp, state.clip.fps) === fpsNow);
-  $('exportSummary').textContent = `${total.toFixed(1)} s · ${fpsNow} fps${everyFrame ? ' (every frame once)' : ''} · ${stripesOn() ? 'flicker stripes removed · ' : ''}${state.analysis && state.stab.on ? `steadied (${LEVELS[state.stab.level].label}${darkMode() ? ', black background' : ''})` : 'not steadied'} · ${state.exp.clean ? 'extra clean · ' : ''}${state.clip.audio && state.exp.audio ? `${state.sound.on ? 'clean sound' : 'sound'}${quiet ? ` (${quiet} silent)` : ''} · ` : 'no sound · '}${state.exp.focus !== 'off' ? `focus ${state.exp.focus === 'full' ? 'sharp from the start' : 'build-up'} · ` : ''}${speeds.size > 1 ? 'mixed speeds' : speedLabel([...speeds][0]) + ' speed'}${state.segments.some(x => x.look) ? ' · per-part looks' : ''}${nfz ? ` · ${nfz} freeze${nfz > 1 ? 's' : ''}` : ''}${testOn() ? ' · speed test settings on' : ''}`;
+  $('exportSummary').textContent = `${total.toFixed(1)} s · ${fpsNow} fps${everyFrame ? ' (every frame once)' : ''} · ${stripesOn() ? 'flicker stripes removed · ' : ''}${state.analysis && state.stab.on ? `steadied (${LEVELS[state.stab.level].label}${darkMode() ? ', black background' : ''})` : 'not steadied'} · ${state.exp.clean ? 'extra clean · ' : ''}${state.clip.audio && state.exp.audio ? `${state.sound.on ? 'clean sound' : 'sound'}${quiet ? ` (${quiet} silent)` : ''} · ` : 'no sound · '}${state.exp.focus !== 'off' ? `focus ${state.exp.focus === 'full' ? 'sharp from the start' : 'build-up'} · ` : ''}${speeds.size > 1 ? 'mixed speeds' : speedLabel([...speeds][0]) + ' speed'}${state.segments.some(x => x.look) ? ' · per-part looks' : ''}${nfz ? ` · ${nfz} freeze${nfz > 1 ? 's' : ''}` : ''}${state.joins ? ` · soft joins${nj ? ` (${nj} dissolve${nj > 1 ? 's' : ''})` : ''}, fade in and out` : ''}${testOn() ? ' · speed test settings on' : ''}`;
   renderTestSettings();
 }
 const HEVC_SIZES = new Set(['source', '1440']);
@@ -168,7 +169,7 @@ async function pickRoute(clip, plan, w, h, signal, say) {
   if (known && (known.route === 'gpu' || known.route === 'canvas')) return { route: known.route, race: known, fresh: false };
   const s0 = plan.segments.find(x => !x.freeze) || plan.segments[0], win = Math.min(1, s0.end - s0.start);   // race on moving frames, not a held one
   if (!(win >= 0.5)) return { route: 'gpu', race: null, fresh: false };   // too short to race: the usual route
-  const racePlan = { ...plan, segments: [{ ...s0, end: s0.start + win }], audio: false, sound: null, focus: null, C: null, denoise: false };
+  const racePlan = { ...plan, segments: [{ ...s0, end: s0.start + win }], audio: false, sound: null, focus: null, C: null, denoise: false, joins: null };
   const fpsOf = async route => {
     const r = await exportClip(clip, { ...racePlan, route }, { signal, onProgress: () => {} });
     if (!r) return null;
@@ -307,7 +308,7 @@ export function initExport() {
         segments: expSegs, speed: state.speed, fps, outW: w, outH: h, maxBitrate: dest.maxBitrate,
         M: state.plan.M, look: t => lookAt(expSegs, baseLook, t), audio: state.exp.audio, sound, interp: state.smoothSlow, denoise: !!state.exp.clean,
         focus, C: focus && state.analysis ? state.analysis.C : null,
-        deband: debandFn(), black: !!(state.analysis && state.stab.on && darkMode()),
+        deband: debandFn(), black: !!(state.analysis && state.stab.on && darkMode()), joins: joinsFor(fps, w, h),
         bitrateMode: test.size === 'variable' ? 'variable' : (dest.bitrateMode || 'constant'),
         codec: await codecFor(k, w, h, fps),
       };

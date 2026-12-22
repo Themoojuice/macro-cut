@@ -3,7 +3,7 @@
 import { decodeRange, WindowReader, hdrMode, activeNow, whenVisible, reclaimed } from './media.js';
 import { decodeAudio } from './soundctl.js';
 import { Downscaler, Renderer, yieldNow } from './gpu.js';
-import { MotionTracker, frameSharpness, frameAt, fillGaps, denseFlow, buildPyramid, globalShift, chainField, grainSigma } from './core.js';
+import { MotionTracker, frameSharpness, frameAt, fillGaps, denseFlow, buildPyramid, globalShift, chainField, grainSigma, frameFraming, FRAMING_N } from './core.js';
 import { FocusBuild } from './focus.js';
 import { BandProbe, fitBands } from './band.js';
 import { Stopwatch } from './stopwatch.js';
@@ -82,7 +82,8 @@ function makeTrackerChannel(w, h, roi, q = 0) {
 }
 
 // Returns { C: Array<[a,b,tx,ty]>, ok: Uint8Array, sharp: Float32Array, inliers: Uint16Array, band (flicker stripes,
-// js/band.js; null if not measured), glow: { cx, cy, g, dark } per frame (glow centre, height units; glow amount; dark share) }
+// js/band.js; null if not measured), glow: { cx, cy, g, dark } per frame (glow centre, height units; glow amount; dark share),
+// frm: FRAMING_N per frame (core.js frameFraming: blown-out share, share of each edge the lit picture touches) }
 export async function analyseClip(clip, { roi = null, onProgress = () => {}, signal } = {}) {
   const [w, h] = analysisSize(clip);
   const ds = new Downscaler(w, h);
@@ -92,6 +93,7 @@ export async function analyseClip(clip, { roi = null, onProgress = () => {}, sig
   const idx = new Map();
   clip.times.forEach((t, i) => idx.set(Math.round(t * 1e6), i));
   const C = new Array(N).fill(null), ok = new Uint8Array(N), sharp = new Float32Array(N), inl = new Uint16Array(N);
+  const frm = new Float32Array(N * FRAMING_N);
   const px = new Uint8Array(w * h), rgba = new Uint8Array(w * h * 4);
   let band = null;
   // small copies are read back without stalling: a few frames in flight between the GPU and the tracker
@@ -113,6 +115,7 @@ export async function analyseClip(clip, { roi = null, onProgress = () => {}, sig
     await ds.waitFence(x.fence);
     ds.collect(x.pb, rgba);
     for (let a = 0, b = 0; b < px.length; a += 4, b++) px[b] = rgba[a];
+    frm.set(frameFraming(rgba, w, h), FRAMING_N * x.i);
     chan.push(x.i, px, onResult); sent++;
     if (sent - done > 6) await waitFor(() => sent - done <= 3);   // keep the worker fed, not flooded
   };
@@ -141,23 +144,27 @@ export async function analyseClip(clip, { roi = null, onProgress = () => {}, sig
   // any frame the decoder never produced: hold previous camera
   for (let i = 0; i < N; i++) if (!C[i]) { C[i] = i ? C[i - 1].slice() : [1, 0, 0, 0]; ok[i] = 0; }
   // camera over blurred / lost frames is interpolated between the good frames either side
-  return { C: fillGaps(C, ok, clip.times), ok, sharp, inliers: inl, w, h, band, glow };
+  return { C: fillGaps(C, ok, clip.times), ok, sharp, inliers: inl, w, h, band, glow, frm };
 }
 
 // Output timeline: which source frame feeds each output tick.
 // ticks: [frameIndex, tsUs, u]; u > 0 means "u of the way from frameIndex to the next frame" (in-between frame).
 // opts.interp: create in-between frames for parts slowed below the source frame rate.
+// opts.joins { n, fadeIn, fadeOut } (soft joins, frames): see applyJoins. Without it, mix and overlaps are null.
 export function buildTimeline(clip, segments, speed, fps, opts = {}) {
-  const ticks = [], T = clip.times;
+  const ticks = [], T = clip.times, ranges = [];
   let outT = 0, j = 0, interpCount = 0;
   for (const seg of segments) {
+    ranges.push(ticks.length);
     const sp = seg.speed != null ? seg.speed : speed;
     const len = (seg.end - seg.start) / sp;
     let first = frameAt(T, seg.start); if (T[first] < seg.start - 1e-4 && first < T.length - 1) first++;
     let lastF = frameAt(T, seg.end); if (T[lastF] > seg.end + 1e-4 && lastF > 0) lastF--;
     const interp = opts.interp && sp < 0.999 && !seg.freeze;   // a freeze shows its one frame, no in-betweens
     if (seg.conform) {   // every frame once (core.js conformSegments): each real frame in turn, at the output rate
-      for (let fi = first; fi <= lastF; fi++) { ticks.push([fi, Math.round(j * 1e6 / fps), 0]); j++; }
+      // parts are [start, end): a frame exactly at the end belongs to whatever comes next (else a split shows it twice)
+      const lastC = T[lastF] >= seg.end - 1e-4 && lastF > first ? lastF - 1 : lastF;
+      for (let fi = first; fi <= lastC; fi++) { ticks.push([fi, Math.round(j * 1e6 / fps), 0]); j++; }
       outT += len;
       continue;
     }
@@ -183,7 +190,50 @@ export function buildTimeline(clip, segments, speed, fps, opts = {}) {
     }
     outT += len;
   }
-  return { ticks, duration: outT, interpCount };
+  ranges.push(ticks.length);
+  if (!opts.joins || !ticks.length) return { ticks, duration: outT, interpCount, mix: null, overlaps: null };
+  const jn = applyJoins(ticks, ranges, segments, T, fps, opts.joins);
+  return { ticks, duration: Math.max(0, outT - jn.cut / fps), interpCount, mix: jn.mix, overlaps: jn.overlaps };
+}
+
+// Soft joins. Where one part ends and the next starts somewhere else in the clip (a cut, not a split or a freeze), the
+// last n frames of the first part dissolve into the first n of the next: those last n are drawn and kept (no output
+// time of their own: their timestamp becomes negative, -1, -2, …), then mixed under the next part's first n
+// (js/gpu.js keepFinished / mixFinished). Each part keeps at least one frame of its own. The first fadeIn output frames
+// fade up from black and the last fadeOut fade down to it. Changes the ticks' timestamps in place; returns
+// { mix: Map(ts → { keep } | { mix, w } and/or { g }), overlaps: frames each part loses at its end, cut: frames in all }.
+export function applyJoins(ticks, ranges, segments, T, fps, J) {
+  const S = segments.length, x = new Array(ticks.length).fill(null), overlaps = new Array(S).fill(0), head = new Array(S).fill(0);
+  const dt = T.length > 1 ? (T[T.length - 1] - T[0]) / (T.length - 1) : 1 / 30;
+  for (let i = 0; i + 1 < S && J.n > 0; i++) {
+    const a = segments[i], b = segments[i + 1];
+    if (a.freeze || b.freeze || b.start - a.end < 1.5 * dt) continue;
+    const nA = ranges[i + 1] - ranges[i], nB = ranges[i + 2] - ranges[i + 1];
+    const n = Math.min(J.n, nA - head[i] - 1, nB - 1);
+    if (n < 1) continue;
+    for (let q = 0; q < n; q++) {
+      const u = (q + 1) / (n + 1);
+      x[ranges[i + 1] - n + q] = { keep: q };
+      x[ranges[i + 1] + q] = { mix: q, w: u * u * (3 - 2 * u) };
+    }
+    overlaps[i] = n; head[i + 1] = n;
+  }
+  const mix = new Map(), out = [];
+  let j = 0, kept = 0;
+  for (let i = 0; i < ticks.length; i++) {
+    if (x[i] && x[i].keep != null) { ticks[i][1] = -(++kept); mix.set(ticks[i][1], x[i]); continue; }
+    ticks[i][1] = Math.round(j * 1e6 / fps); j++; out.push(i);
+  }
+  const fi = Math.min(J.fadeIn || 0, out.length), fo = Math.min(J.fadeOut || 0, out.length);
+  for (let q = 0; q < out.length; q++) {
+    let g = 1;
+    if (q < fi) g = Math.min(g, ((q + 1) / (fi + 1)) ** 2);
+    if (q >= out.length - fo) g = Math.min(g, ((out.length - q) / (fo + 1)) ** 2);
+    const i = out[q];
+    if (g < 1) x[i] = { ...(x[i] || {}), g };
+    if (x[i]) mix.set(ticks[i][1], x[i]);
+  }
+  return { mix, overlaps, cut: kept };
 }
 
 const AVC = ['avc1.640034', 'avc1.640033', 'avc1.640032', 'avc1.64002A', 'avc1.640028', 'avc1.4D0028', 'avc1.42E028'];
@@ -413,8 +463,12 @@ export async function exportClip(clip, plan, opts = {}) {
 
 async function exportOnce(clip, plan, { onProgress = () => {}, signal } = {}, route = null) {
   const { outW, outH, fps } = plan;
-  const { ticks, duration, interpCount } = buildTimeline(clip, plan.segments, plan.speed, fps, { interp: plan.interp });
+  const { ticks, duration, interpCount, mix, overlaps } = buildTimeline(clip, plan.segments, plan.speed, fps, { interp: plan.interp, joins: plan.joins });
   if (!ticks.length) throw new Error('Nothing to export — all segments are empty.');
+  // frames that reach the video (soft joins: a dissolve's outgoing frames are only kept to mix under the next part)
+  const outCount = mix ? ticks.reduce((n, t) => n + (t[1] >= 0 ? 1 : 0), 0) : ticks.length;
+  // the sound follows the picture: where a part dissolves into the next, its sound stops as the next part begins
+  const soundSegs = overlaps ? plan.segments.map((sg, i) => (overlaps[i] ? { ...sg, end: sg.end - overlaps[i] / fps * (sg.speed != null ? sg.speed : plan.speed) } : sg)) : plan.segments;
   const byFrame = new Map();   // frame index → { whole: [ts], between: [[ts, u]] }
   for (const [fi, ts, u] of ticks) {
     if (!byFrame.has(fi)) byFrame.set(fi, { whole: [], between: [] });
@@ -442,7 +496,7 @@ async function exportOnce(clip, plan, { onProgress = () => {}, signal } = {}, ro
     // cleaned sound, or parts at other speeds (their sound is left out, the rest kept): the sound is encoded afresh
     try {
       const pcm = cleaned ? plan.sound : await decodeAudio(clip, { signal });
-      if (pcm) cleanEnc = await encodeSound(pcm, plan.segments, plan.speed);
+      if (pcm) cleanEnc = await encodeSound(pcm, soundSegs, plan.speed);
     } catch (e) { console.warn('export sound: encoding failed', e); }
     if (cleanEnc && !allNormal) slowSilent = true;
     if (!cleanEnc && cleaned && allNormal) soundNote = 'this phone couldn\'t encode the cleaned sound, so the original sound is used';
@@ -454,7 +508,7 @@ async function exportOnce(clip, plan, { onProgress = () => {}, signal } = {}, ro
   if (withAudio && !cleanEnc) {
     let outT = 0;
     const want = [];
-    for (const seg of plan.segments) {
+    for (const seg of soundSegs) {
       const s0 = seg.start * 1e6, s1 = seg.end * 1e6;
       let lastTs = -1;
       for (const s of A.samples) {
@@ -482,7 +536,7 @@ async function exportOnce(clip, plan, { onProgress = () => {}, signal } = {}, ro
     target: new Mp4Muxer.StreamTarget({ onData: (data, pos) => sink.write(data, pos) }),
     video: { codec: enc.mux, width: outW, height: outH, frameRate: fps },
     audio: withAudio ? (cleanEnc ? { codec: cleanEnc.mux, numberOfChannels: cleanEnc.nch, sampleRate: cleanEnc.sr } : { codec: 'aac', numberOfChannels: A.channels, sampleRate: A.sampleRate }) : undefined,
-    fastStart: { expectedVideoChunks: ticks.length, expectedAudioChunks: audioQ.length },
+    fastStart: { expectedVideoChunks: outCount, expectedAudioChunks: audioQ.length },
     firstTimestampBehavior: 'cross-track-offset',
   });
   sink.freezeHead();
@@ -617,7 +671,7 @@ async function exportOnce(clip, plan, { onProgress = () => {}, signal } = {}, ro
   const tsIndex = new Map();
   clip.times.forEach((t, i) => tsIndex.set(Math.round(t * 1e6), i));
   let last = performance.now(), salvaged = null;
-  const progress = () => (dry ? 0.45 * readCount / Math.max(1, usedFrames.size) : (twoPass ? 0.45 : 0) + (twoPass ? 0.55 : 1) * emitted / ticks.length);
+  const progress = () => (dry ? 0.45 * readCount / Math.max(1, usedFrames.size) : (twoPass ? 0.45 : 0) + (twoPass ? 0.55 : 1) * emitted / outCount);
   // main: called by the main line (its wait is timed as 'page'); callbacks just yield
   const maybeProgress = async (main = false) => {
     if (performance.now() - last > 150) {
@@ -626,7 +680,17 @@ async function exportOnce(clip, plan, { onProgress = () => {}, signal } = {}, ro
     }
   };
   // draw one output frame and encode it (nothing on the first, "dry" pass of focus build-up)
-  const show = async (m, look, opts, ts) => { if (dry) return; const r0 = activeNow(); SW.sync('draw', () => R.render(m, look, plan.black ? { ...opts, black: true } : opts)); T.render += activeNow() - r0; await emit(ts); };
+  // soft joins (mix): a dissolve's outgoing frame is drawn and kept, not encoded; the incoming one is mixed over it
+  const show = async (m, look, opts, ts) => {
+    if (dry) return;
+    const r0 = activeNow(), x = mix && mix.get(ts);
+    SW.sync('draw', () => R.render(m, look, plan.black ? { ...opts, black: true } : opts));
+    if (x) {
+      if (x.keep != null) { SW.sync('draw', () => R.keepFinished(x.keep)); T.render += activeNow() - r0; return; }
+      SW.sync('draw', () => R.mixFinished(x.mix != null ? x.mix : -1, x.w != null ? x.w : 1, x.g != null ? x.g : 1));
+    }
+    T.render += activeNow() - r0; await emit(ts);
+  };
   // focus build-up: add a frame to the canvas. On the dry pass nothing else paces the GPU (no frame is encoded), so
   // keep at most two frames of focus work queued: otherwise decoding races ahead and queues minutes of GPU work.
   const dryFences = [];
@@ -895,7 +959,7 @@ async function exportOnce(clip, plan, { onProgress = () => {}, signal } = {}, ro
     if (!(signal && signal.aborted)) await flushOut();
   } catch (e) {
     // Nearly done and the encoder is fine: keep the video instead of throwing it away; it just ends a moment early.
-    if (!encErr && encoder && encoder.state === 'configured' && emitted >= ticks.length * 0.9 && !(signal && signal.aborted)) {
+    if (!encErr && encoder && encoder.state === 'configured' && emitted >= outCount * 0.9 && !(signal && signal.aborted)) {
       console.warn('salvaging export', e); salvaged = e;
       try { await flushOut(); } catch (e2) { console.warn('salvage flush', e2); }
     } else {
@@ -931,7 +995,7 @@ async function exportOnce(clip, plan, { onProgress = () => {}, signal } = {}, ro
   const timing = { total, ...T, outMode: Y ? 'yuv' : 'canvas', encoderHw: enc.hw, workers: nWorkers, clock };
   console.info('MacroCut timing ' + JSON.stringify({ total: Math.round(clock.total), ms: Object.fromEntries(Object.entries(clock.ms).map(([k, v]) => [k, Math.round(v)])), side: clock.side, outMode: timing.outMode, encoderHw: enc.hw }));
   return { blob, codec: enc.cfg.codec, hardware: enc.hw, bitrate, bitrateMode: enc.bitrateMode, route: Y ? 'gpu' : 'canvas', frames: emitted, hasAudio: withAudio, soundCleaned: !!cleanEnc && cleaned, slowSilent, soundCodec: cleanEnc ? cleanEnc.mux : withAudio ? 'aac' : null, soundNote, duration, interpolated: interpCount, cleaned: !!plan.denoise, focus: focusInfo,
-    shortBy: salvaged ? Math.max(0, (ticks.length - emitted) / fps) : 0,
+    shortBy: salvaged ? Math.max(0, (outCount - emitted) / fps) : 0,
     rebuilt: { decoder: decRebuilt, encoder: encRebuilt },
     timing };
 }
