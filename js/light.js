@@ -1,5 +1,5 @@
-// Light (pure maths, no DOM, no GPU): Auto light (picks the Light sliders from the picture) and Even out brightness
-// (undoes the phone's auto-exposure changing during a clip).
+// Light (pure maths, no DOM, no GPU): Auto light, which picks the Light sliders from the picture. (Even out brightness
+// is js/expo.js.)
 
 import { PRESETS, NEUTRAL, LIMITS, adjFor, applyAdj, wbMatrix } from './look.js';
 
@@ -41,7 +41,7 @@ export const AUTO_KEYS = ['exposure', 'contrast', 'shadows', 'highlights', 'whit
 const UNIT = { exposure: 1.2, contrast: 0.16, shadows: 0.375, highlights: 0.4, whites: 0.5, blacks: 0.425 };
 const REACH = { exposure: [-1.2, 1.2], contrast: [-0.1, 0.45], shadows: [-0.1, 0.65], highlights: [-0.1, 0.7], whites: [-0.5, 0.5], blacks: [-0.5, 0.35] };
 
-// frames: [{ rgb: Uint8Array (RGBA, as filmed), subj: Uint8Array | null (RGBA, red = in focus 0…255), w, h, gain }]
+// frames: [{ rgb: Uint8Array (RGBA, before the look), subj: Uint8Array | null (RGBA, red = in focus 0…255), w, h }]
 // look: a look (preset + tweaks). Returns { adj: { slider: −1…1 }, dark, values, before, after } or null if there's
 // nothing to judge (black frames). Slider positions are relative to the look's preset.
 export function autoLight(frames, look) {
@@ -63,17 +63,17 @@ export function autoLight(frames, look) {
     const dx = (x / f.w - 0.5) * 2, dy = (y / f.h - 0.5) * 2, mid = Math.exp(-1.6 * (dx * dx + dy * dy));
     const foc = f.subj ? f.subj[i] / 255 : 0.5;
     px.push(Math.max(0, wb[0] * r + wb[1] * g + wb[2] * b), Math.max(0, wb[3] * r + wb[4] * g + wb[5] * b), Math.max(0, wb[6] * r + wb[7] * g + wb[8] * b),
-      dark ? 1 : 0.03 + foc * (0.15 + 0.85 * mid), f.gain || 1, Math.max(R, G, B) >= 250 ? 1 : 0);
+      dark ? 1 : 0.03 + foc * (0.15 + 0.85 * mid), Math.max(R, G, B) >= 250 ? 1 : 0);
   }
-  const N = px.length / 6; if (N < 60) return null;
+  const N = px.length / 5; if (N < 60) return null;
   const P = Float64Array.from(px), NB = 256, hs = new Float64Array(NB), hf = new Float64Array(NB), o = [0, 0];
   const pct = (h, tot, q) => { let a = 0; const w = q * tot; for (let i = 0; i < NB; i++) { if (a + h[i] >= w) return (i + (w - a) / (h[i] || 1)) / NB * 1.1; a += h[i]; } return 1.1; };
   const measure = S => {
     hs.fill(0); hf.fill(0); let ws = 0, blown = 0; const g0 = 2 ** S.exposure;
-    for (let j = 0; j < 6 * N; j += 6) {
-      tone(P[j], P[j + 1], P[j + 2], S, g0 * P[j + 4], o);
+    for (let j = 0; j < 5 * N; j += 5) {
+      tone(P[j], P[j + 1], P[j + 2], S, g0, o);
       const b = Math.min(NB - 1, Math.floor(o[0] / 1.1 * NB)); hs[b] += P[j + 3]; hf[b]++; ws += P[j + 3];
-      if (o[1] >= 1.02 && !P[j + 5]) blown++;   // newly blown: not already white as filmed
+      if (o[1] >= 1.02 && !P[j + 4]) blown++;   // newly blown: not already white as filmed
     }
     return { s10: pct(hs, ws, 0.1), s50: pct(hs, ws, 0.5), s90: pct(hs, ws, 0.9), f1: pct(hf, N, 0.01), f50: pct(hf, N, 0.5), f75: pct(hf, N, 0.75), f995: pct(hf, N, 0.995), blown: blown / N };
   };
@@ -108,43 +108,4 @@ export function autoLight(frames, look) {
   const adj = {}, values = {};
   for (const k of keys) { const a = Math.round(adjFor(k, base[k], S[k]) * 100) / 100; adj[k] = Math.abs(a) < 0.015 ? 0 : a; values[k] = applyAdj(k, base[k], adj[k]); }
   return { adj, dark, values, before, after: measure({ ...S, ...values }) };
-}
-
-// ───────────── Even out brightness ─────────────
-// The measurement (js/band.js BandProbe) gives, for every frame, how much brighter it is than the frame before on the
-// same bits of the scene (lined up by the tracker): log of coded brightness, and the share of the picture that could
-// be judged. Added up, that's the phone's exposure over the clip. The correction holds it at the kept parts' usual level.
-const CODED_TO_STOPS = 2.15 / Math.LN2;   // coded (sRGB-like) log brightness → stops of light, for mid tones
-export const EVEN_MAX = 1.3;              // at most this many stops either way
-
-// → Float32Array: exposure of each frame in stops, relative to frame 0. Frames that couldn't be judged hold the level.
-export function exposureTrack(ev, share, minShare = 0.04) {
-  const E = new Float32Array(ev.length); let e = 0;
-  for (let k = 1; k < ev.length; k++) { if (share[k] >= minShare && Number.isFinite(ev[k])) e += ev[k] * CODED_TO_STOPS; E[k] = e; }
-  return E;
-}
-// How much the brightness changes in the kept parts: { range: stops between its 2nd and 98th percentile, jump: the
-// biggest change within half a second, at: when }.
-export function exposureSwing(E, times, kept = null) {
-  const v = []; let jump = 0, at = 0;
-  for (let k = 0, j = 0; k < E.length; k++) {
-    if (kept && !kept[k]) continue;
-    v.push(E[k]);
-    while (times[k] - times[j] > 0.5) j++;
-    if ((!kept || kept[j]) && Math.abs(E[k] - E[j]) > jump) { jump = Math.abs(E[k] - E[j]); at = times[k]; }
-  }
-  v.sort((a, b) => a - b);
-  return v.length ? { range: v[Math.floor(0.98 * (v.length - 1))] - v[Math.floor(0.02 * (v.length - 1))], jump, at } : { range: 0, jump: 0, at: 0 };
-}
-// → Float32Array: stops to add to each frame. Lightly smoothed over time (σ 1.5 frames) so the measurement's own
-// noise can't flicker, limited to ±EVEN_MAX with a soft knee.
-export function evenGains(E, kept = null, strength = 1) {
-  const n = E.length, v = []; for (let k = 0; k < n; k++) if (!kept || kept[k]) v.push(E[k]);
-  v.sort((a, b) => a - b); const ref = v.length ? v[v.length >> 1] : 0, out = new Float32Array(n), w = [1, 0.8, 0.41, 0.135, 0.029];
-  for (let k = 0; k < n; k++) {
-    let s = 0, t = 0;
-    for (let d = -4; d <= 4; d++) { const q = w[Math.abs(d)], j = Math.min(n - 1, Math.max(0, k + d)); s += q * E[j]; t += q; }
-    out[k] = strength * EVEN_MAX * Math.tanh((ref - s / t) / EVEN_MAX);
-  }
-  return out;
 }

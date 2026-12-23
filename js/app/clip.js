@@ -5,7 +5,7 @@ import { Renderer } from '../gpu.js';
 import { defaultLook } from '../look.js';
 import { frameInfo } from '../engine.js';
 import { clipKey, loadProject, dropClipCopies } from '../store.js';
-import { $, LEVELS, LOST_ACCESS, activeFreezes, applyPreviewRate, currentIndex, darkMode, debandAt, draw, fmt, hideToast, lostAccess, markPlanDirty, previewDims, recompute, renderer, requestDraw, setRenderer, state, toast, video, view } from './base.js';
+import { $, EVEN_OFF, LEVELS, LOST_ACCESS, activeFreezes, applyPreviewRate, currentIndex, darkMode, debandAt, draw, fmt, hideToast, lostAccess, markPlanDirty, previewDims, recompute, renderer, requestDraw, setRenderer, shiftAt, state, toast, video, view } from './base.js';
 import { clearHeatmap, drawHeatmap, renderSegments, updatePlayhead } from './timeline.js';
 import { syncControls, updateSpeedInfo } from './controls.js';
 import { player, refreshSound, renderSound, resetSoundFor, syncSound } from './sound.js';
@@ -41,7 +41,7 @@ async function loadFile(file) {
     // it needs. Free the space of any earlier working copy (older versions copied whole clips).
     dropClipCopies().catch(() => {});
     const clip = await openClip(file, msg => toast(msg));
-    state.analysis = null; state.stab.roi = null; state.stab.on = false; state.stab.dark = null; state.deband = { on: null, strength: 1 }; state.even = { on: false, strength: 1 }; state.joins = false;
+    state.analysis = null; state.stab.roi = null; state.stab.on = false; state.stab.dark = null; state.deband = { on: null, strength: 1 }; state.even = { ...EVEN_OFF }; state.joins = false;
     state.segments = [{ start: 0, end: clip.duration }]; state.sel = 0; state.freezes = []; clearUndo();
     state.look = defaultLook();   // every new clip starts at Natural with all sliders at 0
     resetSoundFor(clip);
@@ -204,7 +204,8 @@ function uploadVideo() {
   const [, ph] = renderer.size.length ? renderer.size : previewDims();
   const i = currentIndex(), m = state.plan ? state.plan.M.subarray(4 * i, 4 * i + 4) : [1, 0, 0, 0];
   const scale = Math.hypot(m[0], m[1]) * state.previewInfo.dispH / ph;
-  // flicker stripes come out of the preview too (not in ❖ Original, which shows the clip as filmed)
+  // flicker stripes and uneven brightness come out of the preview too (not in ❖ Original, which shows the clip as filmed)
+  state.evenUp = { i, shift: state.compare ? 0 : shiftAt(i) };   // what this frame was levelled by (base.js draw)
   renderer.upload(video, state.previewInfo, scale > 1.25, state.compare ? null : debandAt(i, state.previewInfo));
 }
 

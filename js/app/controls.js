@@ -3,7 +3,7 @@
 import { buildLookPanel, lookChanged, lookTabShown, syncLookUI } from './lookpanel.js';
 import { clampPan, conformRate } from '../core.js';
 import { analyseClip } from '../engine.js';
-import { $, LEVELS, LOST_ACCESS, activeSeg, anySlow, applyPreviewRate, currentIndex, darkMode, draw, editableLook, effLook, effSpeed, evenSwing, evenUsable, invalidate, lostAccess, outAspect, partMode, persist, progress, recompute, renderScope, requestDraw, srcAspect, state, stripesFound, stripesOn, toast, view } from './base.js';
+import { $, LEVELS, LOST_ACCESS, activeSeg, anySlow, applyPreviewRate, currentIndex, darkMode, draw, editableLook, effLook, effSpeed, evenOn, evenSwing, evenUsable, invalidate, lostAccess, outAspect, partMode, persist, progress, recompute, renderScope, requestDraw, srcAspect, state, stripesFound, stripesOn, toast, view } from './base.js';
 import { keepAwake, parkVideo, updateStabChip, uploadVideo } from './clip.js';
 import { drawHeatmap, drawMotionGraph, renderSegments } from './timeline.js';
 import { renderSound } from './sound.js';
@@ -108,8 +108,8 @@ async function analyse() {
     });
     if (res) {
       state.analysis = res; drawHeatmap(); scheduleSave();
-      const secs = ((performance.now() - t0) / 1000).toFixed(0), sw = evenUsable() && !state.even.on ? evenSwing() : null;
-      const sf = (stripesFound() ? ' Flicker stripes found and removed (Look tab).' : '') + (sw && Math.max(sw.range, sw.jump) >= 0.25 ? ` The brightness changes by ${Math.max(sw.range, sw.jump).toFixed(1)} stops: Even out brightness (Look tab) can fix that.` : '');
+      const secs = ((performance.now() - t0) / 1000).toFixed(0), sw = evenUsable() && !evenOn() ? evenSwing() : null;
+      const sf = (stripesFound() ? ' Flicker stripes found and removed (Look tab).' : '') + (sw && Math.max(sw.range, sw.jump) >= 0.8 ? ` The exposure moves by ${Math.max(sw.range, sw.jump).toFixed(1)} stops: Even out brightness (Look tab) can fix that.` : '');
       toast(state.stab.on ? `✓ Steadied (${secs} s).${sf} Tap ❖ to compare before/after` : `✓ Clip measured (${secs} s).${sf}`, sf ? 5000 : 3500);
     } else if (state.stab.on && !state.analysis) { state.stab.on = false; }
   } catch (e) {

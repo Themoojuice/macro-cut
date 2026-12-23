@@ -24,9 +24,20 @@
 // The correction itself (js/gpu.js FS_DEBAND): out = (c + 1/255)·exp(−s(luma)·h(u, t)) − 1/255 on every channel,
 // applied to each decoded frame before anything else sees it.
 
+import { BINS, EDGES, EV_N, QUANT, frameStep } from './expo.js';
 import { compose, invert, apply } from './core.js';
 
 export const BAND_V = 1;
+// Points of a picture's brightness spread (0…255), from every step-th pixel. qs: shares, 0…1, rising.
+function quantiles(g, qs, step) {
+  const c = new Uint32Array(256), out = new Float32Array(qs.length); let n = 0, acc = 0, v = 0;
+  for (let i = 0; i < g.length; i += step) { c[g[i] | 0]++; n++; }
+  for (let j = 0; j < qs.length; j++) { while (v < 255 && acc + c[v] < qs[j] * n) acc += c[v++]; out[j] = v + (qs[j] * n - acc) / Math.max(1, c[v]); }
+  return out;
+}
+const MOVING = 0.025;                // exposure change between two frames that counts as moving (log; about 2 stops a second). Lower drops too much evidence
+const RIM = 0.6;                     // exposure is judged inside this (squared) radius; 1 = touching the frame's sides
+let LIN = null, ENC = null;          // brightness ↔ light tables for patches()
 const HB = 128, HR = 0.25;          // per-row histograms for the medians: 128 bins over ±0.25 (natural-log ratio)
 const SCALE = 8192, NONE = -32768;  // profiles are kept as Int16: value × 8192, NONE = no data in that row
 const LO = 25, HI = 245;            // pixels used: neither near black nor near blown (0…255)
@@ -59,7 +70,7 @@ export class BandProbe {
   // gray: Uint8Array | Float32Array (0…255), C: the tracker's camera for this frame ([a, b, tx, ty], frame → world,
   // height-normalised units) or null, ok: whether the tracker trusted it.
   // Returns { prof: Int16Array(len) | null, shift: δ (fraction of the sensor's rows) | NaN, glow: [cx, cy, glow, dark],
-  // ev: [log brightness change since the frame before on the same bits of the scene, share of the picture judged] }.
+  // ev: EV_N numbers (js/expo.js: brightness change since the frame before, per brightness range, and overall) }.
   push(gray, C, ok = true) {
     const { w, h } = this, N = w * h;
     // ── glow and darkness (for "steady on a black background"): brightness-weighted centre of the glowing parts ──
@@ -75,7 +86,8 @@ export class BandProbe {
     }
     const glow = sw > 0 ? [((sx / sw + 0.5) - w / 2) / h, ((sy / sw + 0.5) - h / 2) / h, sw / (N * 230), dark / N] : [NaN, NaN, 0, dark / N];
     // ── stripes: row profile of log(now / before), the previous frame lined up on this one ──
-    let prof = null, shift = NaN, ev = [0, 0];
+    let prof = null, shift = NaN, ev = null;
+    const pat = this.patches(gray);
     const prev = this.prev, pc = this.prevC;
     if (prev && pc && C && (ok || this.prevOk)) {
       const rel = compose(invert(pc), C);   // this frame's (normalised) point → where it was in the previous frame
@@ -85,7 +97,7 @@ export class BandProbe {
       const ox = -(w / 2 - 0.5) / h, oy = -(h / 2 - 0.5) / h;   // pixel (0, 0) in normalised units
       const X0 = (a * ox - b * oy) * h + tx, Y0 = (b * ox + a * oy) * h + ty;
       const dXx = a, dYx = b, dXy = -b, dYy = a;   // per pixel step in x and in y
-      ev = this.exposureStep(gray, prev, X0, Y0, a, b);
+      ev = ok && this.prevOk ? this.exposureStep(pat, this.prevPat, X0, Y0, a, b) : this.exposureStep(gray, prev, 0, 0, 1, 0, false);
       const hist = this.hist, cnt = this.cnt, row = this.row, brow = this.brow, lg = this.lg, n = this.n, nb = this.nb, edge = this.edge;
       hist.fill(0); cnt.fill(0);
       const k = HB / (2 * HR);
@@ -125,43 +137,82 @@ export class BandProbe {
         prof[r] = Math.max(-32767, Math.min(32767, Math.round(med * SCALE)));
         if (r < n) good++;
       }
-      if (good < 0.15 * n) prof = null;
+      // While the exposure moves, bright and dark rows change by different amounts, and that can pass for stripes: such a
+      // pair of frames says nothing about them. (On black, the spider moving through the light looks the same: kept.)
+      if (good < 0.15 * n || (dark < 0.5 * N && Math.abs(frameStep(ev)) > MOVING)) prof = null;
       else {
         // how far the picture moved along the sensor's rows (frame centre), as a fraction of them
         const pp = apply(rel, 0, 0), dx = pp[0] * h, dy = pp[1] * h;
         shift = [dy, -dx, -dy, dx][this.q] / n;
       }
     }
+    if (!ev) ev = prev ? this.exposureStep(gray, prev, 0, 0, 1, 0, false) : new Float32Array(EV_N);
+    ev.set(quantiles(gray, QUANT, 2), 2 * BINS);   // the picture's overall brightness: NQ points of its spread
     // keep this frame for the next one (a copy: the caller reuses its buffer)
     if (!this.prev) this.prev = new Float32Array(N);
     for (let i = 0; i < N; i++) this.prev[i] = gray[i];
-    this.prevC = C ? C.slice() : null; this.prevOk = !!ok;
+    this.prevPat = pat; this.prevC = C ? C.slice() : null; this.prevOk = !!ok;
     return { prof, shift, glow, ev };
   }
-  // Brightness change of the whole picture since the frame before (light.js: Even out brightness). Every other pixel;
-  // interquartile mean of log(now / before). Both frames are read half the leftover sub-pixel shift away from their own
-  // pixel grid, in opposite directions, so both are softened equally: reading only the older one between pixels makes
-  // the result creep (measured: 0.14 stops in 25 s of real footage; this way 0.001).
-  exposureStep(cur, prev, X0, Y0, a, b) {
-    const { w, h } = this, B = 256, R = 0.6, k = B / (2 * R), sum = this.evS || (this.evS = new Float64Array(B)), num = this.evN || (this.evN = new Uint32Array(B));
-    sum.fill(0); num.fill(0);
-    let n = 0, tot = 0;
-    const at = (g, X, Y) => { const xi = X | 0, yi = Y | 0, fx = X - xi, fy = Y - yi, j = yi * w + xi; return (g[j] * (1 - fx) + g[j + 1] * fx) * (1 - fy) + (g[j + w] * (1 - fx) + g[j + w + 1] * fx) * fy; };
-    for (let y = 3; y < h - 3; y += 2) for (let x = 3; x < w - 3; x += 2) {
-      tot++;
-      const X = X0 + a * x - b * y, Y = Y0 + b * x + a * y;
-      if (!(X >= 2 && Y >= 2 && X < w - 3 && Y < h - 3)) continue;
-      const hx = (X - Math.floor(X)) / 2, hy = (Y - Math.floor(Y)) / 2, v = at(cur, x - hx, y - hy), p = at(prev, X - hx, Y - hy), m = (v + p) / 2;
-      if (m < LO || m > 235) continue;
-      const i = y * w + x, j = Math.round(Y) * w + Math.round(X);
-      if (Math.abs(cur[i + 1] - cur[i - 1]) + Math.abs(cur[i + w] - cur[i - w]) + Math.abs(prev[j + 1] - prev[j - 1]) + Math.abs(prev[j + w] - prev[j - w]) > 0.16 * m) continue;
-      const d = Math.log((v + 1) / (p + 1)), q = Math.min(B - 1, Math.max(0, Math.floor((d + R) * k)));
-      sum[q] += d; num[q]++; n++;
+  // Average light around each pixel (a square of about 1/22 of the height), as a brightness 0…255. Exposure is judged on
+  // these patches, not on single pixels: coming into focus, or a leg's edge a pixel off, only moves light around
+  // locally, so a patch's average barely notices (pixel by pixel, bark snapping into focus read as 1 stop darker).
+  patches(gray) {
+    const { w, h } = this, R = Math.max(2, Math.round(h / 45)), out = new Float32Array(w * h);
+    const I = this.sat || (this.sat = new Float64Array((w + 1) * (h + 1)));   // running sums of light
+    const lin = LIN || (LIN = Float64Array.from({ length: 256 }, (_, v) => { const c = v / 255; return c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4; }));
+    const enc = ENC || (ENC = Float32Array.from({ length: 4097 }, (_, i) => { const l = (i / 4096) ** 2; return 255 * (l <= 0.0031308 ? 12.92 * l : 1.055 * l ** (1 / 2.4) - 0.055); }));
+    for (let y = 0; y < h; y++) {
+      let r = 0;
+      for (let x = 0; x < w; x++) { r += lin[gray[y * w + x] | 0]; I[(y + 1) * (w + 1) + x + 1] = I[y * (w + 1) + x + 1] + r; }
     }
-    if (n < 50) return [0, 0];
-    const q1 = n / 4, q3 = 3 * n / 4; let acc = 0, s = 0;
-    for (let q = 0; q < B && acc < q3; q++) { const c = num[q]; if (!c) continue; const lo = Math.max(acc, q1), hi = Math.min(acc + c, q3); if (hi > lo) s += (hi - lo) * sum[q] / c; acc += c; }
-    return [s / (q3 - q1), n / tot];
+    for (let y = 0; y < h; y++) {
+      const y0 = Math.max(0, y - R), y1 = Math.min(h, y + R + 1), a = y0 * (w + 1), b = y1 * (w + 1);
+      for (let x = 0; x < w; x++) {
+        const x0 = Math.max(0, x - R), x1 = Math.min(w, x + R + 1), m = (I[b + x1] - I[b + x0] - I[a + x1] + I[a + x0]) / ((x1 - x0) * (y1 - y0));
+        const u = Math.sqrt(m > 0 ? m : 0) * 4096, q = u | 0; out[y * w + x] = q >= 4096 ? 255 : enc[q] + (u - q) * (enc[q + 1] - enc[q]);
+      }
+    }
+    return out;
+  }
+  // Brightness change since the frame before on the same bits of the scene, for each of BINS brightness ranges
+  // (js/expo.js: Even out brightness): interquartile mean of log(now / before) per range, on patches(). Both frames are
+  // read half the leftover sub-pixel shift away from their own pixel grid, in opposite directions, so both are softened
+  // equally and the sum doesn't creep. Returns EV_N numbers: the changes, then the share of the picture behind each.
+  // aligned = false (tracker lost): compares the two frames' brightness distributions instead, at a low weight.
+  exposureStep(cur, prev, X0, Y0, a, b, aligned = true) {
+    const { w, h } = this, H = 96, R = 0.7, k = H / (2 * R), out = new Float32Array(EV_N), cnt = new Uint32Array(BINS);
+    const range = this.evR || (this.evR = Uint8Array.from({ length: 256 }, (_, v) => { let q = 0; while (q < BINS && v >= EDGES[q + 1]) q++; return v < EDGES[0] || q >= BINS ? 255 : q; }));
+    if (!aligned) {
+      const T = Array.from({ length: 24 }, (_, i) => 0.04 * (i + 1)), A = quantiles(cur, T, 3), B = quantiles(prev, T, 3), sd = new Float64Array(BINS);
+      A.forEach((v, i) => { const r = range[Math.min(255, Math.round((v + B[i]) / 2))]; if (r < 255) { sd[r] += Math.log((v + 1) / (B[i] + 1)); cnt[r]++; } });
+      for (let r = 0; r < BINS; r++) if (cnt[r]) { out[r] = sd[r] / cnt[r]; out[BINS + r] = 0.004 * cnt[r]; }
+      return out;
+    }
+    const sum = this.evS || (this.evS = new Float64Array(H * BINS)), num = this.evC || (this.evC = new Uint32Array(H * BINS)), S = Math.max(2, Math.round(h / 90)), M = Math.round(h / 45);
+    sum.fill(0); num.fill(0);
+    let tot = 0;
+    const at = (g, X, Y) => { const xi = X | 0, yi = Y | 0, fx = X - xi, fy = Y - yi, j = yi * w + xi; return (g[j] * (1 - fx) + g[j + 1] * fx) * (1 - fy) + (g[j + w] * (1 - fx) + g[j + w + 1] * fx) * fy; };
+    // patches that would hang over the edge of either frame hold different bits of the scene: left out
+    for (let y = M + 1; y < h - M - 1; y += S) for (let x = M + 1; x < w - M - 1; x += S) {
+      // the middle of the frame, in this frame and in the last: a macro lens darkens the edges, and while the camera
+      // pans, things sliding into that shade look like the exposure dropping (0.1 stops a frame on a reversed lens)
+      const X = X0 + a * x - b * y, Y = Y0 + b * x + a * y, ux = 2 * x / w - 1, uy = 2 * y / h - 1, vx = 2 * X / w - 1, vy = 2 * Y / h - 1;
+      if (ux * ux + uy * uy > RIM || vx * vx + vy * vy > RIM) continue;
+      tot++;
+      if (!(X >= M + 1 && Y >= M + 1 && X < w - M - 2 && Y < h - M - 2)) continue;
+      const hx = (X - Math.floor(X)) / 2, hy = (Y - Math.floor(Y)) / 2, v = at(cur, x - hx, y - hy), p = at(prev, X - hx, Y - hy), r = range[(v + p) / 2 + 0.5 | 0];
+      if (r === 255) continue;
+      const d = Math.log((v + 1) / (p + 1)), q = r * H + Math.min(H - 1, Math.max(0, Math.floor((d + R) * k)));
+      sum[q] += d; num[q]++; cnt[r]++;
+    }
+    for (let r = 0; r < BINS; r++) {
+      const n = cnt[r]; if (n < 12) continue;
+      const q1 = n / 4, q3 = 3 * n / 4, o = r * H; let acc = 0, s = 0;
+      for (let q = 0; q < H && acc < q3; q++) { const c = num[o + q]; if (!c) continue; const lo = Math.max(acc, q1), hi = Math.min(acc + c, q3); if (hi > lo) s += (hi - lo) * sum[o + q] / c; acc += c; }
+      out[r] = s / (q3 - q1); out[BINS + r] = n / tot;
+    }
+    return out;
   }
 }
 

@@ -1,5 +1,5 @@
-// MacroCut: Auto light and Even out brightness (Look tab, Light section). The maths is js/light.js; the brightness
-// measurement is part of the shake measurement (js/band.js exposureStep). Part of the app; the Light section of
+// MacroCut: Auto light and Even out brightness (Look tab, Light section). The maths is js/light.js and js/expo.js; the
+// brightness measurement is part of the shake measurement (js/band.js exposureStep), the levelling itself js/app/base.js. Part of the app; the Light section of
 // js/app/lookpanel.js makes room for the controls (#autoLightRow, #evenBox), js/app.js runs initLightTools().
 import { decodeRange } from '../media.js';
 import { Renderer } from '../gpu.js';
@@ -7,11 +7,10 @@ import { frameInfo } from '../engine.js';
 import { frameAt } from '../core.js';
 import { defaultLook, resolveLook } from '../look.js';
 import { autoLight } from '../light.js';
-import { $, LOST_ACCESS, activeSeg, darkMode, debandAt, effLook, evenAt, evenSwing, evenUsable, fmt, lostAccess, partMode, persist, planDirty, recompute, requestDraw, state, toast } from './base.js';
+import { $, LOST_ACCESS, activeSeg, darkMode, currentIndex, debandAt, effEven, effLook, evenSwing, evenUsable, fmt, lostAccess, partMode, persist, planDirty, recompute, requestDraw, setEffEven, state, toast } from './base.js';
 import { keepAwake, parkVideo, pause } from './clip.js';
 import { analyse, onSync } from './controls.js';
 import { beginEdit, lookChanged, setAdj } from './lookpanel.js';
-import { scheduleSave } from './history.js';
 
 const NAMES = { exposure: 'Exposure', contrast: 'Contrast', shadows: 'Brighten shadows', highlights: 'Calm bright areas', whites: 'Whites', blacks: 'Blacks' };
 const SAMPLES = 7;
@@ -48,7 +47,7 @@ async function readFrames() {
         R.upload(f, info, true, debandAt(i, info)); f.close();
         R.render(m, null, { raw: true, black }); const rgb = read();
         R.render(m, natural, { debugMask: true, black });   // where the picture is in focus
-        frames.push({ rgb, subj: read(), w: W, h: H, gain: 2 ** evenAt(c.times[i]) });
+        frames.push({ rgb, subj: read(), w: W, h: H });
         stop.abort();   // the rest of this group of frames isn't needed
       } });
     }
@@ -77,45 +76,60 @@ async function runAutoLight() {
 }
 
 // ── even out brightness ──
-const stops = v => `${v.toFixed(v < 0.095 ? 2 : 1)} stop${v >= 0.95 && v < 1.05 ? '' : 's'}`;
+const stops = v => (v < 0.095 ? 'under 0.1 stops' : `${v.toFixed(1)} stop${v >= 0.95 && v < 1.05 ? '' : 's'}`);
+const secs = v => `${v < 9.95 ? v.toFixed(1) : Math.round(v)} s`;
 function syncEven() {
   if (!$('evenBox')) return;
-  const a = state.analysis, measured = !!(a && a.ev), usable = evenUsable(), on = state.even.on && usable;
-  $('evenBox').style.display = state.clip ? '' : 'none';
-  $('evenOn').checked = on || (state.even.on && !!state.analysing); $('evenOn').disabled = measured && !usable;
-  $('evenStrRow').style.display = on ? '' : 'none';
-  $('evenStr').value = state.even.strength; $('v-evenStr').textContent = `${Math.round(state.even.strength * 100)}%`;
+  const a = state.analysis, measured = !!(a && a.ev), usable = evenUsable(), E = effEven(), on = E.on && usable, part = partMode();
+  $('evenBox').style.display = state.clip ? '' : 'none'; if (!state.clip) return;
+  $('evenOn').checked = on || (E.on && !!state.analysing); $('evenOn').disabled = measured && !usable;
+  $('evenWhere').textContent = part ? `part ${activeSeg() + 1}` : 'whole clip';
+  $('evenStrRow').style.display = on ? '' : 'none'; $('evenMatchRow').style.display = on ? '' : 'none';
+  $('evenStr').value = E.strength; $('v-evenStr').textContent = `${Math.round(E.strength * 100)}%`;
+  $('btnEvenUsual').style.display = E.at != null ? '' : 'none';
   let msg;
   if (state.analysing) msg = 'Measuring the clip…';
-  else if (!measured) msg = 'For clips that suddenly get brighter or darker because the phone changed its exposure. Switching it on measures the clip first (about as long as it plays).';
-  else if (!usable) msg = 'Not for this clip: on a black background the brightness changes as the spider moves through the light, and that can\'t be told apart from the phone\'s exposure.';
+  else if (!measured) msg = 'For clips where the exposure goes up and down, because you or the phone changed it while filming. Switching it on measures the clip first (about as long as it plays).';
+  else if (!usable) msg = 'Not for this clip: on a black background the brightness changes as the spider moves through the light, and that can\'t be told apart from the exposure.';
   else {
-    const s = evenSwing(), big = s.range >= 0.12 || s.jump >= 0.12;
-    msg = big ? `${on ? '✓ Evened out' : 'Found'}: brightness changes by ${stops(Math.max(s.range, s.jump))}${s.jump >= 0.12 ? `, the quickest at ${fmt(s.at)}` : ', slowly'}.${on ? ' ❖ shows it as filmed.' : ''}`
-      : `Brightness is already steady in this clip (changes by ${stops(s.range)}).`;
+    const s = evenSwing(), most = Math.max(s.range, s.jump), here = part ? 'this part' : 'this clip';
+    msg = most < 0.4 ? `The exposure is already steady in ${here} (moves by ${stops(most)}).`
+      : `${on ? '✓ Evened out' : 'Found'}: the exposure moves by ${stops(most)} in ${here}${s.jump >= 0.4 ? `, quickest at ${fmt(s.at)}` : ', slowly'}.`;
+    if (on) msg += ` Held at ${E.at != null ? `the level of ${fmt(E.at)}` : 'its usual level'}. ❖ shows it as filmed.`;
+    if (on && s.blown > 0.3) msg += ` For ${secs(s.blown)} a good part of the picture was filmed pure white: that detail is gone, so it stays pale.`;
+    if (state.segments.length === 1 && most >= 0.4) msg += ' Only want a section? ✂️ Split either side of it (Trim tab), then come back with the playhead inside it.';
   }
   $('evenInfo').textContent = msg;
 }
+function evenChanged() { persist(); syncEven(); requestDraw(); }
 async function setEven(on) {
-  state.even.on = on; persist(); syncEven();
+  setEffEven({ on }); evenChanged();
   if (on && !(state.analysis && state.analysis.ev)) {
     if (state.analysing) while (state.analysing) await new Promise(r => setTimeout(r, 200)); else { toast('Measuring the clip\'s brightness…', 2500); await analyse(); }
-    if (!(state.analysis && state.analysis.ev)) state.even.on = false;
+    if (!(state.analysis && state.analysis.ev)) evenAllOff();
   }
-  if (state.even.on && !evenUsable()) { state.even.on = false; toast('Even out brightness can\'t be used on a black background', 3500); }
-  scheduleSave(); syncEven(); requestDraw();
+  if (on && state.analysis && state.analysis.ev && !evenUsable()) { evenAllOff(); toast('Even out brightness can\'t be used on a black background', 3500); }
+  evenChanged();
 }
+// (the playhead may have moved to another part while it measured)
+function evenAllOff() { state.even = { ...state.even, on: false }; for (const s of state.segments) delete s.even; }
 
 export function initLightTools() {
   $('autoLightRow').innerHTML = '<button class="btn-primary" id="btnAutoLight" type="button">✨ Auto light</button>';
   $('autoLightRow').append($('btnLookReset'));   // shows once something's changed
-  $('evenBox').innerHTML = `<label class="toggle"><input type="checkbox" id="evenOn" /> Even out brightness <span class="whole">whole clip</span></label>
+  $('evenBox').innerHTML = `<label class="toggle"><input type="checkbox" id="evenOn" /> Even out brightness <span class="whole" id="evenWhere">whole clip</span></label>
     <div class="control-row" id="evenStrRow"><div class="control-label">Strength <b id="v-evenStr"></b></div><input type="range" id="evenStr" min="0" max="1" step="0.05" value="1" aria-label="Even out brightness strength" /></div>
+    <div class="pill-group" id="evenMatchRow"><button class="pill-btn" id="btnEvenMatch" type="button">🎯 Match this moment</button><button class="pill-btn" id="btnEvenUsual" type="button">Usual level</button></div>
     <div class="hint" id="evenInfo"></div>`;
   $('btnAutoLight').onclick = runAutoLight;
   $('evenOn').onchange = e => { setEven(e.target.checked); };
-  $('evenStr').addEventListener('input', e => { state.even.strength = parseFloat(e.target.value); $('v-evenStr').textContent = `${Math.round(state.even.strength * 100)}%`; persist(); requestDraw(); });
-  $('evenStr').addEventListener('dblclick', () => { state.even.strength = 1; persist(); syncEven(); requestDraw(); });
+  $('evenStr').addEventListener('input', e => { setEffEven({ strength: parseFloat(e.target.value) }); evenChanged(); });
+  $('evenStr').addEventListener('dblclick', () => { setEffEven({ strength: 1 }); evenChanged(); });
+  $('btnEvenMatch').onclick = () => {
+    const at = state.clip.times[currentIndex()]; setEffEven({ at }); evenChanged();
+    toast(`🎯 ${partMode() ? 'This part' : 'The clip'} now matches the brightness at ${fmt(at)}`, 2500);
+  };
+  $('btnEvenUsual').onclick = () => { setEffEven({ at: null }); evenChanged(); };
   onSync(syncEven);
   syncEven();
 }

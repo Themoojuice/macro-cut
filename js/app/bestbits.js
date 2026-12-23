@@ -41,11 +41,11 @@ async function makeBestBits() {
     syncBestBits(); toast(lastInfo, 5000); return;
   }
   clearUndo();
-  // a part's own look or speed carries over to the moments picked from it
+  // a part's own look, speed or evening out carries over to the moments picked from it
   const old = state.segments;
   state.segments = r.segments.map(s => {
     const o = old.find(x => s.start >= x.start - 1e-4 && s.start < x.end - 1e-4), p = { start: s.start, end: s.end };
-    if (o && o.look) p.look = o.look; if (o && o.speed != null) p.speed = o.speed;
+    if (o && o.look) p.look = o.look; if (o && o.speed != null) p.speed = o.speed; if (o && o.even) p.even = o.even;
     return p;
   });
   state.sel = 0;

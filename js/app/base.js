@@ -4,12 +4,13 @@ import { Renderer } from '../gpu.js';
 import { defaultLook, cloneLook, resolveLook } from '../look.js';
 import { computeStabilisation, frameAt, glowCameras, lookAt, speedAt, segmentAt } from '../core.js';
 import { debander, darkBackground } from '../band.js';
-import { evenGains, exposureSwing, exposureTrack } from '../light.js';
+import { blownSecs, exposureSwing, fitExposure, fromHdr, shiftTable, usualLevel } from '../expo.js';
 import { SOUND_DEFAULTS } from '../sound.js';
-import { layoutSplit, updateStabChip } from './clip.js';
+import { layoutSplit, updateStabChip, uploadVideo } from './clip.js';
 import { drawMotionGraph, renderSegments } from './timeline.js';
 import { speedSync, syncLookUI, updateSpeedInfo, updateStabStatus } from './controls.js';
 import { scheduleSave } from './history.js';
+import { syncEven } from './lighttools.js';
 
 const $ = id => document.getElementById(id);
 // The phone sometimes takes back read access to a picked clip: say how to get it back.
@@ -18,12 +19,14 @@ const lostAccess = e => !!e && (/NotReadable|NotFound/.test(e.name || '') || /co
 let video, view;   // set in initBase()
 
 // ───────────── state ─────────────
+// at: the moment (clip time) whose brightness the rest is matched to; null = the usual level of the parts it covers
+const EVEN_OFF = { on: false, strength: 1, at: null };
 const state = {
   clip: null, segments: [], sel: 0, freezes: [],   // freezes: [{ t: a frame's time, secs }]
   analysis: null, analysing: null,
   stab: { on: false, level: 'medium', maxCrop: 0.22, rotation: true, zoom: true, roiMode: 'all', roi: null, dark: null },
   deband: { on: null, strength: 1 },   // flicker stripes: on null = automatic (on when the measurement finds them)
-  even: { on: false, strength: 1 },   // even out brightness: undo the phone's exposure changing mid-clip (js/light.js)
+  even: { ...EVEN_OFF },   // even out brightness (js/expo.js); a part can have its own (segments[k].even), like its own look
   joins: false,   // soft joins (best bits): parts dissolve into each other, fade in and out, in the saved video
   frame: { aspect: 'native', rot: 0, quarter: 0, zoom: 1, panX: 0, panY: 0 },
   look: defaultLook(),
@@ -102,42 +105,70 @@ function keptMask() {
 function stripesFound() { const b = state.analysis && state.analysis.band; return !!(b && b.found); }
 function stripesOn() { return stripesFound() && (state.deband.on == null ? true : !!state.deband.on); }
 let dbCache = { key: null, fn: null };
-// (time, frame info) → the GPU's correction for that frame, or null when stripes aren't being removed
-function debandFn() {
+function stripesFn() {
   if (!stripesOn()) return null;
   const b = state.analysis.band, key = b.t0 + '/' + b.F + '/' + state.deband.strength;
   if (dbCache.key !== key || dbCache.band !== b) dbCache = { key, band: b, fn: debander(b, state.deband.strength) };
   return dbCache.fn;
 }
-function debandAt(i, info) { const f = debandFn(); return f && state.clip ? f(state.clip.times[i], info) : null; }
-// ── even out brightness (js/light.js): the phone's exposure over the clip, from the shake measurement. Not for clips on
-// a black background: there the subject moving through the light looks the same as the exposure changing. ──
-function evenUsable() { return !!(state.analysis && state.analysis.ev) && !darkFound(); }
-let evCache = { a: null };
-function evenData() {
-  const a = state.analysis; if (!evenUsable()) return null;
-  const key = state.segments.map(s => `${s.start.toFixed(4)}-${s.end.toFixed(4)}`).join() + '/' + state.even.strength;
-  if (evCache.a !== a) {
-    const n = state.clip.times.length, ev = new Float32Array(n), share = new Float32Array(n);
-    for (let k = 0; k < n; k++) { ev[k] = a.ev[2 * k]; share[k] = a.ev[2 * k + 1]; }
-    evCache = { a, E: exposureTrack(ev, share), key: null };
-  }
-  if (evCache.key !== key) { const kept = keptMask(); Object.assign(evCache, { key, gains: evenGains(evCache.E, kept, state.even.strength), swing: exposureSwing(evCache.E, state.clip.times, kept) }); }
-  return evCache;
-}
-const evenSwing = () => { const d = evenData(); return d ? d.swing : null; };
-// time → stops to add, or null when it's off (the export takes this once; the preview asks per frame)
-function evenFn() {
-  const d = state.even.on ? evenData() : null; if (!d) return null;
-  const T = state.clip.times, g = d.gains;
-  return t => {
-    let i = frameAt(T, t); if (T[i] > t && i > 0) i--;
-    const j = Math.min(T.length - 1, i + 1), u = j > i ? Math.min(1, Math.max(0, (t - T[i]) / (T[j] - T[i]))) : 0;
-    return g[i] + u * (g[j] - g[i]);
+// What's put right in every frame as it goes onto the GPU, before anything else sees it: flicker stripes, then uneven
+// brightness. (time, frame info) → the GPU's settings for that frame, or null when there's nothing to do.
+const NO_STRIPES = { q: 0, F: 0, ph: 0, c: new Float32Array(6), M: 0, tone: new Float32Array(16), k: 0 };
+function debandFn() {
+  const stripes = stripesFn(), ev = evenShift();
+  if (!ev) return stripes;
+  const T = state.clip.times, { F, shift, on } = ev;
+  return (t, info) => {
+    const u = stripes ? stripes(t, info) : null, k = frameAt(T, t);
+    // an HDR signal the browser didn't convert is converted first, in every frame, so they're all the same kind
+    if (!on[k] && !info.hdr) return u;
+    return { ...(u || NO_STRIPES), lut: on[k] ? shiftTable(F, shift[k]) : null, hdr: info.hdr, w: info.texW, h: info.texH };
   };
 }
-function evenAt(t) { const f = evenFn(); return f ? f(t) : 0; }
-const withStops = (L, e) => e ? { ...L, exposure: L.exposure + e } : L;
+function debandAt(i, info) { const f = debandFn(); return f && state.clip ? f(state.clip.times[i], info) : null; }
+
+// ── even out brightness (js/expo.js): the exposure over the clip, from the shake measurement, held level. Not for clips
+// on a black background: there the subject moving through the light looks the same as the exposure changing. ──
+function evenUsable() { return !!(state.analysis && state.analysis.ev) && !darkFound(); }
+const evenOf = sg => (sg && sg.even) || state.even;   // a part's own setting, or the whole clip's
+function effEven() { return partMode() ? evenOf(state.segments[activeSeg()]) : state.even; }
+function setEffEven(change) {
+  const E = { ...effEven(), ...change };
+  if (partMode()) { state.segments[activeSeg()].even = E; renderSegments(); } else state.even = E;
+}
+function evenOn() { return evenUsable() && state.segments.some(s => evenOf(s).on); }
+const fits = new WeakMap();   // analysis → its exposure (worked out once)
+function exposureFit() {
+  const a = state.analysis; if (!evenUsable()) return null;
+  if (!fits.has(a)) { const f = fitExposure(a.ev); f.F = fromHdr(f.F, a.evHdr); fits.set(a, f); }
+  return fits.get(a);
+}
+const framesIn = segs => Uint8Array.from(state.clip.times, t => (segs.some(s => t >= s.start - 1e-4 && t <= s.end + 1e-4) ? 1 : 0));
+// { F, on, shift } per frame: whether it's levelled, and how far it moves along the response curve; null when it's off
+let evCache = { fit: null, key: null };
+function evenShift() {
+  if (!evenOn()) return null;
+  const fit = exposureFit(), key = JSON.stringify([state.even, state.segments.map(s => [s.start, s.end, s.even])]);
+  if (evCache.fit === fit && evCache.key === key) return evCache.out;
+  const T = state.clip.times, segs = state.segments, on = new Uint8Array(T.length), shift = new Float32Array(T.length);
+  const level = (cfg, own) => (cfg.at != null ? fit.E[frameAt(T, cfg.at)] : usualLevel(fit.E, framesIn(own)));
+  const shared = segs.filter(s => !s.even), whole = level(state.even, shared.length ? shared : segs), lv = segs.map(s => (s.even ? level(s.even, [s]) : whole));
+  for (let i = 0; i < T.length; i++) {
+    const k = segmentAt(segs, T[i]), cfg = evenOf(segs[k]);   // outside the kept parts: the whole clip's setting
+    if (cfg.on) { on[i] = 1; shift[i] = cfg.strength * ((k >= 0 ? lv[k] : whole) - fit.E[i]); }
+  }
+  evCache = { fit, key, out: { F: fit.F, on, shift } };
+  return evCache.out;
+}
+const shiftAt = i => { const e = evenShift(); return e && e.on[i] ? e.shift[i] : 0; };
+// What the Even out brightness box says about the part being edited, or the kept parts: exposureSwing + blown (seconds)
+let swCache = { fit: null, key: null };
+function evenSwing() {
+  const fit = exposureFit(); if (!fit) return null;
+  const segs = partMode() ? [state.segments[activeSeg()]] : state.segments, key = segs.map(s => `${s.start}-${s.end}`).join();
+  if (swCache.fit !== fit || swCache.key !== key) { const m = framesIn(segs), T = state.clip.times; swCache = { fit, key, out: { ...exposureSwing(fit.E, T, m), blown: blownSecs(state.analysis.ev, T, m) } }; }
+  return swCache.out;
+}
 // ── black background (UV / night clips): steady by following the glow, onto black, without zooming in ──
 function darkFound() { return !!(state.analysis && state.analysis.glow && darkBackground(state.analysis.glow)); }
 function darkMode() { return !!(state.analysis && state.analysis.glow && state.analysis.glow.cx) && (state.stab.dark == null ? darkFound() : !!state.stab.dark); }
@@ -198,7 +229,7 @@ function activeSeg() { const k = segmentAt(state.segments, state.mediaTime); ret
 function resolvedLookAt(segs, base, t) {
   return lookAt(segs.map(x => x.look ? { start: x.start, end: x.end, look: resolveLook(x.look) } : x), resolveLook(base), t);
 }
-function lookAtTime(t) { return withStops(resolvedLookAt(state.segments, state.look, t), evenAt(t)); }
+function lookAtTime(t) { return resolvedLookAt(state.segments, state.look, t); }
 function effLook() { if (!partMode()) return state.look; const sg = state.segments[activeSeg()]; return (sg && sg.look) || state.look; }
 function editableLook() {
   if (!partMode()) return state.look;
@@ -224,16 +255,16 @@ function freezeHere() {
 // What's silent in the export: slowed / sped-up parts and freezes (for the notes that say so).
 function silentBits() { return [anySlow() && 'slowed parts', activeFreezes().length && 'freezes'].filter(Boolean).join(' and '); }
 function anySlow() { return state.segments.some(sg => Math.abs((sg.speed != null ? sg.speed : state.speed) - 1) > 1e-6); }
-function syncPartControls() { syncLookUI(); speedSync(); renderScope(); updateSpeedInfo(); }
+function syncPartControls() { syncLookUI(); syncEven(); speedSync(); renderScope(); updateSpeedInfo(); }
 function renderScope() {
   const multi = state.segments.length > 1, k = activeSeg(), sg = state.segments[k];
   document.querySelectorAll('[data-scope-bar]').forEach(bar => {
     bar.classList.toggle('show', multi);
     bar.querySelectorAll('.pill-btn').forEach(b => b.classList.toggle('active', b.dataset.scope === state.scope));
-    const isLook = !!bar.closest('#tab-look'), own = sg && (isLook ? sg.look : sg.speed != null);
+    const isLook = !!bar.closest('#tab-look'), own = sg && (isLook ? sg.look || sg.even : sg.speed != null);
     bar.querySelector('.scope-hint').textContent = state.scope === 'part'
       ? `Editing part ${k + 1} of ${state.segments.length}: the one under the playhead. Move the playhead to edit another part.`
-      : `Editing the whole clip.${state.segments.some(x => isLook ? x.look : x.speed != null) ? ' Parts you changed separately keep their own settings.' : ''}`;
+      : `Editing the whole clip.${state.segments.some(x => isLook ? x.look || x.even : x.speed != null) ? ' Parts you changed separately keep their own settings.' : ''}`;
     bar.querySelector('.scope-reset').style.display = state.scope === 'part' && own ? '' : 'none';
   });
 }
@@ -250,6 +281,9 @@ function draw() {
   if (!state.clip || !renderer || !renderer.srcInfo || (!state.plan && !planDirty)) return;
   state.draws = (state.draws || 0) + 1;
   if (planDirty) recompute();
+  // the frame on the GPU was levelled for settings that have changed since (a trim, another part's switch): put it up again
+  const up = state.evenUp, i = currentIndex();
+  if (up && up.i === i && Math.abs(up.shift - (state.compare ? 0 : shiftAt(i))) > 0.004) uploadVideo();
   const [, eh] = exportDims();
   renderer.render(currentM(), lookAtTime(state.mediaTime), { raw: state.compare, pxScale: renderer.size[1] / eh, split: state.compare ? null : state.split, black: !state.compare && darkMode() && state.stab.on });
   if (state.split != null) layoutSplit();
@@ -276,10 +310,10 @@ export function initBase() {
     bar.querySelectorAll('.pill-btn').forEach(b => b.onclick = () => { state.scope = b.dataset.scope; syncPartControls(); });
     bar.querySelector('.scope-reset').onclick = () => {
       const sg = state.segments[activeSeg()];
-      if (bar.closest('#tab-look')) delete sg.look; else delete sg.speed;
+      if (bar.closest('#tab-look')) { delete sg.look; delete sg.even; } else delete sg.speed;
       renderSegments(); syncPartControls(); requestDraw(); applyPreviewRate();
     };
   });
 }
 
-export { $, DEST, JOIN_SECS, darkFound, joinsFor, darkMode, debandAt, debandFn, evenAt, evenFn, evenSwing, evenUsable, glowC, withStops, onDrawn, stripesFound, stripesOn, LEVELS, LOST_ACCESS, RES, STORE, activeFreezes, activeSeg, anySlow, freezeHere, silentBits, applyPreviewRate, currentIndex, currentM, draw, editableLook, effLook, effSpeed, exportDims, fmt, hideToast, invalidate, keptMask, lookAtTime, lostAccess, markPlanDirty, outAspect, outputDims, partMode, persist, planDirty, prefsJSON, previewDims, progress, recompute, renderScope, renderer, requestDraw, setEditableLook, setRenderer, srcAspect, state, syncPartControls, targetBitrate, toast, video, view };
+export { $, DEST, JOIN_SECS, darkFound, joinsFor, darkMode, debandAt, debandFn, EVEN_OFF, effEven, evenOn, evenSwing, evenUsable, glowC, onDrawn, setEffEven, shiftAt, stripesFound, stripesOn, LEVELS, LOST_ACCESS, RES, STORE, activeFreezes, activeSeg, anySlow, freezeHere, silentBits, applyPreviewRate, currentIndex, currentM, draw, editableLook, effLook, effSpeed, exportDims, fmt, hideToast, invalidate, keptMask, lookAtTime, lostAccess, markPlanDirty, outAspect, outputDims, partMode, persist, planDirty, prefsJSON, previewDims, progress, recompute, renderScope, renderer, requestDraw, setEditableLook, setRenderer, srcAspect, state, syncPartControls, targetBitrate, toast, video, view };

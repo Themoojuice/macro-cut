@@ -6,6 +6,7 @@ import { Downscaler, Renderer, yieldNow } from './gpu.js';
 import { MotionTracker, frameSharpness, frameAt, fillGaps, denseFlow, buildPyramid, globalShift, chainField, grainSigma, frameFraming, FRAMING_N } from './core.js';
 import { FocusBuild } from './focus.js';
 import { BandProbe, fitBands } from './band.js';
+import { EV_N } from './expo.js';
 import { Stopwatch } from './stopwatch.js';
 
 export function frameInfo(clip, f) {
@@ -17,6 +18,9 @@ export function frameInfo(clip, f) {
     hdr: hdrMode(clip, f.colorSpace),
   };
 }
+
+// The correction for one frame (js/app/base.js debandFn), noting in its info when that converts the HDR signal.
+function fixFor(deband, t, info) { const d = deband ? deband(t, info) : null; if (d && d.hdr) info.hdr = 0; return d; }
 
 const tick = () => new Promise(r => setTimeout(r, 0));
 
@@ -84,7 +88,8 @@ function makeTrackerChannel(w, h, roi, q = 0) {
 // Returns { C: Array<[a,b,tx,ty]>, ok: Uint8Array, sharp: Float32Array, inliers: Uint16Array, band (flicker stripes,
 // js/band.js; null if not measured), glow: { cx, cy, g, dark } per frame (glow centre, height units; glow amount; dark share),
 // frm: FRAMING_N per frame (core.js frameFraming: blown-out share, share of each edge the lit picture touches),
-// ev: 2 per frame (log brightness change since the frame before, share of the picture judged; js/light.js) }
+// ev: EV_N per frame (js/expo.js: how the brightness moved since the frame before, and the picture's brightness spread),
+// evHdr: whether that was on an unconverted HDR signal (frameInfo().hdr) }
 export async function analyseClip(clip, { roi = null, onProgress = () => {}, signal } = {}) {
   const [w, h] = analysisSize(clip);
   const ds = new Downscaler(w, h);
@@ -94,9 +99,9 @@ export async function analyseClip(clip, { roi = null, onProgress = () => {}, sig
   const idx = new Map();
   clip.times.forEach((t, i) => idx.set(Math.round(t * 1e6), i));
   const C = new Array(N).fill(null), ok = new Uint8Array(N), sharp = new Float32Array(N), inl = new Uint16Array(N);
-  const frm = new Float32Array(N * FRAMING_N), ev = new Float32Array(2 * N);
+  const frm = new Float32Array(N * FRAMING_N), ev = new Float32Array(EV_N * N);
   const px = new Uint8Array(w * h), rgba = new Uint8Array(w * h * 4);
-  let band = null;
+  let band = null, evHdr = 0;
   // small copies are read back without stalling: a few frames in flight between the GPU and the tracker
   const FLY = 3, ring = [], flying = [];
   for (let k = 0; k < FLY; k++) ring.push(ds.makePackBuffer(w * h * 4));
@@ -104,7 +109,7 @@ export async function analyseClip(clip, { roi = null, onProgress = () => {}, sig
   const onResult = r => {
     if (r) {
       C[r.i] = r.C; ok[r.i] = r.ok ? 1 : 0; inl[r.i] = r.inliers; sharp[r.i] = r.sharp; done++;
-      if (r.ev) { ev[2 * r.i] = r.ev[0]; ev[2 * r.i + 1] = r.ev[1]; }
+      if (r.ev) ev.set(r.ev, EV_N * r.i);
       if (r.glow) { glow.cx[r.i] = r.glow[0]; glow.cy[r.i] = r.glow[1]; glow.g[r.i] = r.glow[2]; glow.dark[r.i] = r.glow[3]; }
     }
     if (wake) { const f = wake; wake = null; f(); }
@@ -129,7 +134,8 @@ export async function analyseClip(clip, { roi = null, onProgress = () => {}, sig
         if (i === undefined) { f.close(); return; }
         if (flying.length >= FLY) await sendOldest();
         const pb = ring[slot]; slot = (slot + 1) % FLY;
-        flying.push({ i, pb, fence: ds.grabAsync(f, frameInfo(clip, f), pb) });
+        const info = frameInfo(clip, f); evHdr = info.hdr;
+        flying.push({ i, pb, fence: ds.grabAsync(f, info, pb) });
         f.close();
         while (flying.length && ds.fenceDone(flying[0].fence)) await sendOldest();
         if (performance.now() - last > 120) { last = performance.now(); onProgress(done / N); if (chan.inline) await tick(); }
@@ -146,7 +152,7 @@ export async function analyseClip(clip, { roi = null, onProgress = () => {}, sig
   // any frame the decoder never produced: hold previous camera
   for (let i = 0; i < N; i++) if (!C[i]) { C[i] = i ? C[i - 1].slice() : [1, 0, 0, 0]; ok[i] = 0; }
   // camera over blurred / lost frames is interpolated between the good frames either side
-  return { C: fillGaps(C, ok, clip.times), ok, sharp, inliers: inl, w, h, band, glow, frm, ev };
+  return { C: fillGaps(C, ok, clip.times), ok, sharp, inliers: inl, w, h, band, glow, frm, ev, evHdr };
 }
 
 // Output timeline: which source frame feeds each output tick.
@@ -703,8 +709,9 @@ async function exportOnce(clip, plan, { onProgress = () => {}, signal } = {}, ro
   };
   const focusGrain = f => { if (fb && !fb.grainSet) { try { fb.setGrain(SW.sync('grain', () => grainOfFrame(f))); } catch (e) { fb.grainSet = true; } } };
   const Mi = i => plan.M.subarray(4 * i, 4 * i + 4);
-  // flicker stripes: each decoded frame is corrected as it goes onto the GPU (plan.deband: js/band.js debander)
-  const db = (k, info) => (plan.deband ? plan.deband(clip.times[k], info) : null);
+  // flicker stripes and uneven brightness: each decoded frame is corrected as it goes onto the GPU (plan.deband: js/app/base.js debandFn)
+  // (on the way an HDR signal may be converted: the frame's info then says so, for whoever draws it)
+  const db = (k, info) => fixFor(plan.deband, clip.times[k], info);
   const lerpM = (a, b, u) => [a[0] + u * (b[0] - a[0]), a[1] + u * (b[1] - a[1]), a[2] + u * (b[2] - a[2]), a[3] + u * (b[3] - a[3])];
   // In-between frames and Extra clean need a small greyscale copy of each frame to measure motion.
   const [aw, ah] = analysisSize(clip);
@@ -1043,7 +1050,7 @@ export async function stackStill(clip, c, opts) {
       if (keep.has(i)) {
         ds.grabBytes(f, frameInfo(clip, f), gb);
         pyr.set(i, buildPyramid(Float32Array.from(gb), aw, ah, 4));
-        if (i === c) { cGray = gb.slice(); R.uploadTex(centreTex, f, opts.deband ? opts.deband(T[i], frameInfo(clip, f)) : null); R.mipTex(centreTex); try { sigma = grainOfFrame(f); } catch (e) { /* keep default */ } }
+        if (i === c) { cGray = gb.slice(); R.uploadTex(centreTex, f, fixFor(opts.deband, T[i], frameInfo(clip, f))); R.mipTex(centreTex); try { sigma = grainOfFrame(f); } catch (e) { /* keep default */ } }
       }
       f.close();
     } });
@@ -1094,7 +1101,7 @@ export async function stackStill(clip, c, opts) {
         if (!flows.has(i)) { f.close(); return; }
         info = frameInfo(clip, f);
         if (!started) { R.stackBegin(info.texW, info.texH); started = true; }
-        R.uploadTex(frameTex, f, opts.deband ? opts.deband(T[i], info) : null); f.close(); R.mipTex(frameTex);
+        R.uploadTex(frameTex, f, fixFor(opts.deband, T[i], info)); f.close(); R.mipTex(frameTex);
         const F = flows.get(i);
         if (F) {
           const d = new Float32Array(F.gw * F.gh * 2);

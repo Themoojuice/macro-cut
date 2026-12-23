@@ -51,29 +51,6 @@ void main(){
   o = vec4(pow(mix(a, b, u_w) * u_g, vec3(1.0 / 2.2)), 1.0);
 }`;
 
-// Flicker stripes (js/band.js): divide a decoded frame by the measured stripe pattern, before anything else sees it.
-// u: position along the sensor's rows (which texture axis that is depends on how the texture is turned, u_q);
-// h = Σ_m a_m cos(2πm(F·u + ph)) − b_m sin(2πm(F·u + ph)); out = (c + 1/255)·exp(−s(luma)·k·h) − 1/255.
-const FS_DEBAND = `#version 300 es
-precision highp float;
-uniform sampler2D u_src; uniform vec2 u_out; uniform int u_q, u_M; uniform float u_F, u_ph, u_k; uniform vec2 u_c[3]; uniform float u_tone[16];
-out vec4 o;
-void main(){
-  vec2 uv = gl_FragCoord.xy / u_out;   // row 0 = the picture's top (uploaded without flipping)
-  vec4 c = texture(u_src, uv);         // nearest texel: same size in and out
-  float u = u_q == 0 ? uv.y : u_q == 1 ? 1.0 - uv.x : u_q == 2 ? 1.0 - uv.y : uv.x;
-  float h = 0.0;
-  for (int m = 0; m < 3; m++) {
-    if (m >= u_M) break;
-    float th = 6.28318530718 * float(m + 1) * (u_F * u + u_ph);
-    h += u_c[m].x * cos(th) - u_c[m].y * sin(th);
-  }
-  float L = clamp(dot(c.rgb, vec3(0.299, 0.587, 0.114)), 0.0, 1.0) * 15.0;
-  int i0 = int(min(floor(L), 14.0));
-  float s = mix(u_tone[i0], u_tone[i0 + 1], L - float(i0));
-  o = vec4(clamp((c.rgb + 1.0 / 255.0) * exp(-s * u_k * h) - 1.0 / 255.0, 0.0, 1.0), c.a);
-}`;
-
 // Undo a BT.709 interpretation of an HDR (BT.2020 HLG/PQ) signal, then convert to SDR BT.709:
 // HLG inverse OETF + OOTF (1000 nit) or PQ EOTF, ref-white 203 nit → 1.0, 2020→709 gamut,
 // Möbius highlight roll-off on the max channel (hue/saturation preserving), sRGB encode.
@@ -101,6 +78,41 @@ vec3 hdrFix(vec3 n) {
   float m = sig <= j ? sig : (bb * bb + 2.0 * bb * j + j * j) / (bb - aa) * (sig + aa) / (sig + bb);
   rgb = clamp(rgb * (m / sig), 0.0, 1.0);
   return mix(rgb * 12.92, 1.055 * pow(rgb, vec3(1.0 / 2.4)) - 0.055, step(0.0031308, rgb));
+}`;
+
+// Flicker stripes (js/band.js): divide a decoded frame by the measured stripe pattern, before anything else sees it.
+// u: position along the sensor's rows (which texture axis that is depends on how the texture is turned, u_q);
+// h = Σ_m a_m cos(2πm(F·u + ph)) − b_m sin(2πm(F·u + ph)); out = (c + 1/255)·exp(−s(luma)·k·h) − 1/255.
+const FS_DEBAND = `#version 300 es
+precision highp float;
+uniform sampler2D u_src; uniform vec2 u_out; uniform int u_q, u_M; uniform float u_F, u_ph, u_k; uniform vec2 u_c[3]; uniform float u_tone[16];
+${HDR}   // u_hdr > 0: an unconverted HDR signal, turned into ordinary brightness here (the table is for that)
+uniform highp sampler2D u_lut; uniform int u_even;   // even out brightness: 256 brightnesses (0…255) → what they become
+out vec4 o;
+float even(float v) { float x = clamp(v, 0.0, 1.0) * 255.0, i = min(floor(x), 254.0); return mix(texelFetch(u_lut, ivec2(int(i), 0), 0).r, texelFetch(u_lut, ivec2(int(i) + 1, 0), 0).r, x - i) / 255.0; }
+void main(){
+  vec2 uv = gl_FragCoord.xy / u_out;   // row 0 = the picture's top (uploaded without flipping)
+  vec4 c = texture(u_src, uv);         // nearest texel: same size in and out
+  float u = u_q == 0 ? uv.y : u_q == 1 ? 1.0 - uv.x : u_q == 2 ? 1.0 - uv.y : uv.x;
+  float h = 0.0;
+  for (int m = 0; m < 3; m++) {
+    if (m >= u_M) break;
+    float th = 6.28318530718 * float(m + 1) * (u_F * u + u_ph);
+    h += u_c[m].x * cos(th) - u_c[m].y * sin(th);
+  }
+  float L = clamp(dot(c.rgb, vec3(0.299, 0.587, 0.114)), 0.0, 1.0) * 15.0;
+  int i0 = int(min(floor(L), 14.0));
+  float s = mix(u_tone[i0], u_tone[i0 + 1], L - float(i0));
+  c.rgb = clamp((c.rgb + 1.0 / 255.0) * exp(-s * u_k * h) - 1.0 / 255.0, 0.0, 1.0);
+  if (u_hdr > 0) c.rgb = hdrFix(c.rgb);
+  if (u_even == 1) {
+    // Each channel through the table on its own over-corrects the colours, brightness only under-corrects them: a phone's
+    // tone curve sits in between (measured on real exposure jumps of an S25 Ultra, both ways: 40% per channel).
+    float Y = dot(c.rgb, vec3(0.299, 0.587, 0.114));
+    vec3 all = (c.rgb + 1.0 / 255.0) * (even(Y) + 1.0 / 255.0) / (Y + 1.0 / 255.0) - 1.0 / 255.0;
+    c.rgb = clamp(mix(all, vec3(even(c.r), even(c.g), even(c.b)), 0.4), 0.0, 1.0);
+  }
+  o = vec4(c.rgb, c.a);
 }`;
 
 const FS_WARP = `#version 300 es
@@ -757,7 +769,8 @@ class Base {
     for (const [k, v] of [[gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE], [gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE], [gl.TEXTURE_MAG_FILTER, gl.LINEAR], [gl.TEXTURE_MIN_FILTER, gl.LINEAR]]) gl.texParameteri(gl.TEXTURE_2D, k, v);
     return t;
   }
-  // db: flicker-stripe correction for this frame (js/band.js bandUniforms), or null to upload it as it is
+  // db: this frame's correction (flicker stripes: js/band.js bandUniforms; even out brightness: lut, js/expo.js
+  // shiftTable; hdr: convert this HDR signal too, so what's in tex is no longer HDR), or null to upload it as it is
   uploadTex(tex, source, db = null) {
     const gl = this.gl;
     if (db) { this.debandInto(tex, source, db); return; }
@@ -767,7 +780,7 @@ class Base {
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, source);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
   }
-  // The frame goes into a scratch texture as it is, then is drawn into tex with the stripes divided out.
+  // The frame goes into a scratch texture as it is, then is drawn into tex with the stripes divided out and the exposure levelled.
   debandInto(tex, source, db) {
     const gl = this.gl;
     if (!this.dbP) { this.dbP = compile(gl, VS, FS_DEBAND); this.dbS = this.makeTex(); this._dbFB = new WeakMap(); }
@@ -794,6 +807,12 @@ class Base {
     const c = new Float32Array(6); c.set(db.c.subarray ? db.c.subarray(0, Math.min(6, db.c.length)) : db.c.slice(0, 6));
     gl.uniform2fv(u['u_c[0]'], c);
     gl.uniform1fv(u['u_tone[0]'], db.tone);
+    gl.uniform1i(u.u_hdr, db.hdr || 0); gl.uniform1i(u.u_even, db.lut ? 1 : 0); gl.uniform1i(u.u_lut, 1);
+    gl.activeTexture(gl.TEXTURE1);
+    if (!this.dbL) { this.dbL = this.makeTex(); for (const f of [gl.TEXTURE_MIN_FILTER, gl.TEXTURE_MAG_FILTER]) gl.texParameteri(gl.TEXTURE_2D, f, gl.NEAREST); gl.texImage2D(gl.TEXTURE_2D, 0, gl.R32F, 256, 1, 0, gl.RED, gl.FLOAT, null); }
+    gl.bindTexture(gl.TEXTURE_2D, this.dbL);
+    if (db.lut) { gl.pixelStorei(gl.UNPACK_ALIGNMENT, 4); gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false); gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, 256, 1, gl.RED, gl.FLOAT, db.lut); }
+    gl.activeTexture(gl.TEXTURE0);
     this.draw(t.fb, w, h);
     gl.bindTexture(gl.TEXTURE_2D, tex);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
@@ -1039,7 +1058,7 @@ class Base {
     gl.bindTexture(gl.TEXTURE_2D, this.src);
     if (mip) { gl.generateMipmap(gl.TEXTURE_2D); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR); }
     else gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
-    this.srcInfo = info; this.mip = mip;
+    this.srcInfo = db && db.hdr ? { ...info, hdr: 0 } : info; this.mip = mip;
   }
   setOrient(prog, info) {
     const gl = this.gl, u = prog.u;
