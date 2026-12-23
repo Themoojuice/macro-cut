@@ -59,6 +59,8 @@ function updatePlayhead(windowMoved = false) {
   $('curTime').textContent = fmt(state.mediaTime);
 }
 function renderSegments() {
+  // one part left: its own settings become the whole clip's (there's no "this part" to edit any more)
+  if (state.segments.length === 1) { const s = state.segments[0]; for (const k of ['look', 'speed', 'even']) if (s[k] != null) { state[k] = s[k]; delete s[k]; } }
   scheduleSave();
   segEl.innerHTML = '';
   const D = state.clip ? state.clip.duration : 0; if (!D) return;
@@ -70,6 +72,7 @@ function renderSegments() {
     el.append(hl, hr);
     const tags = [];
     if (seg.look) tags.push('🎨');
+    if (seg.even && seg.even.on) tags.push('☀');
     if (seg.speed != null) tags.push(`${+seg.speed.toFixed(2)}×`);
     if (tags.length) { const bd = document.createElement('span'); bd.className = 'seg-badge'; bd.textContent = tags.join(' '); el.appendChild(bd); }
     segEl.appendChild(el);
@@ -312,7 +315,7 @@ export function initTimeline() {
     const copy = x => { const o = { ...x }; if (x.look) o.look = cloneLook(x.look); return o; };
     state.segments.splice(i, 1, { ...copy(s), end: t }, { ...copy(s), start: t });
     state.sel = i + 1; renderSegments(); invalidate(); clearUndo(); syncPartControls();
-    if (state.segments.length === 2) toast('Split. Look and Speed now change just the part under the playhead', 3200);
+    if (state.segments.length === 2) toast('Split. Look, Speed and evening out now change just the part under the playhead', 3200);
   };
   $('btnDelete').onclick = () => {
     if (state.segments.length <= 1) return toast('Split first, then delete the bad piece', 1800);
