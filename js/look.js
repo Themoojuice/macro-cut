@@ -19,6 +19,7 @@ export const LIMITS = {
   temp: [-1, 1], wbTint: [-1, 1],
   cas: [0, 1], detail: [0, 1], denoise: [0, 1],
   exposure: [-2, 2], contrast: [-0.5, 0.6], shadows: [-0.5, 1], highlights: [-0.5, 1], whites: [-1, 1], blacks: [-1, 1],
+  clarity: [-1, 1], glow: [0, 1],   // 23 Dec 2026: local contrast that leaves outlines alone; bloom from the bright parts
   saturation: [-1, 1], vibrance: [-0.5, 1.5],
   ...Object.fromEntries(HSL_KEYS.map(k => [k, [-1, 1]])),
   ...Object.fromEntries(GRADE_KEYS.map(k => [k, [-1, 1]])),
@@ -41,8 +42,9 @@ export const PRESETS = {
   // compression noise in the dark down to 0), bright glow calmed so its colour shows, stronger colour, but the pale mint
   // patches kept from going blotchy cyan (the colour is stored at half resolution): aquas desaturated and nudged green,
   // greens nudged towards lime. = Natural with Exposure −5, Contrast +15, Calm bright areas +30, Blacks −50,
-  // Saturation +15, Vibrance +30, Aqua hue −30 / saturation −45, Green hue −20, a little more Smooth background.
-  uv: { ...NATURAL, denoise: 0.3, exposure: -0.1, contrast: 0.1325, highlights: 0.44, blacks: -0.5, saturation: 0.235, vibrance: 0.625, aquaHue: -0.3, aquaSat: -0.45, greenHue: -0.2 },
+  // Saturation +15, Vibrance +30, Aqua hue −30 / saturation −45, Green hue −20, a little more Smooth background, and
+  // (23 Dec) a little Glow.
+  uv: { ...NATURAL, denoise: 0.3, exposure: -0.1, contrast: 0.1325, highlights: 0.44, blacks: -0.5, saturation: 0.235, vibrance: 0.625, aquaHue: -0.3, aquaSat: -0.45, greenHue: -0.2, glow: 0.25 },
 };
 
 // ── white balance ──

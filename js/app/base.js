@@ -4,6 +4,7 @@ import { Renderer } from '../gpu.js';
 import { defaultLook, cloneLook, resolveLook } from '../look.js';
 import { computeStabilisation, frameAt, glowCameras, lookAt, speedAt, segmentAt } from '../core.js';
 import { debander, darkBackground } from '../band.js';
+import { evenGains, exposureSwing, exposureTrack } from '../light.js';
 import { SOUND_DEFAULTS } from '../sound.js';
 import { layoutSplit, updateStabChip } from './clip.js';
 import { drawMotionGraph, renderSegments } from './timeline.js';
@@ -22,6 +23,7 @@ const state = {
   analysis: null, analysing: null,
   stab: { on: false, level: 'medium', maxCrop: 0.22, rotation: true, zoom: true, roiMode: 'all', roi: null, dark: null },
   deband: { on: null, strength: 1 },   // flicker stripes: on null = automatic (on when the measurement finds them)
+  even: { on: false, strength: 1 },   // even out brightness: undo the phone's exposure changing mid-clip (js/light.js)
   joins: false,   // soft joins (best bits): parts dissolve into each other, fade in and out, in the saved video
   frame: { aspect: 'native', rot: 0, quarter: 0, zoom: 1, panX: 0, panY: 0 },
   look: defaultLook(),
@@ -108,6 +110,34 @@ function debandFn() {
   return dbCache.fn;
 }
 function debandAt(i, info) { const f = debandFn(); return f && state.clip ? f(state.clip.times[i], info) : null; }
+// ── even out brightness (js/light.js): the phone's exposure over the clip, from the shake measurement. Not for clips on
+// a black background: there the subject moving through the light looks the same as the exposure changing. ──
+function evenUsable() { return !!(state.analysis && state.analysis.ev) && !darkFound(); }
+let evCache = { a: null };
+function evenData() {
+  const a = state.analysis; if (!evenUsable()) return null;
+  const key = state.segments.map(s => `${s.start.toFixed(4)}-${s.end.toFixed(4)}`).join() + '/' + state.even.strength;
+  if (evCache.a !== a) {
+    const n = state.clip.times.length, ev = new Float32Array(n), share = new Float32Array(n);
+    for (let k = 0; k < n; k++) { ev[k] = a.ev[2 * k]; share[k] = a.ev[2 * k + 1]; }
+    evCache = { a, E: exposureTrack(ev, share), key: null };
+  }
+  if (evCache.key !== key) { const kept = keptMask(); Object.assign(evCache, { key, gains: evenGains(evCache.E, kept, state.even.strength), swing: exposureSwing(evCache.E, state.clip.times, kept) }); }
+  return evCache;
+}
+const evenSwing = () => { const d = evenData(); return d ? d.swing : null; };
+// time → stops to add, or null when it's off (the export takes this once; the preview asks per frame)
+function evenFn() {
+  const d = state.even.on ? evenData() : null; if (!d) return null;
+  const T = state.clip.times, g = d.gains;
+  return t => {
+    let i = frameAt(T, t); if (T[i] > t && i > 0) i--;
+    const j = Math.min(T.length - 1, i + 1), u = j > i ? Math.min(1, Math.max(0, (t - T[i]) / (T[j] - T[i]))) : 0;
+    return g[i] + u * (g[j] - g[i]);
+  };
+}
+function evenAt(t) { const f = evenFn(); return f ? f(t) : 0; }
+const withStops = (L, e) => e ? { ...L, exposure: L.exposure + e } : L;
 // ── black background (UV / night clips): steady by following the glow, onto black, without zooming in ──
 function darkFound() { return !!(state.analysis && state.analysis.glow && darkBackground(state.analysis.glow)); }
 function darkMode() { return !!(state.analysis && state.analysis.glow && state.analysis.glow.cx) && (state.stab.dark == null ? darkFound() : !!state.stab.dark); }
@@ -168,7 +198,7 @@ function activeSeg() { const k = segmentAt(state.segments, state.mediaTime); ret
 function resolvedLookAt(segs, base, t) {
   return lookAt(segs.map(x => x.look ? { start: x.start, end: x.end, look: resolveLook(x.look) } : x), resolveLook(base), t);
 }
-function lookAtTime(t) { return resolvedLookAt(state.segments, state.look, t); }
+function lookAtTime(t) { return withStops(resolvedLookAt(state.segments, state.look, t), evenAt(t)); }
 function effLook() { if (!partMode()) return state.look; const sg = state.segments[activeSeg()]; return (sg && sg.look) || state.look; }
 function editableLook() {
   if (!partMode()) return state.look;
@@ -252,4 +282,4 @@ export function initBase() {
   });
 }
 
-export { $, DEST, JOIN_SECS, darkFound, joinsFor, darkMode, debandAt, debandFn, glowC, onDrawn, stripesFound, stripesOn, LEVELS, LOST_ACCESS, RES, STORE, activeFreezes, activeSeg, anySlow, freezeHere, silentBits, applyPreviewRate, currentIndex, currentM, draw, editableLook, effLook, effSpeed, exportDims, fmt, hideToast, invalidate, keptMask, lookAtTime, lostAccess, markPlanDirty, outAspect, outputDims, partMode, persist, planDirty, prefsJSON, previewDims, progress, recompute, renderScope, renderer, requestDraw, setEditableLook, setRenderer, srcAspect, state, syncPartControls, targetBitrate, toast, video, view };
+export { $, DEST, JOIN_SECS, darkFound, joinsFor, darkMode, debandAt, debandFn, evenAt, evenFn, evenSwing, evenUsable, glowC, withStops, onDrawn, stripesFound, stripesOn, LEVELS, LOST_ACCESS, RES, STORE, activeFreezes, activeSeg, anySlow, freezeHere, silentBits, applyPreviewRate, currentIndex, currentM, draw, editableLook, effLook, effSpeed, exportDims, fmt, hideToast, invalidate, keptMask, lookAtTime, lostAccess, markPlanDirty, outAspect, outputDims, partMode, persist, planDirty, prefsJSON, previewDims, progress, recompute, renderScope, renderer, requestDraw, setEditableLook, setRenderer, srcAspect, state, syncPartControls, targetBitrate, toast, video, view };

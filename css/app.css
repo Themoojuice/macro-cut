@@ -294,6 +294,12 @@ details#stabMore summary { font-size: 13px; color: var(--text-muted); cursor: po
 .stripes-box { flex-direction: column; gap: 6px; border: 1px solid #262c36; border-radius: 10px; padding: 8px 10px; }
 .stripes-box.found { border-color: #3a5a44; }
 #conformGroup:empty { display: none; }
+#autoLightRow { display: flex; align-items: center; gap: 8px; padding: 2px 0 4px; }
+#autoLightRow .btn-ghost { flex: none; white-space: nowrap; }
+#btnAutoLight { flex: 1; padding: 10px; }
+#btnAutoLight:disabled { opacity: 0.6; }
+#evenBox { display: flex; flex-direction: column; gap: 6px; border-top: 1px dashed #262c36; margin-top: 4px; padding-top: 9px; }
+#evenBox .whole { font-size: 10px; color: var(--text-muted); border: 1px solid #2c3440; border-radius: 6px; padding: 1px 6px; }
 .bb-box { display: flex; flex-direction: column; gap: 8px; border: 1px solid #262c36; border-radius: 10px; padding: 8px 10px; }
 .bb-box #btnBestBits { flex: none; }
 #bbInfo:empty { display: none; }

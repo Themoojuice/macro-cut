@@ -7,7 +7,7 @@ import { BUCKET_WORDS } from '../stopwatch.js';
 import { saveLastExport, loadLastExport, copyRange } from '../store.js';
 import { holdPage } from './guard.js';
 import { wasHidden, resetHidden, bytesNeeded } from '../media.js';
-import { $, DEST, LEVELS, RES, activeFreezes, darkMode, debandFn, exportDims, joinsFor, silentBits, outputDims, persist, planDirty, recompute, state, stripesOn, targetBitrate, toast } from './base.js';
+import { $, DEST, LEVELS, RES, activeFreezes, darkMode, debandFn, evenFn, evenUsable, exportDims, joinsFor, withStops, silentBits, outputDims, persist, planDirty, recompute, state, stripesOn, targetBitrate, toast } from './base.js';
 import { keepAwake, parkVideo, pause } from './clip.js';
 import { pills, speedLabel } from './controls.js';
 import { cleanedForExport } from './sound.js';
@@ -71,7 +71,7 @@ function renderExportOptions() {
   const total = outDuration(state.segments, state.speed, state.freezes, state.clip.times) - (jn ? nj * jn.n / exportFps() : 0), nfz = activeFreezes().length, quiet = silentBits();
   const speeds = new Set(state.segments.map(x => x.speed != null ? x.speed : state.speed));
   const fpsNow = exportFps(), everyFrame = [...speeds].some(sp => sp < 0.999 && conformRate(sp, state.clip.fps) === fpsNow);
-  $('exportSummary').textContent = `${total.toFixed(1)} s · ${fpsNow} fps${everyFrame ? ' (every frame once)' : ''} · ${stripesOn() ? 'flicker stripes removed · ' : ''}${state.analysis && state.stab.on ? `steadied (${LEVELS[state.stab.level].label}${darkMode() ? ', black background' : ''})` : 'not steadied'} · ${state.exp.clean ? 'extra clean · ' : ''}${state.clip.audio && state.exp.audio ? `${state.sound.on ? 'clean sound' : 'sound'}${quiet ? ` (${quiet} silent)` : ''} · ` : 'no sound · '}${state.exp.focus !== 'off' ? `focus ${state.exp.focus === 'full' ? 'sharp from the start' : 'build-up'} · ` : ''}${speeds.size > 1 ? 'mixed speeds' : speedLabel([...speeds][0]) + ' speed'}${state.segments.some(x => x.look) ? ' · per-part looks' : ''}${nfz ? ` · ${nfz} freeze${nfz > 1 ? 's' : ''}` : ''}${state.joins ? ` · soft joins${nj ? ` (${nj} dissolve${nj > 1 ? 's' : ''})` : ''}, fade in and out` : ''}${testOn() ? ' · speed test settings on' : ''}`;
+  $('exportSummary').textContent = `${total.toFixed(1)} s · ${fpsNow} fps${everyFrame ? ' (every frame once)' : ''} · ${stripesOn() ? 'flicker stripes removed · ' : ''}${state.even.on && evenUsable() ? 'brightness evened out · ' : ''}${state.analysis && state.stab.on ? `steadied (${LEVELS[state.stab.level].label}${darkMode() ? ', black background' : ''})` : 'not steadied'} · ${state.exp.clean ? 'extra clean · ' : ''}${state.clip.audio && state.exp.audio ? `${state.sound.on ? 'clean sound' : 'sound'}${quiet ? ` (${quiet} silent)` : ''} · ` : 'no sound · '}${state.exp.focus !== 'off' ? `focus ${state.exp.focus === 'full' ? 'sharp from the start' : 'build-up'} · ` : ''}${speeds.size > 1 ? 'mixed speeds' : speedLabel([...speeds][0]) + ' speed'}${state.segments.some(x => x.look) ? ' · per-part looks' : ''}${nfz ? ` · ${nfz} freeze${nfz > 1 ? 's' : ''}` : ''}${state.joins ? ` · soft joins${nj ? ` (${nj} dissolve${nj > 1 ? 's' : ''})` : ''}, fade in and out` : ''}${testOn() ? ' · speed test settings on' : ''}`;
   renderTestSettings();
 }
 const HEVC_SIZES = new Set(['source', '1440']);
@@ -296,7 +296,7 @@ export function initExport() {
       // freezes become held parts here: the frozen frame's own slot of the clip, stretched by the freeze (see withFreezes)
       // slowed parts whose real frames land on the export's frame rate play every frame once (core.js conformSegments)
       const expSegs = conformSegments(withFreezes(state.segments.slice().sort((a, b) => a.start - b.start).map(x => ({ ...x, look: x.look ? resolveLook(x.look) : undefined })), state.freezes, state.clip.times, state.speed), state.speed, state.clip.times, fps);
-      const baseLook = resolveLook(state.look);
+      const baseLook = resolveLook(state.look), even = evenFn();
       // our own copy of just the part of the clip this export reads, so the phone taking back access to the file
       // mid-export can't stop it (reads outside the copy, and reads if the copy vanishes, go to the clip itself)
       const need = bytesNeeded(state.clip, expSegs[0].start, expSegs[expSegs.length - 1].end);
@@ -306,7 +306,7 @@ export function initExport() {
       if (window.__macrocutTest && window.__macrocutTest.afterCopy) await window.__macrocutTest.afterCopy(src);   // tests: lose files here
       const plan = {
         segments: expSegs, speed: state.speed, fps, outW: w, outH: h, maxBitrate: dest.maxBitrate,
-        M: state.plan.M, look: t => lookAt(expSegs, baseLook, t), audio: state.exp.audio, sound, interp: state.smoothSlow, denoise: !!state.exp.clean,
+        M: state.plan.M, look: even ? t => withStops(lookAt(expSegs, baseLook, t), even(t)) : t => lookAt(expSegs, baseLook, t), audio: state.exp.audio, sound, interp: state.smoothSlow, denoise: !!state.exp.clean,
         focus, C: focus && state.analysis ? state.analysis.C : null,
         deband: debandFn(), black: !!(state.analysis && state.stab.on && darkMode()), joins: joinsFor(fps, w, h),
         bitrateMode: test.size === 'variable' ? 'variable' : (dest.bitrateMode || 'constant'),

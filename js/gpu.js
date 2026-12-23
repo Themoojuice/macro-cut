@@ -472,7 +472,8 @@ void main() {
 // Built per radius, so every loop has a fixed length (phone GPU compilers unroll those) and reads say "level 0"
 // (no derivative work). With two radii it blurs two pictures in one pass, into two outputs: at 4K the light and the
 // wide blur share their passes (u_tex → o0 light, u_tex2 → o1 wide).
-function blurSrc(nr, wr) {
+// hp: read the source at full precision (half-float sources; phones otherwise may read them as 8–10 bits).
+function blurSrc(nr, wr, hp = false) {
   const one = (R, tex, k, out) => `{
     vec4 a = textureLod(${tex}, uv, 0.0); float ws = 1.0;
     for (int i = 1; i <= ${R}; i += 2) {
@@ -482,7 +483,7 @@ function blurSrc(nr, wr) {
     }
     ${out} = a / ws; }`;
   return `#version 300 es
-precision highp float;
+precision highp float;${hp ? ' precision highp sampler2D;' : ''}
 uniform sampler2D u_tex; uniform sampler2D u_tex2; uniform vec2 u_dir; uniform float u_k, u_k2;
 layout(location = 0) out vec4 o0;${wr ? '\nlayout(location = 1) out vec4 o1;' : ''}
 void main(){
@@ -510,6 +511,55 @@ void main(){
   o = vec4(rgb, min(1.0, (mx - mn) * 4.0));
 }`;
 
+// Clarity and Glow work on a 1/8-size copy: wide effects don't need more, and there it costs next to nothing.
+// Each reads the half-size picture 4×4 (four filtered reads).
+// Glow: only the bright parts, in linear light after white balance and exposure (so it follows those sliders), judged
+// on the brightest channel (a saturated green glow counts as bright, as it does to the eye). Bright is relative to the
+// whole picture: the threshold rises with its average, so a spider on black glows all over, while on a pale leaf only
+// what's brighter still (eye shine, glints) does and the picture doesn't fog. u_mode 1 measures (alpha = brightest
+// channel; its smallest mip level is the average), 0 picks the bright parts.
+const FS_BRIGHT = `#version 300 es
+precision highp float;
+uniform sampler2D u_a; uniform vec2 u_full; uniform float u_exposure; uniform mat3 u_wb; uniform int u_wbOn, u_mode;
+uniform highp sampler2D u_avg;
+out vec4 o;
+vec3 toLin(vec3 c){ return mix(c / 12.92, pow((c + 0.055) / 1.055, vec3(2.4)), step(0.04045, c)); }
+void main(){
+  vec2 c = 4.0 * floor(gl_FragCoord.xy) + 2.0; vec3 s = vec3(0.0); float ms = 0.0;
+  float t0 = 0.12 + (u_mode == 0 ? 1.25 * textureLod(u_avg, vec2(0.5), 16.0).a : 0.0), t1 = max(0.85, t0 + 0.25);
+  for (int j = -1; j <= 1; j += 2) for (int i = -1; i <= 1; i += 2) {
+    vec3 x = toLin(textureLod(u_a, (c + vec2(float(i), float(j))) / u_full, 0.0).rgb);
+    if (u_wbOn == 1) x = max(u_wb * x, 0.0);
+    x = min(x * exp2(u_exposure), 1.0);
+    float m = max(x.r, max(x.g, x.b));
+    s += x * smoothstep(t0, t1, m); ms += m;
+  }
+  o = u_mode == 1 ? vec4(0.0, 0.0, 0.0, 0.25 * ms) : vec4(0.25 * s, 1.0);
+}`;
+// Clarity: an edge-aware base (self-guided filter): where the neighbourhood varies a lot (a real outline) the base
+// follows the picture, so nothing is boosted there and no halo appears; elsewhere it's a wide average, and the picture
+// minus the base is the body's shape and shading. Step 1 is brightness and its square; blurred, step 2 turns their
+// local mean and variance into the filter's two numbers (base = r·brightness + g); blurred again.
+const FS_GUIDE1 = `#version 300 es
+precision highp float;
+uniform sampler2D u_a; uniform vec2 u_full; out vec4 o;
+void main(){
+  vec2 c = 4.0 * floor(gl_FragCoord.xy) + 2.0, s = vec2(0.0);
+  for (int j = -1; j <= 1; j += 2) for (int i = -1; i <= 1; i += 2) {
+    float y = dot(textureLod(u_a, (c + vec2(float(i), float(j))) / u_full, 0.0).rgb, vec3(0.2126, 0.7152, 0.0722));
+    s += vec2(y, y * y);
+  }
+  o = vec4(0.25 * s, 0.0, 1.0);
+}`;
+const FS_GUIDE2 = `#version 300 es
+precision highp float;
+uniform highp sampler2D u_a; uniform float u_eps; out vec4 o;
+void main(){
+  vec2 m = texelFetch(u_a, ivec2(gl_FragCoord.xy), 0).rg;
+  float v = max(m.y - m.x * m.x, 0.0), a = v / (v + u_eps);
+  o = vec4(a, m.x * (1.0 - a), 0.0, 1.0);
+}`;
+
 // The look. Detail works on brightness only (no colour fringes), at sizes fixed relative to the picture height
 // (u = 1 at 1080p) so the preview shows what the export gets, whatever the resolutions:
 //   Sharpen         fine edges: picture minus a light blur (σ ≈ 1 HD pixel). Up to ~1 render pixel the light blur is
@@ -525,6 +575,7 @@ uniform sampler2D u_a; uniform sampler2D u_s; uniform sampler2D u_w; uniform int
 uniform vec2 u_size; uniform int u_dbg; uniform float u_sd; uniform vec2 u_sw;
 uniform float u_cas, u_detail, u_denoise;
 uniform float u_exposure, u_contrast, u_shadows, u_highlights, u_whites, u_blacks, u_sat, u_vib, u_vignette;
+uniform float u_clarity, u_glow; uniform highp sampler2D u_ab, u_g1, u_g2;   // 1/8-size: clarity's base, glow near and far
 uniform mat3 u_wb; uniform int u_wbOn, u_hslOn, u_gradeOn;
 uniform vec3 u_hsl[8];          // per colour band: hue shift, saturation, brightness (each −1…+1)
 uniform float u_hslC[8];        // band centres, OKLab hue in degrees, ascending
@@ -582,6 +633,12 @@ void main(){
   dF *= smoothstep(0.001, 0.006, abs(dF));
   float boost = 6.0 * u_cas * dF / (1.0 + abs(dF) * 15.0) + 4.0 * u_detail * dM / (1.0 + abs(dM) * 20.0);
   col += boost * (1.0 - bg) * mix(0.35, 1.0, subj);   // out-of-focus background: grain isn't detail
+  if (u_clarity != 0.0) {   // shape and shading between the wide blur and the edge-aware base, soft-limited; black stays black
+    vec2 ab = textureLod(u_ab, uv, 0.0).rg;
+    float yw = luma(W.rgb), d = yw - (ab.x * yw + ab.y), y = luma(col);
+    float add = u_clarity * 2.2 * mix(0.55, 1.0, subj) * d / (1.0 + abs(d) * 6.0);   // less on blurry background: mottling isn't shape
+    col *= clamp((y + add + 0.03) / (y + 0.03), 0.4, 2.0);
+  }
   vec3 lin = toLin(clamp(col, 0.0, 1.0));
   // white balance first, on the light as filmed (a von Kries shift between two whites, made in JS: look.js wbMatrix)
   if (u_wbOn == 1) lin = max(u_wb * lin, 0.0);
@@ -590,6 +647,10 @@ void main(){
     vec2 q = (gl_FragCoord.xy / u_size - 0.5) * vec2(u_size.x / u_size.y, 1.0);
     float r = length(q) / length(vec2(0.5 * u_size.x / u_size.y, 0.5)), f = smoothstep(0.3, 1.0, r);
     lin *= exp2(u_vignette * 1.6 * f * f);
+  }
+  if (u_glow > 0.0) {   // light added the way light adds up near white (screen), so bright parts don't clip
+    vec3 g = u_glow * (0.55 * textureLod(u_g1, uv, 0.0).rgb + 0.75 * textureLod(u_g2, uv, 0.0).rgb);
+    lin = 1.0 - (1.0 - min(lin, 1.0)) * (1.0 - min(g, 1.0));
   }
   vec3 lab = lin2lab(max(lin, 0.0));
   float L = lab.x;
@@ -637,11 +698,11 @@ function compile(gl, vs, fs) {
   return { p, u };
 }
 
-function makeTex(gl, w, h, linear = false) {
+function makeTex(gl, w, h, linear = false, fmt = gl.RGBA8, levels = 1) {
   const t = gl.createTexture(), f = linear ? gl.LINEAR : gl.NEAREST;
   gl.bindTexture(gl.TEXTURE_2D, t);
-  gl.texStorage2D(gl.TEXTURE_2D, 1, gl.RGBA8, w, h);
-  for (const [k, v] of [[gl.TEXTURE_MIN_FILTER, f], [gl.TEXTURE_MAG_FILTER, f], [gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE], [gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE]]) gl.texParameteri(gl.TEXTURE_2D, k, v);
+  gl.texStorage2D(gl.TEXTURE_2D, levels, fmt, w, h);
+  for (const [k, v] of [[gl.TEXTURE_MIN_FILTER, levels > 1 ? gl.LINEAR_MIPMAP_NEAREST : f], [gl.TEXTURE_MAG_FILTER, f], [gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE], [gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE]]) gl.texParameteri(gl.TEXTURE_2D, k, v);
   const fb = gl.createFramebuffer();
   gl.bindFramebuffer(gl.FRAMEBUFFER, fb);
   gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, t, 0);
@@ -1084,6 +1145,8 @@ export class Renderer extends Base {
     this.canvas.width = w; this.canvas.height = h;
     for (const t of [this.A, this.D0, this.D1, this.D1w, this.D2, this.S2]) if (t) { gl.deleteTexture(t.t); gl.deleteFramebuffer(t.fb); }
     for (const fb of [this.fbH2, this.fbV2]) if (fb) gl.deleteFramebuffer(fb);
+    for (const t of Object.values(this.E || {})) { gl.deleteTexture(t.t); gl.deleteFramebuffer(t.fb); }
+    this.E = null;   // clarity / glow, 1/8 size: made the first time they're used
     // A: warped frame. Half size: D0 = 2×2 average + detail map, D1 scratch, D2 wide blur, S2 light blur (4K).
     // All filtered (LINEAR): blurs read two taps at once, the half-size pass averages 2×2 in one read, the final pass
     // reads the half-size results back up smoothly. texelFetch ignores filtering, so exact reads stay exact.
@@ -1103,6 +1166,43 @@ export class Renderer extends Base {
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
     this.size = [w, h];
     if (this.yuv) this.useYuvOutput(true);
+  }
+  // Clarity's edge-aware base and the glow's two blurs (near, far), at 1/8 size, from the half-size pictures.
+  // Sizes in HD pixels like the rest: clarity σ 26, glow σ 14 and 48. Half-float textures (squares and faint glows need
+  // more than 8 bits); on a GPU that can't draw into those, 8 bits: clarity then uses a plain wide average.
+  wideLight(doClarity, doGlow, L, uhd, blurPass) {
+    const gl = this.gl, hw = this.D0.w, hh = this.D0.h, w = Math.ceil(hw / 4), h = Math.ceil(hh / 4);
+    if (this.f16 == null) this.f16 = !!(gl.getExtension('EXT_color_buffer_float') || gl.getExtension('EXT_color_buffer_half_float'));
+    const E = this.E = this.E || {}, need = (n, lv = 1) => E[n] || (E[n] = makeTex(gl, w, h, true, this.f16 ? gl.RGBA16F : gl.RGBA8, lv));
+    const tmp = need('tmp');
+    const pass = (P, src, dst, sw, sh) => {
+      gl.useProgram(P.p); gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, src.t); gl.uniform1i(P.u.u_a, 0);
+      if (P.u.u_full) gl.uniform2f(P.u.u_full, sw, sh);
+      this.draw(dst.fb, w, h);
+    };
+    if (doClarity) {
+      if (!this.guide1) { this.guide1 = compile(gl, VS, FS_GUIDE1); this.guide2 = compile(gl, VS, FS_GUIDE2); }
+      const m = need('m'), ab = need('ab'), sg = Math.max(0.6, 26 * uhd / 8);
+      pass(this.guide1, this.D2, m, hw, hh);
+      blurPass(m, tmp, m, sg, true);
+      gl.useProgram(this.guide2.p); gl.uniform1f(this.guide2.u.u_eps, this.f16 ? (this.guideEps ?? 0.006) : 1e6);
+      pass(this.guide2, m, ab);
+      blurPass(ab, tmp, ab, sg * 0.6, true);
+    }
+    if (doGlow) {
+      if (!this.bright) this.bright = compile(gl, VS, FS_BRIGHT);
+      const u = this.bright.u, g1 = need('g1'), g2 = need('g2'), on = !!(L.temp || L.wbTint);
+      gl.useProgram(this.bright.p);
+      gl.uniform1f(u.u_exposure, L.exposure || 0); gl.uniform1i(u.u_wbOn, on ? 1 : 0);
+      if (on) { const k = wbMatrix(L.temp || 0, L.wbTint || 0); gl.uniformMatrix3fv(u.u_wb, false, [k[0], k[3], k[6], k[1], k[4], k[7], k[2], k[5], k[8]]); }
+      const avg = need('avg', Math.floor(Math.log2(Math.max(w, h))) + 1);
+      gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, g2.t); gl.uniform1i(u.u_avg, 1); gl.uniform1i(u.u_mode, 1);
+      pass(this.bright, this.D0, avg, hw, hh);
+      gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, avg.t); gl.generateMipmap(gl.TEXTURE_2D); gl.uniform1i(u.u_mode, 0);
+      pass(this.bright, this.D0, g1, hw, hh);
+      blurPass(g1, tmp, g1, Math.max(0.6, 14 * uhd / 8), true);
+      blurPass(g1, tmp, g2, Math.max(0.6, 46 * uhd / 8), true);
+    }
   }
   // Export: draw finished frames into a texture (not the canvas) and hand them over as I420 (see FS_YUV).
   // Returns the packed layout { S (luma stride), Q (rows per chroma plane), TW×TH (pack texture), bytes }.
@@ -1219,18 +1319,19 @@ export class Renderer extends Base {
     const raw = !!opts.raw;
     // detail sizes in "HD pixels": uhd render pixels per pixel of a 1080-line picture, so preview = export
     const uhd = h / 1080;
-    const needWide = !raw && (L.detail > 0.001 || L.denoise > 0.001);
+    const clarity = raw ? 0 : L.clarity || 0, glow = raw ? 0 : L.glow || 0;
+    const needWide = !raw && (L.detail > 0.001 || L.denoise > 0.001 || clarity !== 0);
     const useBlur = !raw && (needWide || L.cas > 0.001);
     const sigS = Math.max(0.55, uhd), halfS = useBlur && sigS > 1.5;
     const rad = sg => Math.min(24, Math.ceil(sg * 3));
-    const blurProg = (nr, wr) => {
-      const key = nr + '/' + wr;
-      if (!this.blurs.has(key)) this.blurs.set(key, compile(gl, VS, blurSrc(nr, wr)));
+    const blurProg = (nr, wr, hp = false) => {
+      const key = nr + '/' + wr + (hp ? 'h' : '');
+      if (!this.blurs.has(key)) this.blurs.set(key, compile(gl, VS, blurSrc(nr, wr, hp)));
       return this.blurs.get(key);
     };
     // one blur (src → tmp → dst), or two at once (light from src, wide from src; two outputs per pass)
-    const blurPass = (src, tmp, dst, sigma) => {
-      const P = blurProg(rad(sigma), 0);
+    const blurPass = (src, tmp, dst, sigma, hp = false) => {
+      const P = blurProg(rad(sigma), 0, hp);
       gl.useProgram(P.p);
       gl.uniform1f(P.u.u_k, -0.5 / (sigma * sigma)); gl.uniform1i(P.u.u_tex, 0);
       gl.activeTexture(gl.TEXTURE0);
@@ -1250,7 +1351,7 @@ export class Renderer extends Base {
       gl.uniform2f(P.u.u_dir, 0, 1); this.draw(this.fbV2, D.w, D.h);
       gl.activeTexture(gl.TEXTURE0);
     };
-    if (needWide || halfS) {
+    if (needWide || halfS || glow > 0) {
       gl.useProgram(this.down.p);
       gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, this.A.t); gl.uniform1i(this.down.u.u_a, 0);
       gl.uniform2f(this.down.u.u_full, w, h); gl.uniform1f(this.down.u.u_r, Math.max(1, Math.round(uhd)));
@@ -1259,8 +1360,9 @@ export class Renderer extends Base {
       const sn = Math.max(0.5, Math.sqrt(sigS * sigS - 0.917) / 2), sw = Math.max(0.8, 1.5 * uhd);
       if (halfS && needWide) blurPair(this.D0, sn, sw);
       else if (halfS) blurPass(this.D0, this.D1, this.S2, sn);
-      else blurPass(this.D0, this.D1, this.D2, sw);
+      else if (needWide) blurPass(this.D0, this.D1, this.D2, sw);
     }
+    if (clarity !== 0 || glow > 0) this.wideLight(clarity !== 0, glow > 0, L, uhd, blurPass);
     // in-pass light blur: separable 3 taps at ±d, weights w : 1 : w (fitted to a Gaussian for σ 0.55–1.05)
     const sg = Math.min(sigS, 1.05), wt = 0.4837 * sg * sg + 0.0698 * sg + 0.1954, c1 = 1 / (1 + 2 * wt), c2 = wt * c1;
     const u = this.fin.u;
@@ -1268,6 +1370,11 @@ export class Renderer extends Base {
     gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, this.A.t); gl.uniform1i(u.u_a, 0);
     gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, this.S2.t); gl.uniform1i(u.u_s, 1);
     gl.activeTexture(gl.TEXTURE2); gl.bindTexture(gl.TEXTURE_2D, this.D2.t); gl.uniform1i(u.u_w, 2);
+    const E = this.E, blank = this.D2.t;
+    gl.activeTexture(gl.TEXTURE3); gl.bindTexture(gl.TEXTURE_2D, clarity !== 0 ? E.ab.t : blank); gl.uniform1i(u.u_ab, 3);
+    gl.activeTexture(gl.TEXTURE4); gl.bindTexture(gl.TEXTURE_2D, glow > 0 ? E.g1.t : blank); gl.uniform1i(u.u_g1, 4);
+    gl.activeTexture(gl.TEXTURE5); gl.bindTexture(gl.TEXTURE_2D, glow > 0 ? E.g2.t : blank); gl.uniform1i(u.u_g2, 5);
+    gl.uniform1f(u.u_clarity, clarity); gl.uniform1f(u.u_glow, glow);
     gl.activeTexture(gl.TEXTURE0);
     gl.uniform1i(u.u_useBlur, useBlur ? 1 : 0); gl.uniform1i(u.u_useWide, needWide ? 1 : 0); gl.uniform1i(u.u_smode, halfS ? 1 : 0);
     gl.uniform1f(u.u_sd, 1.2 * sg); gl.uniform2f(u.u_sw, c1 * c2, c2 * c2);

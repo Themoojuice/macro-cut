@@ -48,7 +48,7 @@ function makeTrackerChannel(w, h, roi, q = 0) {
           lastI = i;
           let b = null;
           try { b = probe.push(px, r.C, r.ok); store[i] = b.prof ? { prof: b.prof, shift: b.shift } : null; } catch (e) { b = null; }
-          onResult({ i, C: r.C, ok: r.ok, inliers: r.inliers, sharp: frameSharpness(g, w, h), glow: b ? b.glow : null });
+          onResult({ i, C: r.C, ok: r.ok, inliers: r.inliers, sharp: frameSharpness(g, w, h), glow: b ? b.glow : null, ev: b ? b.ev : null });
         },
         async fit(times) { try { return fitBands(store, times, { n: probe.n, nb: probe.nb, q }); } catch (e) { return { found: false, why: String(e && e.message || e) }; } },
         close() {},
@@ -83,7 +83,8 @@ function makeTrackerChannel(w, h, roi, q = 0) {
 
 // Returns { C: Array<[a,b,tx,ty]>, ok: Uint8Array, sharp: Float32Array, inliers: Uint16Array, band (flicker stripes,
 // js/band.js; null if not measured), glow: { cx, cy, g, dark } per frame (glow centre, height units; glow amount; dark share),
-// frm: FRAMING_N per frame (core.js frameFraming: blown-out share, share of each edge the lit picture touches) }
+// frm: FRAMING_N per frame (core.js frameFraming: blown-out share, share of each edge the lit picture touches),
+// ev: 2 per frame (log brightness change since the frame before, share of the picture judged; js/light.js) }
 export async function analyseClip(clip, { roi = null, onProgress = () => {}, signal } = {}) {
   const [w, h] = analysisSize(clip);
   const ds = new Downscaler(w, h);
@@ -93,7 +94,7 @@ export async function analyseClip(clip, { roi = null, onProgress = () => {}, sig
   const idx = new Map();
   clip.times.forEach((t, i) => idx.set(Math.round(t * 1e6), i));
   const C = new Array(N).fill(null), ok = new Uint8Array(N), sharp = new Float32Array(N), inl = new Uint16Array(N);
-  const frm = new Float32Array(N * FRAMING_N);
+  const frm = new Float32Array(N * FRAMING_N), ev = new Float32Array(2 * N);
   const px = new Uint8Array(w * h), rgba = new Uint8Array(w * h * 4);
   let band = null;
   // small copies are read back without stalling: a few frames in flight between the GPU and the tracker
@@ -103,6 +104,7 @@ export async function analyseClip(clip, { roi = null, onProgress = () => {}, sig
   const onResult = r => {
     if (r) {
       C[r.i] = r.C; ok[r.i] = r.ok ? 1 : 0; inl[r.i] = r.inliers; sharp[r.i] = r.sharp; done++;
+      if (r.ev) { ev[2 * r.i] = r.ev[0]; ev[2 * r.i + 1] = r.ev[1]; }
       if (r.glow) { glow.cx[r.i] = r.glow[0]; glow.cy[r.i] = r.glow[1]; glow.g[r.i] = r.glow[2]; glow.dark[r.i] = r.glow[3]; }
     }
     if (wake) { const f = wake; wake = null; f(); }
@@ -144,7 +146,7 @@ export async function analyseClip(clip, { roi = null, onProgress = () => {}, sig
   // any frame the decoder never produced: hold previous camera
   for (let i = 0; i < N; i++) if (!C[i]) { C[i] = i ? C[i - 1].slice() : [1, 0, 0, 0]; ok[i] = 0; }
   // camera over blurred / lost frames is interpolated between the good frames either side
-  return { C: fillGaps(C, ok, clip.times), ok, sharp, inliers: inl, w, h, band, glow, frm };
+  return { C: fillGaps(C, ok, clip.times), ok, sharp, inliers: inl, w, h, band, glow, frm, ev };
 }
 
 // Output timeline: which source frame feeds each output tick.

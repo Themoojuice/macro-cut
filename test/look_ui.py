@@ -1,6 +1,6 @@
 """Look tab: presets toggle on/off, Off is a lossless bypass, sliders start at 0 (= preset), double-tap and
 Reset put them back, labels match what's rendered, undo covers preset taps, new clips start fresh,
-White balance / Light / Detail / Colour … sections, no Detail size, ⓘ explains a slider.
+Light / White balance / Detail / Colour … sections, no Detail size, ⓘ explains a slider.
 Usage: look_ui.py clip.mp4"""
 import asyncio, json, os, sys
 os.environ.setdefault('PLAYWRIGHT_BROWSERS_PATH', '/opt/pw-browsers')
@@ -28,8 +28,8 @@ async def main():
         await pg.click('.dock-item[data-tab="tab-look"]')
         look = lambda: pg.evaluate(f'JSON.stringify({S}.look)')
         active = lambda: pg.evaluate('[...document.querySelectorAll("#lookPresets .pill-btn.active")].map(b => b.dataset.preset).join(",")')
-        vals = lambda: pg.evaluate('[...document.querySelectorAll("#lookSliders input")].map(i => +i.value)')
-        labels = lambda: pg.evaluate('[...document.querySelectorAll("#lookSliders .control-label b")].map(b => b.textContent)')
+        vals = lambda: pg.evaluate('[...document.querySelectorAll("#lookSliders .look-row input")].map(i => +i.value)')
+        labels = lambda: pg.evaluate('[...document.querySelectorAll("#lookSliders .look-row .control-label b")].map(b => b.textContent)')
         settle = lambda: pg.wait_for_timeout(600)
         check('new clip starts at Natural, not a remembered Off', await active() == 'natural')
         check('all sliders start at 0', all(v == 0 for v in await vals()))
@@ -97,9 +97,9 @@ async def main():
         check('its preset lights up', await active() == 'pop')
         # sections, no Detail size, ⓘ
         secs = await pg.evaluate('[...document.querySelectorAll("#lookSliders .look-sec-head .t")].map(e => e.textContent)')
-        check(f'White balance / Light / Detail / Colour … sections ({secs})', secs[:4] == ['White balance', 'Light', 'Detail', 'Colour'])
+        check(f'Light / White balance / Detail / Colour … sections ({secs})', secs[:4] == ['Light', 'White balance', 'Detail', 'Colour'])
         names = await pg.evaluate('[...document.querySelectorAll("#lookSliders .look-row")].filter(r => !/(Hue|Sat|Lum)$/.test(r.dataset.key)).map(r => r.querySelector("span").firstChild.textContent.trim())')
-        check(f'slider names ({names})', names[:8] == ['Temperature', 'Tint', 'Exposure', 'Contrast', 'Brighten shadows', 'Calm bright areas', 'Whites', 'Blacks'] and 'Detail size' not in names and len(names) == 14)
+        check(f'slider names ({names})', names[:10] == ['Exposure', 'Contrast', 'Brighten shadows', 'Calm bright areas', 'Whites', 'Blacks', 'Clarity', 'Glow', 'Temperature', 'Tint'] and 'Detail size' not in names and len(names) == 16)
         await pg.click('#lookSliders .control-row:has-text("Sharpen") .look-info'); await pg.wait_for_timeout(300)
         check('ⓘ explains the slider', 'edges' in (await pg.evaluate('document.getElementById("toast").textContent')))
         await pg.click('#lookPresets [data-preset="natural"]'); await settle()

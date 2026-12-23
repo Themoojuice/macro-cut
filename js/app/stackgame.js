@@ -12,7 +12,7 @@ const ordinal = n => `#${n}`;
 
 // The look used to judge a stack: yours, minus sharpening / texture / smoothing (so a stronger Sharpen can't buy points;
 // colour and light stay, since exposure is judged as you'll see it).
-export const scoreLookOf = L => ({ ...L, cas: 0, detail: 0, denoise: 0 });
+export const scoreLookOf = L => ({ ...L, cas: 0, detail: 0, denoise: 0, clarity: 0, glow: 0 });
 
 async function thumbJpeg(blob, px = 320) {
   const bmp = await createImageBitmap(blob), k = px / Math.max(bmp.width, bmp.height);

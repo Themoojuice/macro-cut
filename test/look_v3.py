@@ -39,10 +39,10 @@ async def main():
         spread = lambda c: max(c) - min(c)
         # sections
         heads = await pg.evaluate('[...document.querySelectorAll(".look-sec-head .t")].map(x => x.textContent)')
-        check(f'sections in order ({heads})', heads == ['White balance', 'Light', 'Detail', 'Colour', 'Colour mixer', 'Colour wheels', 'Vignette'])
+        check(f'sections in order ({heads})', heads == ['Light', 'White balance', 'Detail', 'Colour', 'Colour mixer', 'Colour wheels', 'Vignette'])
         opened = await pg.evaluate('[...document.querySelectorAll(".look-sec.open")].map(x => x.dataset.sec)')
-        check(f'white balance, light, detail, colour open; mixer, wheels, vignette folded ({opened})', opened == ['wb', 'light', 'detail', 'colour'])
-        labels = await pg.evaluate('[...document.querySelectorAll("#lookSliders .look-row .control-label span")].slice(0, 14).map(x => x.firstChild.textContent.trim())')
+        check(f'white balance, light, detail, colour open; mixer, wheels, vignette folded ({opened})', opened == ['light', 'wb', 'detail', 'colour'])
+        labels = await pg.evaluate('[...document.querySelectorAll("#lookSliders .look-row .control-label span")].slice(0, 16).map(x => x.firstChild.textContent.trim())')
         check(f'editor names: Temperature, Tint, Saturation, Vibrance, Whites, Blacks ({labels})', all(x in labels for x in ['Temperature', 'Tint', 'Saturation', 'Vibrance', 'Whites', 'Blacks']))
         c0 = await card()
         check(f'grey card is visibly off before the fix ({[round(x) for x in c0]})', spread(c0) > 15)

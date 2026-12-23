@@ -39,7 +39,7 @@ async def main():
         print('identical:', norm(before) == norm(after), '| toast:', (await pg.inner_text('#toast'))[:120], '| chip:', await pg.inner_text('#compareTag'))
         # saved look: save part 2's look, apply to another clip
         await pg.click('.dock-item[data-tab="tab-look"]'); await pg.evaluate('window.__macrocut.seek(4.0)'); await pg.wait_for_timeout(300)
-        await pg.click('#myLooks .pill-btn:last-child'); await pg.fill('#lookName', 'Moody'); await pg.click('#btnSaveLookGo')
+        await pg.click('#btnSaveLook'); await pg.fill('#lookName', 'Moody'); await pg.click('#btnSaveLookGo')
         await load(OTHER)
         await pg.click('.dock-item[data-tab="tab-look"]'); await pg.click('#myLooks .pill-btn:first-child')
         print('look on other clip, exposure =', await pg.evaluate('window.__macrocut.lookNow().exposure'), '| other clip segments:', await pg.evaluate(f'{S}.segments.length'))
