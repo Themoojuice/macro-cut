@@ -26,6 +26,7 @@ function editState() {
     frame: state.frame, look: state.look, speed: state.speed, smoothSlow: state.smoothSlow,
     stab: { on: st.on, level: st.level, maxCrop: st.maxCrop, rotation: st.rotation, zoom: st.zoom, dark: st.dark },
     deband: state.deband,
+    even: state.even,
     joins: state.joins,
     sound: state.sound,
   });
@@ -54,6 +55,7 @@ function describeChange(a, b) {
   if (!eq('frame')) what.push('framing'); if (!eq('look')) what.push('look'); if (!eq('stab')) what.push('stabilise');
   if (!eq('speed') || !eq('smoothSlow')) what.push('speed');
   if (!eq('deband')) what.push('flicker stripes');
+  if (!eq('even')) what.push('even brightness');
   if (!eq('joins')) what.push('soft joins');
   if (!eq('sound')) what.push('sound');
   return [...new Set(what)].join(' + ') || 'edit';
@@ -68,6 +70,7 @@ function applyEditState(json) {
     state.frame = { ...p.frame }; state.look = normLook(p.look); state.speed = p.speed; state.smoothSlow = p.smoothSlow;
     Object.assign(state.stab, { dark: null }, p.stab);
     state.deband = { on: null, strength: 1, ...(p.deband || {}) };
+    state.even = { on: false, strength: 1, ...(p.even || {}) };
     state.joins = !!p.joins; syncBestBits();
     state.sound = { ...SOUND_DEFAULTS, ...(p.sound || {}) }; renderSound(); refreshSound();
     if (undoSegs) clearUndo();   // the auto-cut button's own one-shot undo is superseded
@@ -114,7 +117,7 @@ function snapshot() {
   if (a) {
     const C = new Float64Array(a.C.length * 4);
     a.C.forEach((m, i) => C.set(m, 4 * i));
-    ana = { C, ok: a.ok, sharp: a.sharp, inliers: a.inliers, w: a.w, h: a.h, band: a.band ? bandToJSON(a.band) : null, glow: a.glow || null, frm: a.frm || null };
+    ana = { C, ok: a.ok, sharp: a.sharp, inliers: a.inliers, w: a.w, h: a.h, band: a.band ? bandToJSON(a.band) : null, glow: a.glow || null, frm: a.frm || null, ev: a.ev || null };
   }
   const st = state.stab;
   return {
@@ -124,6 +127,7 @@ function snapshot() {
     frame: { ...state.frame }, look: cloneLook(state.look), speed: state.speed,
     stab: { on: st.on, level: st.level, maxCrop: st.maxCrop, rotation: st.rotation, zoom: st.zoom, roi: st.roi, roiMode: st.roiMode, dark: st.dark },
     deband: { ...state.deband },
+    even: { ...state.even },
     joins: state.joins || undefined,
     sound: { ...state.sound },
     inat: state.inat && state.inat.key === state.key ? { species: state.inat.species, place: state.inat.place, date: state.inat.date, label: state.inat.label } : undefined,
@@ -148,6 +152,7 @@ function applyProject(p) {
   if (typeof p.speed === 'number') state.speed = p.speed;
   if (p.stab) Object.assign(state.stab, { dark: null }, p.stab);
   state.deband = { on: null, strength: 1, ...(p.deband || {}) };
+  state.even = { on: false, strength: 1, ...(p.even || {}) };
   state.joins = !!p.joins;
   if (p.sound) state.sound = { ...SOUND_DEFAULTS, ...p.sound };
   if (p.inat) state.inat = { ...p.inat, key: state.key };
@@ -158,7 +163,9 @@ function applyProject(p) {
     const glow = a.glow && a.glow.cx && a.glow.cx.length === state.clip.times.length ? a.glow : null;
     // framing (blown out, cut off by the frame): measured from best bits on (older saves: best bits measures again)
     const frm = a.frm && a.frm.length === state.clip.times.length * 5 ? a.frm : null;
-    state.analysis = { C, ok: a.ok, sharp: a.sharp, inliers: a.inliers, w: a.w, h: a.h, band: bandFromJSON(a.band), glow, frm, old: !a.glow };
+    // brightness frame to frame: from 23 Dec 2026 on (older saves: Even out brightness measures again)
+    const ev = a.ev && a.ev.length === state.clip.times.length * 2 ? a.ev : null;
+    state.analysis = { C, ok: a.ok, sharp: a.sharp, inliers: a.inliers, w: a.w, h: a.h, band: bandFromJSON(a.band), glow, frm, ev, old: !a.glow };
   } else if (state.stab.on) state.stab.on = false;   // measurement missing: switch on again to re-measure
 }
 
@@ -179,9 +186,7 @@ function renderMyLooks() {
     };
     box.appendChild(b);
   }
-  const add = document.createElement('button'); add.className = 'pill-btn'; add.textContent = '＋ Save current look';
-  add.onclick = () => { $('saveLookRow').style.display = 'flex'; $('lookName').value = ''; $('lookName').focus(); };
-  box.appendChild(add);
+  box.style.display = box.children.length ? '' : 'none';   // no saved looks: no gap above the Light sliders
 }
 
 export function initHistory() {
@@ -204,11 +209,12 @@ export function initHistory() {
     state.segments = [{ start: 0, end: state.clip.duration }]; state.sel = 0; state.freezes = []; clearUndo();
     state.frame = { aspect: 'native', rot: 0, quarter: 0, zoom: 1, panX: 0, panY: 0 };
     state.look = defaultLook(); state.speed = 1; state.stab.on = false; state.stab.roi = null; state.stab.roiMode = 'all'; state.stab.dark = null;
-    state.deband = { on: null, strength: 1 }; state.joins = false; syncBestBits();
+    state.deband = { on: null, strength: 1 }; state.even = { on: false, strength: 1 }; state.joins = false; syncBestBits();
     state.sound = { ...state.sound, on: false, teachAt: null, bangs: state.sound.bangs === 'teach' ? 'auto' : state.sound.bangs };
     renderSegments(); syncControls(); updateStabChip(); invalidate(); renderSound(); refreshSound();
     toast('Started over. The shake measurement is kept, so switching Stabilise on is instant.', 3500);
   };
+  $('btnSaveLook').onclick = () => { $('saveLookRow').style.display = 'flex'; $('lookName').value = ''; $('lookName').focus(); };
   $('btnSaveLookGo').onclick = () => {
     const name = $('lookName').value.trim() || `Look ${savedLooks().length + 1}`;
     const list = savedLooks().filter(x => x.name !== name);

@@ -18,7 +18,7 @@ self.onmessage = e => {
     lastI = m.i;
     let b = null;
     try { b = probe.push(px, r.C, r.ok); store[m.i] = b.prof ? { prof: b.prof, shift: b.shift } : null; } catch (err) { b = null; }
-    self.postMessage({ type: 'result', i: m.i, C: r.C, ok: r.ok, inliers: r.inliers, sharp: frameSharpness(g, w, h), glow: b ? b.glow : null, buf: m.buf }, [m.buf]);
+    self.postMessage({ type: 'result', i: m.i, C: r.C, ok: r.ok, inliers: r.inliers, sharp: frameSharpness(g, w, h), glow: b ? b.glow : null, ev: b ? b.ev : null, buf: m.buf }, [m.buf]);
   } else if (m.type === 'fit') {
     let model = null;
     try { model = fitBands(store, m.times, { n: probe.n, nb: probe.nb, q }); } catch (err) { model = { found: false, why: String(err && err.message || err) }; }

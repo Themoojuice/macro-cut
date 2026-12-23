@@ -58,7 +58,8 @@ export class BandProbe {
   }
   // gray: Uint8Array | Float32Array (0…255), C: the tracker's camera for this frame ([a, b, tx, ty], frame → world,
   // height-normalised units) or null, ok: whether the tracker trusted it.
-  // Returns { prof: Int16Array(len) | null, shift: δ (fraction of the sensor's rows) | NaN, glow: [cx, cy, glow, dark] }.
+  // Returns { prof: Int16Array(len) | null, shift: δ (fraction of the sensor's rows) | NaN, glow: [cx, cy, glow, dark],
+  // ev: [log brightness change since the frame before on the same bits of the scene, share of the picture judged] }.
   push(gray, C, ok = true) {
     const { w, h } = this, N = w * h;
     // ── glow and darkness (for "steady on a black background"): brightness-weighted centre of the glowing parts ──
@@ -74,7 +75,7 @@ export class BandProbe {
     }
     const glow = sw > 0 ? [((sx / sw + 0.5) - w / 2) / h, ((sy / sw + 0.5) - h / 2) / h, sw / (N * 230), dark / N] : [NaN, NaN, 0, dark / N];
     // ── stripes: row profile of log(now / before), the previous frame lined up on this one ──
-    let prof = null, shift = NaN;
+    let prof = null, shift = NaN, ev = [0, 0];
     const prev = this.prev, pc = this.prevC;
     if (prev && pc && C && (ok || this.prevOk)) {
       const rel = compose(invert(pc), C);   // this frame's (normalised) point → where it was in the previous frame
@@ -84,6 +85,7 @@ export class BandProbe {
       const ox = -(w / 2 - 0.5) / h, oy = -(h / 2 - 0.5) / h;   // pixel (0, 0) in normalised units
       const X0 = (a * ox - b * oy) * h + tx, Y0 = (b * ox + a * oy) * h + ty;
       const dXx = a, dYx = b, dXy = -b, dYy = a;   // per pixel step in x and in y
+      ev = this.exposureStep(gray, prev, X0, Y0, a, b);
       const hist = this.hist, cnt = this.cnt, row = this.row, brow = this.brow, lg = this.lg, n = this.n, nb = this.nb, edge = this.edge;
       hist.fill(0); cnt.fill(0);
       const k = HB / (2 * HR);
@@ -134,7 +136,32 @@ export class BandProbe {
     if (!this.prev) this.prev = new Float32Array(N);
     for (let i = 0; i < N; i++) this.prev[i] = gray[i];
     this.prevC = C ? C.slice() : null; this.prevOk = !!ok;
-    return { prof, shift, glow };
+    return { prof, shift, glow, ev };
+  }
+  // Brightness change of the whole picture since the frame before (light.js: Even out brightness). Every other pixel;
+  // interquartile mean of log(now / before). Both frames are read half the leftover sub-pixel shift away from their own
+  // pixel grid, in opposite directions, so both are softened equally: reading only the older one between pixels makes
+  // the result creep (measured: 0.14 stops in 25 s of real footage; this way 0.001).
+  exposureStep(cur, prev, X0, Y0, a, b) {
+    const { w, h } = this, B = 256, R = 0.6, k = B / (2 * R), sum = this.evS || (this.evS = new Float64Array(B)), num = this.evN || (this.evN = new Uint32Array(B));
+    sum.fill(0); num.fill(0);
+    let n = 0, tot = 0;
+    const at = (g, X, Y) => { const xi = X | 0, yi = Y | 0, fx = X - xi, fy = Y - yi, j = yi * w + xi; return (g[j] * (1 - fx) + g[j + 1] * fx) * (1 - fy) + (g[j + w] * (1 - fx) + g[j + w + 1] * fx) * fy; };
+    for (let y = 3; y < h - 3; y += 2) for (let x = 3; x < w - 3; x += 2) {
+      tot++;
+      const X = X0 + a * x - b * y, Y = Y0 + b * x + a * y;
+      if (!(X >= 2 && Y >= 2 && X < w - 3 && Y < h - 3)) continue;
+      const hx = (X - Math.floor(X)) / 2, hy = (Y - Math.floor(Y)) / 2, v = at(cur, x - hx, y - hy), p = at(prev, X - hx, Y - hy), m = (v + p) / 2;
+      if (m < LO || m > 235) continue;
+      const i = y * w + x, j = Math.round(Y) * w + Math.round(X);
+      if (Math.abs(cur[i + 1] - cur[i - 1]) + Math.abs(cur[i + w] - cur[i - w]) + Math.abs(prev[j + 1] - prev[j - 1]) + Math.abs(prev[j + w] - prev[j - w]) > 0.16 * m) continue;
+      const d = Math.log((v + 1) / (p + 1)), q = Math.min(B - 1, Math.max(0, Math.floor((d + R) * k)));
+      sum[q] += d; num[q]++; n++;
+    }
+    if (n < 50) return [0, 0];
+    const q1 = n / 4, q3 = 3 * n / 4; let acc = 0, s = 0;
+    for (let q = 0; q < B && acc < q3; q++) { const c = num[q]; if (!c) continue; const lo = Math.max(acc, q1), hi = Math.min(acc + c, q3); if (hi > lo) s += (hi - lo) * sum[q] / c; acc += c; }
+    return [s / (q3 - q1), n / tot];
   }
 }
 

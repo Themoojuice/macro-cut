@@ -171,8 +171,8 @@ async function main() {
   const A = clip.dispW / clip.dispH;
   const st = computeStabilisation({ C: null, times: clip.times, mode: 'smooth', sigma: 1, strength: 1, rotation: true, zoom: true, maxCrop: 0.22, A, Ao: A, quarter: 0, rot: 0, zoomUser: 1, panX: 0, panY: 0 });
   const look = resolveLook(defaultLook());
-  // white balance, whites/blacks, colour mixer, colour wheels and vignette all in use (Look v3, 17 Dec)
-  const LOOK_V3_ALL = { ...look, temp: 0.3, wbTint: 0.1, whites: 0.2, blacks: -0.2, vignette: -0.4, greenSat: -0.4, greenLum: -0.3, redSat: 0.3, orangeHue: 0.2, shadeX: 0.2, shadeY: -0.3, lightX: 0.1, lightY: 0.2 };
+  // white balance, whites/blacks, colour mixer, colour wheels and vignette all in use (Look v3, 17 Dec), plus Clarity and Glow (23 Dec)
+  const LOOK_V3_ALL = { ...look, temp: 0.3, wbTint: 0.1, whites: 0.2, blacks: -0.2, vignette: -0.4, greenSat: -0.4, greenLum: -0.3, redSat: 0.3, orangeHue: 0.2, shadeX: 0.2, shadeY: -0.3, lightX: 0.1, lightY: 0.2, clarity: 0.5, glow: 0.5 };
   const plan = (w, h, x = {}) => ({ segments: [{ start: 0, end: Math.min(clip.duration, OUT_SECS) }], speed: 1, fps: FPS, outW: even(w), outH: even(h), M: st.M, look, audio: false, sound: null, interp: false, denoise: false, focus: null, C: null, route: 'gpu', ...x });
 
   // ── reading a finished frame back from the GPU, on its own (js/readback-probe.js) ──
@@ -194,7 +194,7 @@ async function main() {
     { id: 'A', label: `${H}p · route A · strict size (normal)`, wh: sc(1), x: { bitrateMode: 'constant' } },
     { id: 'O', label: `${H}p · like A, first look (before 16 Dec)`, wh: sc(1), x: { bitrateMode: 'constant', Renderer: RendererV1, look: LOOK_V1 }, extra: true },
     { id: 'P', label: `${H}p · like A, Look v2 as first shipped (16 Dec)`, wh: sc(1), x: { bitrateMode: 'constant', Renderer: RendererV2, look: { ...look, warmth: 0, tint: 0 } }, extra: true },
-    { id: 'V', label: `${H}p · like A, every Look v3 control on`, wh: sc(1), x: { bitrateMode: 'constant', look: LOOK_V3_ALL }, extra: true },
+    { id: 'V', label: `${H}p · like A, every Look control on`, wh: sc(1), x: { bitrateMode: 'constant', look: LOOK_V3_ALL }, extra: true },
     { id: 'N', label: `${H}p · like A, look off`, wh: sc(1), x: { bitrateMode: 'constant', look: { ...NEUTRAL } } },
     { id: 'K', label: `${H}p · like A, 1 frame in flight`, wh: sc(1), x: { bitrateMode: 'constant', outq: 1 }, extra: true },
     { id: 'L', label: `${H}p · like A, 6 frames in flight`, wh: sc(1), x: { bitrateMode: 'constant', outq: 6 }, extra: true },

@@ -1,6 +1,6 @@
 // MacroCut: the Look tab (Look v3, 17 Dec 2026): sections that fold away, white balance with tap-to-pick white and a
 // "filmed at the wrong kelvin" fix, light, detail, colour, an 8-colour mixer, shadow / midtone / highlight colour wheels,
-// vignette, and a live histogram over the picture.
+// vignette, and a live histogram over the picture. Light tools (Auto light, Even out brightness): lighttools.js.
 // Part of the app split out of js/app.js; controls.js builds it from initControls() and re-exports what others use.
 import { baseOf, oneSided, hasTweaks, HSL_BANDS, KEYS, GRADE_KEYS, neutralise, tempFor, filmedAt } from '../look.js';
 import { $, currentM, lookAtTime, onDrawn, persist, renderScope, renderer, requestDraw, state, toast, view, editableLook, effLook } from './base.js';
@@ -11,10 +11,10 @@ import { $, currentM, lookAtTime, onDrawn, persist, renderScope, renderer, reque
 const BAND_LABEL = { red: 'Reds', orange: 'Oranges', yellow: 'Yellows', green: 'Greens', aqua: 'Aquas', blue: 'Blues', purple: 'Purples', magenta: 'Magentas' };
 const BAND_RGB = { red: '#e5484d', orange: '#f28c28', yellow: '#efcf2f', green: '#46b450', aqua: '#2bc5c5', blue: '#3b74e0', purple: '#8e5bd9', magenta: '#d94bb4' };
 const BAND_ORDER = HSL_BANDS;
-// sections: [id, title, open by default, slider rows [key, label]]
+// sections: [id, title, open by default, slider rows [key, label]]. Light first: it's what gets adjusted most.
 const SECTIONS = [
+  ['light', 'Light', true, [['exposure', 'Exposure'], ['contrast', 'Contrast'], ['shadows', 'Brighten shadows'], ['highlights', 'Calm bright areas'], ['whites', 'Whites'], ['blacks', 'Blacks'], ['clarity', 'Clarity'], ['glow', 'Glow']]],
   ['wb', 'White balance', true, [['temp', 'Temperature'], ['wbTint', 'Tint']]],
-  ['light', 'Light', true, [['exposure', 'Exposure'], ['contrast', 'Contrast'], ['shadows', 'Brighten shadows'], ['highlights', 'Calm bright areas'], ['whites', 'Whites'], ['blacks', 'Blacks']]],
   ['detail', 'Detail', true, [['cas', 'Sharpen'], ['detail', 'Hair & texture'], ['denoise', 'Smooth background']]],
   ['colour', 'Colour', true, [['saturation', 'Saturation'], ['vibrance', 'Vibrance']]],
   ['mixer', 'Colour mixer', false, BAND_ORDER.flatMap(b => [[`${b}Hue`, 'Hue'], [`${b}Sat`, 'Saturation'], [`${b}Lum`, 'Brightness']])],
@@ -28,6 +28,8 @@ const LOOK_HINT = {
   exposure: 'Like the camera\'s exposure: brighter or darker in stops (±50 = 1 stop). Bright areas roll off smoothly instead of burning out.',
   whites: 'Moves only the very brightest parts. Right makes whites brighter (they can blow out), left pulls them back.',
   blacks: 'Moves only the darkest parts. Left makes blacks deeper and punchier, right lifts them for a softer, faded look.',
+  clarity: 'Shape and depth: brings out the shading of the body and legs, good for flat light. Leaves outlines alone, so no halos. Left is softer and dreamier.',
+  glow: 'A soft glow around the bright parts, as if lit from within. Made for UV clips on black. In daylight only glints brighter than the rest of the picture glow, so expect a shimmer at most.',
   cas: 'Crisper fine edges. Grain in the blurry background isn\'t sharpened.',
   detail: 'Makes hairs, eye facets and leaf texture stand out without outlining the spider.',
   denoise: 'Irons out grain and blotchy compression in the out-of-focus background; the spider is left alone. Little to do on an already clean background.',
@@ -284,6 +286,7 @@ export function buildLookPanel() {
     head.onclick = () => { const o = !sec.classList.contains('open'); sec.classList.toggle('open', o); const s = store.get(KEY_OPEN, {}); s[id] = o; store.set(KEY_OPEN, s); };
     sec.append(head, body); host.appendChild(sec); sectionEls[id] = sec;
     if (id === 'wb') wbExtras(body);
+    if (id === 'light') { const r = document.createElement('div'); r.id = 'autoLightRow'; body.append(r); }   // js/app/lighttools.js fills these
     if (id === 'mixer') {
       const sw = document.createElement('div'); sw.className = 'mixer-bands'; sw.id = 'lookMixerBands';
       for (const b of BAND_ORDER) {
@@ -332,6 +335,7 @@ export function buildLookPanel() {
       body.appendChild(row);
       lookRows.push({ key, row, inp, b, band: bandOf });
     }
+    if (id === 'light') { const r = document.createElement('div'); r.id = 'evenBox'; body.append(r); }
   }
   document.querySelectorAll('#lookPresets .pill-btn').forEach(btn => btn.onclick = () => {
     const L = editableLook(), p = btn.dataset.preset;
@@ -354,4 +358,4 @@ export function lookTabShown() {
   syncScopeBox();
 }
 
-export { KEYS, lookChanged, syncLookUI };
+export { KEYS, beginEdit, lookChanged, setAdj, syncLookUI };
