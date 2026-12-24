@@ -1,0 +1,14 @@
+import assert from 'node:assert/strict';
+import { cfgWords, clock, cloneCfg, defaultCfg, filmedAt, isClip, normCfg, setPreset, setSlider, sliderOf } from '../js/clipcfg.js';
+import { resolveLook } from '../js/look.js';
+const c = defaultCfg(); c.level = 'max'; setSlider(c, 'cas', 80); setSlider(c, 'exposure', -20);
+assert.equal(sliderOf(c, 'cas'), 80); assert.ok(resolveLook(c.look).cas > 0.8); assert.ok(resolveLook(c.look).exposure < -0.3);
+assert.deepEqual(cfgWords(c), ['Max steady', 'Exposure −20', 'Sharpen +80']);
+const d = cloneCfg(c); setSlider(d, 'cas', 0); assert.equal(sliderOf(c, 'cas'), 80, 'a copy is a copy'); assert.equal(sliderOf(d, 'cas'), 0);
+setPreset(c, 'pop'); assert.equal(c.look.preset, 'pop'); assert.equal(sliderOf(c, 'cas'), 80, 'a new preset keeps the sliders');
+setPreset(c, 'off'); assert.equal(sliderOf(c, 'cas'), 0); setSlider(c, 'exposure', 10);
+assert.ok(!c.look.off && c.look.preset === null && !resolveLook(c.look).cas, 'a slider on "as filmed" starts from the clip as filmed');
+assert.deepEqual(normCfg(JSON.parse(JSON.stringify(d))), d); assert.deepEqual(normCfg({ level: 'x', look: 3 }), defaultCfg());
+assert.equal(new Date(filmedAt('20261223_180302.mp4')).getHours(), 18); assert.equal(filmedAt('VID_20261399_990000.mp4'), null); assert.equal(filmedAt('leaf.mp4'), null);
+assert.ok(isClip('a.MP4') && !isClip('MacroCut_a.mp4') && !isClip('a.jpg')); assert.equal(clock(133), '2:13');
+console.log('clipcfg ok');

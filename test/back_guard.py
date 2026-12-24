@@ -89,6 +89,7 @@ async def main():
         # ── 4. a batch holds the page from start to end ──
         await pg.goto(APP); await pg.wait_for_timeout(800); saved.clear()
         await pg.set_input_files('#fileInput', SMALL); await pg.wait_for_timeout(600)
+        await pg.wait_for_function('window.__macrocutBatch.page.items.length && !window.__macrocutBatch.state.securing', timeout=120000); await pg.click('#btnClipsNext')
         await pg.click('#batchRes .pill-btn >> text=Small · 720p')
         await pg.click('#btnBatchGo')
         await pg.wait_for_function('window.__macrocutBatch.state.running', timeout=10000)
@@ -96,7 +97,7 @@ async def main():
         check('batch running: held', await pg.evaluate(SPARE) and await pg.evaluate(BLOCKS))
         await pg.wait_for_function('window.__macrocutBatch.state.rows.some(r => r.state === "rendering")', timeout=600000)
         await pg.evaluate('history.back()'); await pg.wait_for_timeout(800)
-        check('batch: Back stays, and the note is about the batch', await pg.evaluate('window.__sameDoc === 2') and 'steadied' in await pg.inner_text('#guardNote'))
+        check('batch: Back stays, and the note is about the batch', await pg.evaluate('window.__sameDoc === 2') and 'clips are still being made' in await pg.inner_text('#guardNote'))
         # between clips (one export ended, the next not started) it stays held
         seen_free = await pg.evaluate(f'''new Promise(res => {{
           let free = false; const t = setInterval(() => {{

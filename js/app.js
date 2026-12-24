@@ -11,6 +11,7 @@ import { initBestBits } from './app/bestbits.js';
 import { initLightTools } from './app/lighttools.js';
 import { initExport } from './app/export.js';
 import { initBatch } from './app/batch.js';
+import { initClips } from './app/clips.js';
 import { initHistory } from './app/history.js';
 import { initBoot } from './app/boot.js';
 
@@ -25,5 +26,6 @@ initBestBits();
 initLightTools();
 initExport();
 initBatch();
+initClips();
 initHistory();
 initBoot();
