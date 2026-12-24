@@ -55,6 +55,7 @@ async function readFrames() {
   return frames;
 }
 
+// Resolves true when the light was judged (and set).
 async function runAutoLight() {
   if (busy || !state.clip || state.analysing) { if (state.analysing) toast('Still measuring the clip: try again in a moment', 2000); return; }
   busy = true; pause();
@@ -64,13 +65,14 @@ async function runAutoLight() {
     const frames = await readFrames();
     if (state.key !== key) return;   // another clip was opened meanwhile
     const now = effLook(), res = frames.length ? autoLight(frames, now.off ? { preset: null, adj: {} } : now) : null;
-    if (!res) { toast('Couldn\'t judge the light here: the picture is almost black.', 3500); return; }
+    if (!res) { toast('Couldn\'t judge the light here: the picture is almost black.', 3500); return false; }
     const L = beginEdit(), said = [];
     for (const [k, v] of Object.entries(res.adj)) { setAdj(L, k, v); if (Math.abs(v) >= 0.015) said.push([k, v]); }
     lookChanged(); requestDraw();
     said.sort((a, b) => Math.abs(b[1]) - Math.abs(a[1]));
     const list = said.slice(0, 4).map(([k, v]) => `${NAMES[k]} ${v > 0 ? '+' : '−'}${Math.abs(Math.round(v * 100))}`).join(', ');
     toast(said.length ? `✨ Auto light: ${list}${said.length > 4 ? '…' : ''}${partMode() ? ' (this part)' : ''}${res.dark ? '. Judged on the spider, not the black.' : ''}` : '✨ Already well lit: nothing needed changing.', 4500);
+    return true;
   } catch (e) { console.error(e); toast(lostAccess(e) ? LOST_ACCESS : 'Auto light failed: ' + e.message, 5000); }
   finally { busy = false; btn.disabled = false; btn.textContent = was; }
 }

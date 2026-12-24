@@ -30,6 +30,14 @@ export const saveStackEntry = e => tx('readwrite', s => s.put(e, e.id));
 export const deleteStackEntry = id => tx('readwrite', s => s.delete(id));
 export const loadStackEntries = () => tx('readonly', s => s.getAll(STACK_RANGE())).then(a => a || []);
 
+// The clip queue: small pictures of clips (so a folder opens quickly the next time), and the folder with its settings
+// (a folder handle can be stored; Chrome asks again before it can be read).
+export const saveThumb = (key, t) => tx('readwrite', s => s.put(t, 'thumb:' + key));
+export const loadThumb = key => tx('readonly', s => s.get('thumb:' + key));
+const QUEUE = '__clip_queue__';
+export const saveQueue = q => tx('readwrite', s => s.put(q, QUEUE));
+export const loadQueue = () => tx('readonly', s => s.get(QUEUE));
+
 const LOOKS = 'macrocut.looks';
 export function savedLooks() { try { return JSON.parse(localStorage.getItem(LOOKS) || '[]'); } catch (e) { return []; } }
 export function setSavedLooks(list) { try { localStorage.setItem(LOOKS, JSON.stringify(list)); } catch (e) { /* storage full / blocked */ } }

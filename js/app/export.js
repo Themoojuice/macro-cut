@@ -18,7 +18,7 @@ let lastDiag = null, testShown = false;   // speed report of the last export; hi
 let exportAbort = null, exportResult = null, madeLast = null;   // madeLast: the size the video just made was made for
 let runExportFn = null;   // set in initExport(): the export itself, also used by a batch (js/app/batch.js)
 // One export of the clip that's open, for a batch: { ok, name, blob, secs } when done, { ok: false, error } when it
-// failed, null when cancelled. opt: { onProgress(p) }. No per-clip chime; the batch chimes once at the end.
+// failed, null when cancelled. opt: { onProgress(p), save(blob, name) → where it went }. No per-clip chime; the batch chimes once at the end.
 const batchExport = (k, opt = {}) => runExportFn(k, { ...opt, batch: true });
 const stopExport = () => { if (exportAbort) exportAbort.abort(); };
 const FOCUS_HINT = {
@@ -337,7 +337,7 @@ export function initExport() {
       exportResult = { blob: res.blob, name };
       lastExport = { blob: res.blob, name, at: Date.now() };
       saveLastExport(lastExport).catch(e => console.warn('could not keep last export', e));
-      download(res.blob, name);   // save straight away: no extra tap needed
+      const savedIn = opt.save ? await opt.save(res.blob, name) : (download(res.blob, name), 'downloads');   // save straight away: no extra tap needed
       const secs = (performance.now() - t0) / 1000, C = res.timing && res.timing.clock;
       let where = '';
       if (C && C.total > 3000) {
@@ -354,7 +354,7 @@ export function initExport() {
       if (!opt.batch) finishedAlert(true, `${name} is saved to Downloads.`);
       exportAbort = null; awake();
       await resume();
-      return { ok: true, name, blob: res.blob, secs };
+      return { ok: true, name, blob: res.blob, secs, savedIn };
     } catch (e) {
       console.error(e);
       const away = wasHidden || !!(e && e.gpuLost), lost = e && (e.name === 'NotReadableError' || e.name === 'NotFoundError' || /could not be read|could not be found/i.test(e.message || ''));
