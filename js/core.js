@@ -630,7 +630,7 @@ export function framingBase(A, Ao, quarter = 0) {
  *   A, Ao, rot (rad), zoomUser (>=1), panX, panY, maxCrop (fraction, e.g. 0.2)
  * }
  * returns { M: Float64Array(N*4) output-norm → source-display-norm similarity per frame,
- *           Z, cropPct, limitedFrames }
+ *           Z, cropPct (what steadying itself zooms in by: not your own Zoom or tilt), limitedFrames }
  */
 export function computeStabilisation(o) {
   const N = o.times.length;
@@ -724,7 +724,7 @@ export function computeStabilisation(o) {
     const m = compose(haveStab ? W[i] : IDENT, F);
     M[4 * i] = m[0]; M[4 * i + 1] = m[1]; M[4 * i + 2] = m[2]; M[4 * i + 3] = m[3];
   }
-  return { M, Z, zFloor, cropPct: (1 - 1 / Z) * 100, limitedFrames: adjusted, touchingFrames: touching, paths };
+  return { M, Z, zFloor, cropPct: (1 - zFloor / Z) * 100, limitedFrames: adjusted, touchingFrames: touching, paths };
 }
 
 // Clamp a pan so that the un-stabilised view fits at zoom z.

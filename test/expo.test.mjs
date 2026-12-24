@@ -1,8 +1,8 @@
 // Even out brightness (js/expo.js) and its measurement (js/band.js exposureStep), on a made-up scene whose exposure is
 // known: a camera with a highlight shoulder, someone riding the exposure ±2 stops, noise, a lens that darkens the edges.
 // usage: node test/expo.test.mjs   (about 20 s)
-import { BINS, EV_N, NQ, PER_STOP, blownSecs, exposureSwing, fitExposure, fromHdr, responseCurve, shiftTable, usualLevel } from '../js/expo.js';
-import { BandProbe } from '../js/band.js';
+import { BINS, EV_N, LINK, NQ, PER_STOP, blownSecs, exposureSwing, fitExposure, fromHdr, responseCurve, shiftTable, usualLevel } from '../js/expo.js';
+import { BandProbe, alignPatches, findPatches } from '../js/band.js';
 
 let fails = 0;
 const check = (name, ok, extra = '') => { console.log(`${ok ? 'PASS' : 'FAIL'} ${name}${extra ? '  ' + extra : ''}`); if (!ok) fails++; };
@@ -61,6 +61,24 @@ const drift = k => [100 + 0.37 * k, 80 + 0.21 * k];
   const c = film(240, ride, drift, 0, k => k > 78 && k < 90), e = err(fitExposure(c.ev).E, c.truth);
   check('tracker lost for 0.4 s in the middle of a change', e < 0.5, `worst ${e.toFixed(2)} stops`);
 }
+{   // the phone hops to another lens: the picture jumps a third of its height in one frame, onto something brighter, and the tracker loses it
+  const c = film(240, () => 0, k => (k < 120 ? [100 + 0.3 * k, 80] : [140 + 0.3 * k, 138]), 0, k => k === 120), sw = exposureSwing(fitExposure(c.ev).E, c.times);
+  check('a lens hop is not an exposure change', sw.range < 0.15 && sw.jump < 0.15, `${sw.range.toFixed(2)} stops, jump ${sw.jump.toFixed(2)}`);
+}
+{   // …and one that comes with a real change
+  const c = film(240, t => (t < 4 ? 0 : 1), k => (k < 120 ? [100 + 0.3 * k, 80] : [140 + 0.3 * k, 138]), 0, k => k === 120), e = err(fitExposure(c.ev).E, c.truth);
+  check('a lens hop together with a 1-stop change', e < 0.2, `worst ${e.toFixed(2)} stops`);
+}
+{   // references: a minute of slow swaying, exposure held. Small errors must not add up
+  const N = 900, c = film(N, () => 0, k => [150 + 40 * Math.sin(k / 47), 120 + 25 * Math.sin(k / 31)], 1.2), f = fitExposure(c.ev), sw = exposureSwing(f.E, c.times); let refs = 0; for (let k = 0; k < N; k++) if (c.ev[k * EV_N + LINK] > 90) refs++;
+  check('30 s of swaying: frames are compared with ones over 3 s old, and nothing drifts', refs > N / 6 && sw.range < 0.08, `${refs} comparisons, ${sw.range.toFixed(3)} stops`);
+}
+{   // lining two patch maps up
+  const c = film(2, t => (t > 0 ? 0.7 : 0), k => [100 + 37 * k, 80 - 22 * k]), pr = new BandProbe(w, h, 0), a = pr.patches(c.frames[1]), b = pr.patches(c.frames[0]), A0 = findPatches(a, b, w, h), A = A0 && alignPatches(a, b, w, h, A0);
+  check('a lost view is found again, to a fraction of a pixel, whatever the exposure', !!A && Math.abs(A[4] + A[0] * w / 2 + A[1] * h / 2 - w / 2 - 37) < 0.5 && Math.abs(A[5] + A[2] * w / 2 + A[3] * h / 2 - h / 2 + 22) < 0.5, A && A.map(v => v.toFixed(2)).join(' '));
+  const o = film(1, () => 0, () => [500, 500]), z = findPatches(a, pr.patches(o.frames[0]), w, h), Z = z && alignPatches(a, pr.patches(o.frames[0]), w, h, z); if (Z) pr.exposureStep(a, pr.patches(o.frames[0]), Z);
+  check('a different place is not taken for the same one', !Z || pr.spread > 0.15, Z ? `disagree ${pr.spread.toFixed(2)}` : 'not found');
+}
 {   // the table
   const F = responseCurve(Float32Array.from([1.05, 1.1, 1.1, 1.08, 1.04, 1, 0.9, 0.72, 0.52, 0.28, 0.1])), id = shiftTable(F, 0), up = shiftTable(F, 0.6), down = shiftTable(F, -0.6);
   check('no shift: nothing changes', id.every((v, i) => Math.abs(v - i) < 0.01));
@@ -85,7 +103,7 @@ const drift = k => [100 + 0.37 * k, 80 + 0.21 * k];
 {   // odd input
   const none = fitExposure(new Float32Array(20 * EV_N)); check('nothing to go on: no change, no NaN', none.E.every(v => v === 0) && none.F.every(Number.isFinite));
   const one = fitExposure(new Float32Array(EV_N)); check('a single frame', one.E.length === 1 && one.E[0] === 0);
-  check('per frame: changes, shares, brightness spread', EV_N === 2 * BINS + NQ);
+  check('per frame: changes, shares, brightness spread; then the reference', LINK === 2 * BINS + NQ && EV_N === LINK + 1 + 2 * BINS);
 }
 console.log(fails ? `${fails} FAILED` : 'all passed');
 process.exit(fails ? 1 : 0);
