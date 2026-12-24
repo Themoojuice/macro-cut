@@ -1414,5 +1414,10 @@ export class Renderer extends Base {
       gl.scissor(xs, 0, w - xs, h); gl.uniform1i(u.u_raw, 0); this.draw(this.outFB, w, h);
       gl.disable(gl.SCISSOR_TEST);
     } else this.draw(this.outFB, w, h);
+    if (opts.bars) {   // black either side of a clip that's another shape than the video it's joined into
+      const [bx, by] = opts.bars; gl.bindFramebuffer(gl.FRAMEBUFFER, this.outFB); gl.enable(gl.SCISSOR_TEST); gl.clearColor(0, 0, 0, 1);
+      for (const r of [[0, 0, bx, h], [w - bx, 0, bx, h], [0, 0, w, by], [0, h - by, w, by]]) if (r[2] > 0 && r[3] > 0) { gl.scissor(...r); gl.clear(gl.COLOR_BUFFER_BIT); }
+      gl.disable(gl.SCISSOR_TEST);
+    }
   }
 }

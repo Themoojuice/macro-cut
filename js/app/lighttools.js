@@ -18,7 +18,7 @@ let busy = false;
 
 // Which frames to judge: spread over the kept parts (or the part being edited), on key frames where one is close by
 // (those decode on their own, so a 4K clip takes a moment, not seconds).
-function sampleTimes() {
+function sampleTimes(SAMPLES) {
   const c = state.clip, T = c.times, segs = partMode() ? [state.segments[activeSeg()]] : state.segments;
   const total = segs.reduce((x, s) => x + s.end - s.start, 0), keys = c.samples.filter(s => s.key).map(s => s.ts / 1e6), out = new Set();
   for (let j = 0; j < SAMPLES; j++) {
@@ -31,7 +31,7 @@ function sampleTimes() {
   return [...out].sort((a, b) => a - b);
 }
 
-async function readFrames() {
+async function readFrames(n = SAMPLES) {
   if (planDirty) recompute();
   const c = state.clip, frames = [];
   const A = $('view').width / $('view').height, W = A >= 1 ? 480 : Math.round(240 * A) * 2, H = A >= 1 ? Math.round(240 / A) * 2 : 480;
@@ -40,7 +40,7 @@ async function readFrames() {
   R.setSize(W, H);
   const read = () => { const p = new Uint8Array(W * H * 4); gl.bindFramebuffer(gl.FRAMEBUFFER, null); gl.readPixels(0, 0, W, H, gl.RGBA, gl.UNSIGNED_BYTE, p); return p; };
   try {
-    for (const i of sampleTimes()) {
+    for (const i of sampleTimes(n)) {
       const ts = Math.round(c.times[i] * 1e6), stop = new AbortController();
       await decodeRange(c, { fromUs: ts, toUs: ts, signal: stop.signal, onFrame: f => {
         const info = frameInfo(c, f), m = state.plan.M.subarray(4 * i, 4 * i + 4);
@@ -136,4 +136,4 @@ export function initLightTools() {
   syncEven();
 }
 
-export { runAutoLight, syncEven };
+export { readFrames, runAutoLight, syncEven };
