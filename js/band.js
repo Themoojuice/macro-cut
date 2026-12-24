@@ -24,7 +24,7 @@
 // The correction itself (js/gpu.js FS_DEBAND): out = (c + 1/255)·exp(−s(luma)·h(u, t)) − 1/255 on every channel,
 // applied to each decoded frame before anything else sees it.
 
-import { BINS, EDGES, EV_N, QUANT, frameStep } from './expo.js';
+import { BINS, EDGES, EV_N, LINK, QUANT, frameStep } from './expo.js';
 import { compose, invert, apply } from './core.js';
 
 export const BAND_V = 1;
@@ -36,6 +36,8 @@ function quantiles(g, qs, step) {
   return out;
 }
 const MOVING = 0.025;                // exposure change between two frames that counts as moving (log; about 2 stops a second). Lower drops too much evidence
+const FINDS = 200;                   // searches for a lost view per clip, at most (tens of ms each)
+const KEYS = 10, KEY_VIEW = 0.55, KEY_ZOOM = 1.3, KEY_FIT = 0.15;   // reference frames for the exposure: how many are kept, and when one still counts (link)
 const RIM = 0.6;                     // exposure is judged inside this (squared) radius; 1 = touching the frame's sides
 let LIN = null, ENC = null;          // brightness ↔ light tables for patches()
 const HB = 128, HR = 0.25;          // per-row histograms for the medians: 128 bins over ±0.25 (natural-log ratio)
@@ -65,6 +67,7 @@ export class BandProbe {
     }
     this.row = row; this.brow = brow;
     this.prev = null; this.prevC = null; this.prevOk = false;
+    this.finds = 0; this.k = -1; this.keys = []; this.key = null;   // reference frames for the exposure: { k, C, pat }
     this.lg = new Float32Array(256); for (let v = 0; v < 256; v++) this.lg[v] = Math.log(v + 1);
   }
   // gray: Uint8Array | Float32Array (0…255), C: the tracker's camera for this frame ([a, b, tx, ty], frame → world,
@@ -87,7 +90,7 @@ export class BandProbe {
     const glow = sw > 0 ? [((sx / sw + 0.5) - w / 2) / h, ((sy / sw + 0.5) - h / 2) / h, sw / (N * 230), dark / N] : [NaN, NaN, 0, dark / N];
     // ── stripes: row profile of log(now / before), the previous frame lined up on this one ──
     let prof = null, shift = NaN, ev = null;
-    const pat = this.patches(gray);
+    const pat = this.patches(gray); this.k++;
     const prev = this.prev, pc = this.prevC;
     if (prev && pc && C && (ok || this.prevOk)) {
       const rel = compose(invert(pc), C);   // this frame's (normalised) point → where it was in the previous frame
@@ -97,7 +100,7 @@ export class BandProbe {
       const ox = -(w / 2 - 0.5) / h, oy = -(h / 2 - 0.5) / h;   // pixel (0, 0) in normalised units
       const X0 = (a * ox - b * oy) * h + tx, Y0 = (b * ox + a * oy) * h + ty;
       const dXx = a, dYx = b, dXy = -b, dYy = a;   // per pixel step in x and in y
-      ev = ok && this.prevOk ? this.exposureStep(pat, this.prevPat, X0, Y0, a, b) : this.exposureStep(gray, prev, 0, 0, 1, 0, false);
+      ev = ok && this.prevOk ? this.exposureStep(pat, this.prevPat, [a, -b, b, a, X0, Y0]) : this.refind(pat, gray);
       const hist = this.hist, cnt = this.cnt, row = this.row, brow = this.brow, lg = this.lg, n = this.n, nb = this.nb, edge = this.edge;
       hist.fill(0); cnt.fill(0);
       const k = HB / (2 * HR);
@@ -146,13 +149,48 @@ export class BandProbe {
         shift = [dy, -dx, -dy, dx][this.q] / n;
       }
     }
-    if (!ev) ev = prev ? this.exposureStep(gray, prev, 0, 0, 1, 0, false) : new Float32Array(EV_N);
+    if (!ev) ev = prev ? this.refind(pat, gray) : new Float32Array(EV_N);
     ev.set(quantiles(gray, QUANT, 2), 2 * BINS);   // the picture's overall brightness: NQ points of its spread
+    if (!ok || !C) this.key = null; else if (!this.key || this.k % 3 === 0) this.link(pat, C, ev);   // every third frame will do
     // keep this frame for the next one (a copy: the caller reuses its buffer)
     if (!this.prev) this.prev = new Float32Array(N);
     for (let i = 0; i < N; i++) this.prev[i] = gray[i];
     this.prevPat = pat; this.prevC = C ? C.slice() : null; this.prevOk = !!ok;
     return { prof, shift, glow, ev };
+  }
+  // The tracker lost it: line the frame up with the one before by its patches, from where it was or by searching for it.
+  // Without that, all there is is how bright the two pictures are overall, and after a lens hop those show different things.
+  refind(pat, gray) {
+    const { w, h } = this, key = this.prevPat, tries = [() => [1, 0, 0, 1, 0, 0], () => (this.finds++ < FINDS ? findPatches(pat, key, w, h) : null)];
+    for (const from of tries) {
+      const A0 = from(), A = A0 && alignPatches(pat, key, w, h, A0); if (!A) continue;
+      const d = this.exposureStep(pat, key, A); if (this.spread < KEY_FIT) return d;
+    }
+    return this.exposureStep(gray, this.prev, null);
+  }
+  // The same comparison with a reference frame from (often many) seconds ago, so small errors can't pile up over
+  // thousands of frames. A reference is used for as long as it shows enough of the same place and its patches line up;
+  // then an older one that shows this place takes over, or else the frame before. Fills ev from LINK on: how many frames
+  // back the reference is (0 = none), the changes, the shares.
+  link(pat, C, ev) {
+    const { w, h } = this, k = this.k;
+    const against = key => {
+      const rel = compose(invert(key.C), C), z = Math.hypot(rel[0], rel[1]);
+      if (z > KEY_ZOOM || z < 1 / KEY_ZOOM || overlap(rel, w / h) < KEY_VIEW) return false;
+      const a = rel[0], b = rel[1], ox = -(w / 2 - 0.5) / h, oy = -(h / 2 - 0.5) / h;
+      const A = alignPatches(pat, key.pat, w, h, [a, -b, b, a, (a * ox - b * oy + rel[2]) * h + w / 2 - 0.5, (b * ox + a * oy + rel[3]) * h + h / 2 - 0.5]);
+      if (!A) return false;
+      const d = this.exposureStep(pat, key.pat, A), good = this.spread < KEY_FIT;
+      if (good) { ev[LINK] = k - key.k; for (let i = 0; i < 2 * BINS; i++) ev[LINK + 1 + i] = d[i]; }
+      return good;
+    };
+    if (this.key && against(this.key)) return;
+    const was = this.key; this.key = null;
+    for (const key of this.keys) if (key !== was && against(key)) { this.key = key; return; }
+    // a new one: the frame before, which was still tied to the old reference (or this frame, after losing track)
+    const nk = this.prevOk && this.prevC ? { k: k - 1, C: this.prevC, pat: this.prevPat } : { k, C: C.slice(), pat };
+    this.keys.push(nk); if (this.keys.length > KEYS) this.keys.splice(1, 1);   // the first one stays: clips often come back to where they began
+    this.key = nk; if (nk.k < k) against(nk);
   }
   // Average light around each pixel (a square of about 1/22 of the height), as a brightness 0…255. Exposure is judged on
   // these patches, not on single pixels: coming into focus, or a leg's edge a pixel off, only moves light around
@@ -175,15 +213,16 @@ export class BandProbe {
     }
     return out;
   }
-  // Brightness change since the frame before on the same bits of the scene, for each of BINS brightness ranges
+  // Brightness change since another frame on the same bits of the scene, for each of BINS brightness ranges
   // (js/expo.js: Even out brightness): interquartile mean of log(now / before) per range, on patches(). Both frames are
   // read half the leftover sub-pixel shift away from their own pixel grid, in opposite directions, so both are softened
-  // equally and the sum doesn't creep. Returns EV_N numbers: the changes, then the share of the picture behind each.
-  // aligned = false (tracker lost): compares the two frames' brightness distributions instead, at a low weight.
-  exposureStep(cur, prev, X0, Y0, a, b, aligned = true) {
+  // equally and the sum doesn't creep. A: [a, b, c, d, tx, ty], where a pixel (x, y) is in the other frame: (a·x + b·y + tx,
+  // c·x + d·y + ty). Returns EV_N numbers: the changes, then the share of the picture behind each. A = null (tracker
+  // lost): compares the two frames' brightness distributions instead, at a low weight.
+  exposureStep(cur, prev, A) {
     const { w, h } = this, H = 96, R = 0.7, k = H / (2 * R), out = new Float32Array(EV_N), cnt = new Uint32Array(BINS);
     const range = this.evR || (this.evR = Uint8Array.from({ length: 256 }, (_, v) => { let q = 0; while (q < BINS && v >= EDGES[q + 1]) q++; return v < EDGES[0] || q >= BINS ? 255 : q; }));
-    if (!aligned) {
+    if (!A) {
       const T = Array.from({ length: 24 }, (_, i) => 0.04 * (i + 1)), A = quantiles(cur, T, 3), B = quantiles(prev, T, 3), sd = new Float64Array(BINS);
       A.forEach((v, i) => { const r = range[Math.min(255, Math.round((v + B[i]) / 2))]; if (r < 255) { sd[r] += Math.log((v + 1) / (B[i] + 1)); cnt[r]++; } });
       for (let r = 0; r < BINS; r++) if (cnt[r]) { out[r] = sd[r] / cnt[r]; out[BINS + r] = 0.004 * cnt[r]; }
@@ -197,7 +236,7 @@ export class BandProbe {
     for (let y = M + 1; y < h - M - 1; y += S) for (let x = M + 1; x < w - M - 1; x += S) {
       // the middle of the frame, in this frame and in the last: a macro lens darkens the edges, and while the camera
       // pans, things sliding into that shade look like the exposure dropping (0.1 stops a frame on a reversed lens)
-      const X = X0 + a * x - b * y, Y = Y0 + b * x + a * y, ux = 2 * x / w - 1, uy = 2 * y / h - 1, vx = 2 * X / w - 1, vy = 2 * Y / h - 1;
+      const X = A[0] * x + A[1] * y + A[4], Y = A[2] * x + A[3] * y + A[5], ux = 2 * x / w - 1, uy = 2 * y / h - 1, vx = 2 * X / w - 1, vy = 2 * Y / h - 1;
       if (ux * ux + uy * uy > RIM || vx * vx + vy * vy > RIM) continue;
       tot++;
       if (!(X >= M + 1 && Y >= M + 1 && X < w - M - 2 && Y < h - M - 2)) continue;
@@ -206,14 +245,95 @@ export class BandProbe {
       const d = Math.log((v + 1) / (p + 1)), q = r * H + Math.min(H - 1, Math.max(0, Math.floor((d + R) * k)));
       sum[q] += d; num[q]++; cnt[r]++;
     }
+    let sp = 0, ns = 0;
     for (let r = 0; r < BINS; r++) {
       const n = cnt[r]; if (n < 12) continue;
-      const q1 = n / 4, q3 = 3 * n / 4, o = r * H; let acc = 0, s = 0;
-      for (let q = 0; q < H && acc < q3; q++) { const c = num[o + q]; if (!c) continue; const lo = Math.max(acc, q1), hi = Math.min(acc + c, q3); if (hi > lo) s += (hi - lo) * sum[o + q] / c; acc += c; }
-      out[r] = s / (q3 - q1); out[BINS + r] = n / tot;
+      const q1 = n / 4, q3 = 3 * n / 4, o = r * H; let acc = 0, s = 0, lo1 = 0, hi1 = 0;
+      for (let q = 0; q < H && acc < q3; q++) { const c = num[o + q]; if (!c) continue; if (acc <= q1) lo1 = q + (q1 - acc) / c; hi1 = q + Math.min(1, (q3 - acc) / c); const lo = Math.max(acc, q1), hi = Math.min(acc + c, q3); if (hi > lo) s += (hi - lo) * sum[o + q] / c; acc += c; }
+      out[r] = s / (q3 - q1); out[BINS + r] = n / tot; sp += n * (hi1 - lo1) / k; ns += n;
     }
+    this.spread = ns ? sp / ns : 9;   // how much the patches disagree (middle half, log): large when the two views don't line up
     return out;
   }
+}
+
+// Share of the middle of this frame that is also in the middle of the other one (rel: this → other, height units).
+function overlap(rel, asp) {
+  let c = 0, t = 0;
+  for (let y = -0.45; y < 0.5; y += 0.1) for (let x = -0.45; x < 0.5; x += 0.05) {
+    if (4 * (x * x + y * y) > RIM) continue;
+    const p = apply(rel, x * asp, y); t++; if (4 * ((p[0] / asp) ** 2 + p[1] ** 2) < RIM) c++;
+  }
+  return c / t;
+}
+// Where is this view in the other one, when the tracker has lost it? (The phone hopping to another lens moves the picture
+// by a third of its height in one frame.) Tries sizes ½–2× and shifts of up to 40% on coarse patch maps, every other
+// one first, then around the best. Returns [a, b, c, d, tx, ty] to start alignPatches from, or null.
+export function findPatches(cur, key, w, h) {
+  const c = Math.max(4, Math.round(h / 45)), W = Math.floor(w / c), H = Math.floor(h / c), small = g => {   // log brightness on a coarse grid
+    const o = new Float32Array(W * H); for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) o[y * W + x] = Math.log(g[(y * c + (c >> 1)) * w + x * c + (c >> 1)] + 8); return o;
+  };
+  const A = small(cur), B = small(key), dX = Math.round(0.2 * W) * 2, dY = Math.round(0.2 * H) * 2, seen = new Map();
+  const grid = q => {   // this frame's coarse points → the other frame's, enlarged about the middle
+    if (!seen.has(q)) { const z = 2 ** (q / 8), p = []; for (let y = 1; y < H - 1; y += 2) for (let x = 1; x < W - 1; x += 2) p.push(A[y * W + x], W / 2 + (x - W / 2) * z + 0.5, H / 2 + (y - H / 2) * z + 0.5); seen.set(q, Float32Array.from(p)); }
+    return seen.get(q);
+  };
+  let best = 0, at = null;
+  const look = (q, sx, sy) => {   // how alike the two are, whatever the exposure (correlation)
+    const p = grid(q); let n = 0, a = 0, b = 0, aa = 0, bb = 0, ab = 0;
+    for (let i = 0; i < p.length; i += 3) { const X = Math.floor(p[i + 1] + sx), Y = Math.floor(p[i + 2] + sy); if (X < 0 || Y < 0 || X >= W || Y >= H) continue; const u = p[i], v = B[Y * W + X]; n++; a += u; b += v; aa += u * u; bb += v * v; ab += u * v; }
+    if (n < 0.35 * p.length / 3) return;
+    const r = (ab - a * b / n) / Math.sqrt((aa - a * a / n) * (bb - b * b / n) + 1e-9); if (r > best) { best = r; at = [q, sx, sy]; }
+  };
+  for (let q = -8; q <= 8; q += 2) for (let sy = -dY; sy <= dY; sy += 2) for (let sx = -dX; sx <= dX; sx += 2) look(q, sx, sy);
+  if (!at) return null;
+  const [q0, x0, y0] = at; for (let q = q0 - 1; q <= q0 + 1; q++) for (let sy = y0 - 2; sy <= y0 + 2; sy++) for (let sx = x0 - 2; sx <= x0 + 2; sx++) look(q, sx, sy);
+  if (best < 0.6) return null;
+  const z = 2 ** (at[0] / 8); return [z, 0, 0, z, w / 2 * (1 - z) + at[1] * c, h / 2 * (1 - z) + at[2] * c];
+}
+// Fine-tune how one patch map lies on another: cur's pixel (x, y) is at (a·x + b·y + tx, c·x + d·y + ty) in key.
+// A: [a, b, c, d, tx, ty] to start from. Least squares on log brightness, with one overall exposure change, robust to
+// things that moved. The tilt a similarity can't follow (walking round a trunk) is what matters over seconds.
+// Returns the best A, or null when there's too little to go on.
+export function alignPatches(cur, key, w, h, A0) {
+  const A = finest(cur, key, w, h, A0);
+  // the same place seen moments later is hardly stretched (2% at most on real clips); a wrong match needs a lot of it (16%)
+  return A && Math.hypot(A[0] - A[3], A[1] + A[2]) < 0.1 * Math.hypot(A[0] + A[3], A[1] - A[2]) ? A : null;
+}
+function finest(cur, key, w, h, A0) {
+  const S = Math.max(2, Math.round(h / 45)), M = S + 3, cx = w / 2, cy = h / 2, sc = 2 / h, A = A0.slice(), smp = [], J = new Float64Array(7);
+  let best = A0, least = Infinity;
+  const at = (g, X, Y) => { const xi = X | 0, yi = Y | 0, fx = X - xi, fy = Y - yi, j = yi * w + xi; return (g[j] * (1 - fx) + g[j + 1] * fx) * (1 - fy) + (g[j + w] * (1 - fx) + g[j + w + 1] * fx) * fy; };
+  for (let it = 0, still = 0; it < 7 && still < 2; it++) {
+    smp.length = 0; const d = [];
+    for (let y = M; y < h - M; y += S) for (let x = M; x < w - M; x += S) {
+      const u = 2 * x / w - 1, v = 2 * y / h - 1; if (u * u + v * v > 1) continue;
+      const X = A[0] * x + A[1] * y + A[4], Y = A[2] * x + A[3] * y + A[5]; if (!(X >= M && Y >= M && X <= w - M - 1 && Y <= h - M - 1)) continue;
+      const c = cur[y * w + x], k = at(key, X, Y); if (c < 12 || k < 12 || c > 225 || k > 225) continue;
+      const r = Math.log((c + 1) / (k + 1)); smp.push(x, y, X, Y, r, k); d.push(r);
+    }
+    if (d.length < 80) return it ? best : null;
+    d.sort((p, q) => p - q); const mid = d[d.length >> 1], off = d.map(v => Math.abs(v - mid)).sort((p, q) => p - q)[d.length >> 1] * 1.5 + 0.005;
+    if (off < least) { least = off; best = A.slice(); }
+    const H = Array.from({ length: 7 }, () => new Float64Array(8));
+    for (let i = 0; i < smp.length; i += 6) {
+      const X = smp[i + 2], Y = smp[i + 3], r = smp[i + 4] - mid, k = 4 * (smp[i + 5] + 1), px = (smp[i] - cx) * sc, py = (smp[i + 1] - cy) * sc, wt = 1 / (1 + (r / (2 * off)) ** 2);
+      const gx = (at(key, X + 2, Y) - at(key, X - 2, Y)) / k, gy = (at(key, X, Y + 2) - at(key, X, Y - 2)) / k;
+      J[0] = gx * px; J[1] = gx * py; J[2] = gy * px; J[3] = gy * py; J[4] = gx; J[5] = gy; J[6] = 1;
+      for (let a = 0; a < 7; a++) { H[a][7] += wt * J[a] * r; for (let b = 0; b < 7; b++) H[a][b] += wt * J[a] * J[b]; }
+    }
+    const t = (H[4][4] + H[5][5]) / 2; for (let a = 0; a < 6; a++) H[a][a] += (a < 4 ? 0.01 : 0.001) * t;   // the tilt needs evidence
+    for (let a = 0; a < 7; a++) {
+      let p = a; for (let b = a + 1; b < 7; b++) if (Math.abs(H[b][a]) > Math.abs(H[p][a])) p = b;
+      [H[a], H[p]] = [H[p], H[a]]; if (Math.abs(H[a][a]) < 1e-12) return best;
+      for (let b = 0; b < 7; b++) if (b !== a) { const f = H[b][a] / H[a][a]; for (let c = a; c < 8; c++) H[b][c] -= f * H[a][c]; }
+    }
+    const D = H.map((q, a) => q[7] / q[a]), mv = Math.hypot(D[4], D[5]), f = mv > 12 ? 12 / mv : 1, big = Math.max(...D.slice(0, 4).map(Math.abs));
+    for (let a = 0; a < 4; a++) A[a] += f * D[a] * sc;
+    A[4] += f * (D[4] - (D[0] * cx + D[1] * cy) * sc); A[5] += f * (D[5] - (D[2] * cx + D[3] * cy) * sc);
+    still = mv < 0.05 && big < 0.1 ? still + 1 : 0;
+  }
+  return best;
 }
 
 // ── small numerical helpers ──

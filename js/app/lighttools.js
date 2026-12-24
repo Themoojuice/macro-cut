@@ -89,7 +89,7 @@ function syncEven() {
   $('btnEvenUsual').style.display = E.at != null ? '' : 'none';
   let msg;
   if (state.analysing) msg = 'Measuring the clip…';
-  else if (!measured) msg = 'For clips where the exposure goes up and down, because you or the phone changed it while filming. Switching it on measures the clip first (about as long as it plays).';
+  else if (!measured) msg = E.on ? 'This was on in an older version of MacroCut, which measured less precisely. Tick it to measure the clip again.' : 'For clips where the exposure goes up and down, because you or the phone changed it while filming. Switching it on measures the clip first (about as long as it plays).';
   else if (!usable) msg = 'Not for this clip: on a black background the brightness changes as the spider moves through the light, and that can\'t be told apart from the exposure.';
   else {
     const s = evenSwing(), most = Math.max(s.range, s.jump), here = part ? 'this part' : 'this clip';

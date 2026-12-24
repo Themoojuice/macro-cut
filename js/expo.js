@@ -13,7 +13,9 @@
 
 export const EDGES = [10, 22, 38, 58, 82, 108, 134, 160, 185, 208, 228, 246], BINS = EDGES.length - 1;
 export const NQ = 12, QUANT = Array.from({ length: NQ }, (_, i) => (i + 0.5) / NQ);   // the picture's brightness spread
-export const EV_N = 2 * BINS + NQ;   // per frame: BINS log changes, BINS shares of the picture (0…1), NQ brightnesses (0…255)
+// Per frame: BINS log changes since the frame before, BINS shares of the picture (0…1), NQ brightnesses (0…255); then
+// from LINK on the same against a reference frame: how many frames back it is (0 = none), BINS changes, BINS shares.
+export const LINK = 2 * BINS + NQ, EV_N = LINK + 1 + 2 * BINS;
 const MID = EDGES.slice(1).map((e, i) => Math.sqrt(e * EDGES[i]));
 // how much each range follows the exposure, relative to the middle tones, before the clip says otherwise (measured on
 // an S25 Ultra's own auto-exposure jump: 0.48 at mid grey, 0.33 at 165, 0.24 at 205, 0.04 at 225)
@@ -29,57 +31,79 @@ export function frameStep(ev) {
 // The fit. ev: EV_N per frame. Returns { E: exposure of each frame (log, middle tones; frame 0 = 0), s: response per
 // range, seen: how much evidence each range had, F: Float32Array(256) brightness → exposure }.
 export function fitExposure(ev, n = Math.floor(ev.length / EV_N), opts = {}) {
-  const s = Float64Array.from(PRIOR), e = new Float64Array(n), seen = new Float64Array(BINS);
+  const s = Float64Array.from(PRIOR), seen = new Float64Array(BINS);
+  // the comparisons: row k = frame k with the one before, row n + k = with its reference
+  const e = new Float64Array(2 * n), at = r => (r < n ? r * EV_N : (r - n) * EV_N + LINK + 1), has = r => (r < n ? r > 0 : ev[(r - n) * EV_N + LINK] > 0);
   // a range counts by its share of the picture, up to a quarter (a big flat background shouldn't drown everything else)
-  const W = (k, b) => { const c = ev[k * EV_N + BINS + b]; return c >= 0.004 ? Math.min(0.25, c) : 0; };
+  const W = (o, b) => { const c = ev[o + BINS + b]; return c >= 0.004 ? Math.min(0.25, c) : 0; };
   for (let it = 0; it < 12; it++) {
-    for (let k = 1; k < n; k++) {
-      let a = 0, c = 0;
-      for (let b = 0; b < BINS; b++) { const w = W(k, b); if (!w) continue; const d = ev[k * EV_N + b]; a += w * s[b] * d; c += w * s[b] * s[b]; }
-      let x = c > 0.003 ? a / c : 0;
+    for (let r = 1; r < 2 * n; r++) {
+      e[r] = NaN; if (!has(r)) continue;
+      const o = at(r), tol = r < n ? 0.012 : 0.03; let a = 0, c = 0;
+      for (let b = 0; b < BINS; b++) { const w = W(o, b); if (!w) continue; a += w * s[b] * ev[o + b]; c += w * s[b] * s[b]; }
+      if (!(c > 0.003)) continue;
       // once more, trusting ranges that disagree less (something moving through one range, a glint)
-      if (c > 0.003) { a = 0; c = 0; for (let b = 0; b < BINS; b++) { const w0 = W(k, b); if (!w0) continue; const d = ev[k * EV_N + b], r = (d - x * s[b]) / 0.012, w = w0 / (1 + r * r); a += w * s[b] * d; c += w * s[b] * s[b]; } x = c > 1e-4 ? a / c : x; }
-      e[k] = x;
+      let x = a / c; a = 0; c = 0;
+      for (let b = 0; b < BINS; b++) { const w0 = W(o, b); if (!w0) continue; const d = ev[o + b], q = (d - x * s[b]) / tol, w = w0 / (1 + q * q); a += w * s[b] * d; c += w * s[b] * s[b]; }
+      e[r] = c > 1e-4 ? a / c : x;
     }
     for (let b = 0; b < BINS; b++) {
       let a = PULL * PRIOR[b], c = PULL;   // the prior weighs as much as a stop or so of change seen by a small range
-      for (let k = 1; k < n; k++) { const w0 = W(k, b); if (!w0 || Math.abs(e[k]) < 0.006) continue; const d = ev[k * EV_N + b], r = (d - e[k] * s[b]) / 0.03, w = w0 / (1 + r * r); a += w * e[k] * d; c += w * e[k] * e[k]; }
+      for (let r = 1; r < 2 * n; r++) {
+        if (!(Math.abs(e[r]) >= (r < n ? 0.006 : 0.05))) continue;
+        const o = at(r), w0 = W(o, b); if (!w0) continue;
+        const d = ev[o + b], q = (d - e[r] * s[b]) / 0.03, w = (r < n ? w0 : 0.1 * w0) / (1 + q * q); a += w * e[r] * d; c += w * e[r] * e[r];   // references: large changes, but the views line up less exactly
+      }
       s[b] = Math.min(1.8, Math.max(0.04, a / c)); seen[b] = c - PULL;
     }
     const m = (s[4] + s[5]) / 2; for (let b = 0; b < BINS; b++) s[b] /= m;   // middle tones = 1
   }
   const F = responseCurve(s);
-  return { E: anchored(ev, n, e, F, opts), s: Float32Array.from(s), seen: Float32Array.from(seen), F };
+  return { E: settle(ev, n, e, F, opts), s: Float32Array.from(s), seen: Float32Array.from(seen), F };
 }
-// Adding up hundreds of small changes has no memory: a tiny bias (coming into focus, panning through the lens's darker
-// corners) grows without limit. So the sum is tied to the picture's overall brightness. That on its own is rough (it
-// also changes when the camera moves to something paler) but can't run away. Least squares over all frames:
-//   exposure steps match the measured changes (σ STEP per frame) and the exposure matches the overall level (σ LEVEL,
-//   far-off frames count little), so within a second or so the changes rule, and over longer times the level does.
-const STEP = 0.006, LEVEL = 0.12;
-export function anchored(ev, n, e, F, { step = STEP, level = LEVEL } = {}) {
-  const E = new Float64Array(n), G = new Float64Array(n), w = new Float64Array(n), at = v => { const i = Math.min(254, v | 0); return F[i] + (v - i) * (F[i + 1] - F[i]); };
-  for (let k = 1; k < n; k++) E[k] = E[k - 1] + e[k];
+// From comparisons to one exposure per frame. Adding up thousands of small changes has no memory: a tiny bias (coming into
+// focus, panning through the lens's darker corners) grows without limit. The references hold it: each frame is also
+// compared with one from seconds ago. Where that breaks off (the tracker lost it) the picture's overall brightness
+// takes over: rough, as it also changes when the camera moves to something paler, but it can't run away. Least squares:
+//   E_k − E_(k−1) = the change (σ STEP; LOST when the frames couldn't be lined up),   E_k − E_reference = the change (σ REF),
+//   E_k = the overall level (σ LEVEL; tighter, LEVEL_ALONE, in a clip that hardly has references)
+// with outliers counting less.
+const STEP = 0.006, LOST = 0.05, REF = 0.015, LEVEL = 0.3, LEVEL_ALONE = 0.12;
+function settle(ev, n, e, F, { step = STEP, ref = REF, level = null } = {}) {
+  const G = new Float64Array(n), wG = new Float64Array(n), at = v => { const i = Math.min(254, v | 0); return F[i] + (v - i) * (F[i + 1] - F[i]); };
   const Q = (k, j) => ev[k * EV_N + 2 * BINS + j], c = new Float64Array(NQ), tmp = [];
   const med = v => { if (!v.length) return NaN; v.sort((x, y) => x - y); return v[v.length >> 1]; };
   // overall level: how far each part of the brightness spread sits from its usual place (blown and black parts left out)
-  const levels = () => {
-    for (let j = 0; j < NQ; j++) { tmp.length = 0; for (let k = 0; k < n; k++) { const q = Q(k, j); if (q > 8 && q < 240) tmp.push(at(q) - G[k]); } c[j] = med(tmp); }
-    for (let k = 0; k < n; k++) { tmp.length = 0; for (let j = 0; j < NQ; j++) { const q = Q(k, j); if (q > 8 && q < 240 && Number.isFinite(c[j])) tmp.push(at(q) - c[j]); } w[k] = tmp.length >= 2 ? tmp.length / NQ : 0; if (w[k]) G[k] = med(tmp); }
-  };
   for (let k = 0; k < n; k++) { tmp.length = 0; for (let j = 0; j < NQ; j++) { const q = Q(k, j); if (q > 8 && q < 240) tmp.push(at(q)); } G[k] = tmp.length ? tmp.reduce((x, y) => x + y) / tmp.length : 0; }
-  for (let it = 0; it < 6; it++) levels();
-  if (level === 0) return Float32Array.from(G, v => v - G[0]);
-  if (!Number.isFinite(level)) return Float32Array.from(E);
-  // tridiagonal solve, re-weighted a few times
-  const x = Float64Array.from(G), D = new Float64Array(n), R = new Float64Array(n), U = new Float64Array(n), ws = 1 / (step * step);
+  for (let it = 0; it < 6; it++) {
+    for (let j = 0; j < NQ; j++) { tmp.length = 0; for (let k = 0; k < n; k++) { const q = Q(k, j); if (q > 8 && q < 240) tmp.push(at(q) - G[k]); } c[j] = med(tmp); }
+    for (let k = 0; k < n; k++) { tmp.length = 0; for (let j = 0; j < NQ; j++) { const q = Q(k, j); if (q > 8 && q < 240 && Number.isFinite(c[j])) tmp.push(at(q) - c[j]); } wG[k] = tmp.length >= 2 ? tmp.length / NQ : 0; if (wG[k]) G[k] = med(tmp); }
+  }
+  // the comparisons as links: from, to, change, σ, how far off is an outlier
+  const A = [], B = [], D = [], S = [], O = []; let refs = 0;
+  for (let k = 1; k < n; k++) {
+    const o = k * EV_N; let share = 0; for (let b = 0; b < BINS; b++) share += ev[o + BINS + b];
+    const known = Number.isFinite(e[k]), lost = share < 0.12; A.push(k - 1); B.push(k); D.push(known ? e[k] : 0); S.push(known && !lost ? step : LOST); O.push(known && !lost ? 0.03 : 0.2);
+    if (Number.isFinite(e[n + k])) { refs++; A.push(k - ev[o + LINK]); B.push(k); D.push(e[n + k]); S.push(ref); O.push(0.06); }
+  }
+  const lv = level ?? (refs > 0.2 * n ? LEVEL : LEVEL_ALONE), x = Float64Array.from(G), m = A.length, w = new Float64Array(m), wl = new Float64Array(n);
+  const y = new Float64Array(n), z = new Float64Array(n), p = new Float64Array(n), q = new Float64Array(n), Td = new Float64Array(n), Tu = new Float64Array(n);
   for (let it = 0; it < 12; it++) {
-    for (let k = 0; k < n; k++) {
-      const r = (x[k] - G[k]) / level, wl = (it ? 1 / (1 + r * r) : 1) * w[k] / (level * level);
-      D[k] = wl + 1e-6 + (k ? ws : 0) + (k < n - 1 ? ws : 0); U[k] = -ws; R[k] = wl * G[k] + (k ? ws * e[k] : 0) - (k < n - 1 ? ws * e[k + 1] : 0);
+    for (let i = 0; i < m; i++) { const r = it ? (D[i] - x[B[i]] + x[A[i]]) / O[i] : 0; w[i] = 1 / (S[i] * S[i] * (1 + r * r)); }
+    for (let k = 0; k < n; k++) { const r = it ? (x[k] - G[k]) / lv : 0; wl[k] = wG[k] / (lv * lv * (1 + r * r)) + 1e-6; }
+    // conjugate gradients on (Σ links + level) x = …, helped by the solution without the references (a chain: solved directly)
+    Td.set(wl); Tu.fill(0); for (let k = 0; k < n; k++) y[k] = wl[k] * (G[k] - x[k]);
+    for (let i = 0; i < m; i++) { const a = A[i], b = B[i], r = w[i] * (D[i] - x[b] + x[a]); y[b] += r; y[a] -= r; Td[a] += w[i]; Td[b] += w[i]; if (b - a === 1) Tu[a] -= w[i]; }
+    for (let k = 1; k < n; k++) Td[k] -= Tu[k - 1] * Tu[k - 1] / Td[k - 1];
+    const chain = () => { z.set(y); for (let k = 1; k < n; k++) z[k] -= Tu[k - 1] / Td[k - 1] * z[k - 1]; z[n - 1] /= Td[n - 1]; for (let k = n - 2; k >= 0; k--) z[k] = (z[k] - Tu[k] * z[k + 1]) / Td[k]; };
+    chain(); p.set(z); let rz = 0; for (let k = 0; k < n; k++) rz += y[k] * z[k]; const stop = 1e-10 * rz;
+    for (let cg = 0; cg < 300 && rz > stop && rz > 1e-14; cg++) {
+      for (let k = 0; k < n; k++) q[k] = wl[k] * p[k];
+      for (let i = 0; i < m; i++) { const d = w[i] * (p[B[i]] - p[A[i]]); q[B[i]] += d; q[A[i]] -= d; }
+      let pq = 0; for (let k = 0; k < n; k++) pq += p[k] * q[k]; const al = rz / pq;
+      for (let k = 0; k < n; k++) { x[k] += al * p[k]; y[k] -= al * q[k]; }
+      chain(); let r2 = 0; for (let k = 0; k < n; k++) r2 += y[k] * z[k]; const be = r2 / rz; rz = r2; for (let k = 0; k < n; k++) p[k] = z[k] + be * p[k];
     }
-    for (let k = 1; k < n; k++) { const m = U[k - 1] / D[k - 1]; D[k] -= m * U[k - 1]; R[k] -= m * R[k - 1]; }
-    x[n - 1] = R[n - 1] / D[n - 1]; for (let k = n - 2; k >= 0; k--) x[k] = (R[k] - U[k] * x[k + 1]) / D[k];
   }
   return Float32Array.from(x, v => v - x[0]);
 }
