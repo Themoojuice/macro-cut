@@ -47,7 +47,7 @@ async def main():
           saved = await pg.evaluate("(async () => { const s = await import('./js/store.js'), o = []; for (const r of window.__macrocutBatch.state.rows) { const p = await s.loadProject(r.key); o.push([p.look.off, p.look.adj]); } return o; })()"); check('the match isn\'t saved into the clips\' own edits', all(x == [True, {}] for x in saved), saved)
         check('settings back to normal', await pg.evaluate(f'!{S}.fit && !{S}.noSave && {S}.exp.fps === "auto"'))
         # stopping partway leaves nothing behind
-        await pg.click('#btnBatchClose'); await pg.set_input_files('#fileInput', CLIPS[:2]); await pg.wait_for_function(f'{P}.items.length === 2 && !{Q}.securing', timeout=120000); await pg.click('#btnClipsNext'); await pg.wait_for_timeout(300)
+        await pg.click('#btnBatchClose'); await pg.evaluate("document.getElementById('fileInput').value = ''"); await pg.set_input_files('#fileInput', CLIPS[:2]); await pg.wait_for_function(f'{P}.items.length === 2 && !{Q}.securing', timeout=120000); await pg.click('#btnClipsNext'); await pg.wait_for_timeout(300)
         await pg.click('#btnBatchGo'); await pg.wait_for_function(f'{Q}.phase === "Making" && {Q}.rows[1].state === "rendering"', timeout=900000); await pg.mouse.click(200, 60); await pg.wait_for_timeout(200); await pg.click('#btnBatchClose')   # (a tap wakes the black screen)
         await pg.wait_for_function(f'!{Q}.running', timeout=120000)
         check('Stop: nothing saved, settings back', len(got) == 1 and await pg.evaluate(f'!{S}.fit && !{S}.noSave && !{Q}.joined && {S}.exp.fps === "auto"'), await pg.evaluate(f'{Q}.rows.map(r => r.state)'))
