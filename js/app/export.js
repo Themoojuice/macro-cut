@@ -7,7 +7,7 @@ import { BUCKET_WORDS } from '../stopwatch.js';
 import { saveLastExport, loadLastExport, copyRange } from '../store.js';
 import { holdPage } from './guard.js';
 import { wasHidden, resetHidden, bytesNeeded } from '../media.js';
-import { $, DEST, LEVELS, RES, activeFreezes, darkMode, debandFn, evenOn, exportDims, joinsFor, silentBits, outputDims, persist, planDirty, recompute, state, stripesOn, targetBitrate, toast } from './base.js';
+import { $, DEST, LEVELS, RES, activeFreezes, darkMode, debandFn, evenOn, exportDims, fitted, joinsFor, silentBits, outputDims, persist, planDirty, recompute, state, stripesOn, targetBitrate, toast } from './base.js';
 import { keepAwake, parkVideo, pause } from './clip.js';
 import { pills, speedLabel } from './controls.js';
 import { cleanedForExport } from './sound.js';
@@ -18,7 +18,7 @@ let lastDiag = null, testShown = false;   // speed report of the last export; hi
 let exportAbort = null, exportResult = null, madeLast = null;   // madeLast: the size the video just made was made for
 let runExportFn = null;   // set in initExport(): the export itself, also used by a batch (js/app/batch.js)
 // One export of the clip that's open, for a batch: { ok, name, blob, secs } when done, { ok: false, error } when it
-// failed, null when cancelled. opt: { onProgress(p), save(blob, name) → where it went }. No per-clip chime; the batch chimes once at the end.
+// failed, null when cancelled. opt: { onProgress(p), save(blob, name) → where it went, part: true for a piece of a joined video }. No per-clip chime; the batch chimes once at the end.
 const batchExport = (k, opt = {}) => runExportFn(k, { ...opt, batch: true });
 const stopExport = () => { if (exportAbort) exportAbort.abort(); };
 const FOCUS_HINT = {
@@ -82,6 +82,7 @@ const hevcUsable = (w, h, fps) => hevcBroken() ? Promise.resolve(false) : hevcHa
 async function codecFor(k, w, h, fps) { return state.exp.hevc && HEVC_SIZES.has(k) && await hevcUsable(w, h, fps) ? 'hevc' : 'avc'; }
 // ── never lose a finished video: it saves itself, stays one tap away, and survives closing or reloading ──
 let lastExport = null;
+function keepLast(blob, name) { lastExport = { blob, name, at: Date.now() }; saveLastExport(lastExport).catch(e => console.warn('could not keep last export', e)); }
 function renderLastExport() {
   const box = $('lastExport');
   if (!lastExport) { box.style.display = 'none'; return; }
@@ -230,7 +231,7 @@ function speedReport(res, { w, h, fps, secs, test, made = state.exp.res, error =
   })();
 }
 
-export { batchExport, finishedAlert, prepareAlerts, shareVideo, stopExport };
+export { batchExport, exportFps, finishedAlert, keepLast, prepareAlerts, shareVideo, stopExport };
 
 export function initExport() {
   document.querySelectorAll('#fpsGroup .pill-btn').forEach(b => b.onclick = () => { state.exp.fps = b.dataset.fps; persist(); renderExportOptions(); });
@@ -264,7 +265,7 @@ export function initExport() {
   }
   async function renderOnce(k, opt) {
     if (!RES[k]) k = 'source';
-    const dest = DEST[k] || {}, [w, h] = outputDims(RES[k]), fps = exportFps();
+    const dest = DEST[k] || {}, [w, h] = state.fit ? [state.fit.w, state.fit.h] : outputDims(RES[k]), fps = exportFps();
     setExportUI('running'); $('exportBar').style.width = '0';
     $('exportMsg').textContent = `Rendering ${w}×${h} @ ${fps} fps…`;
     prepareAlerts(); resetHidden();
@@ -304,9 +305,10 @@ export function initExport() {
       const src = await copyRange(state.clip.file, need.start, need.end, p => { $('exportMsg').textContent = `Getting the clip ready… ${p}%`; });
       const clipX = src === state.clip.file ? state.clip : { ...state.clip, file: src, original: state.clip.file };
       if (window.__macrocutTest && window.__macrocutTest.afterCopy) await window.__macrocutTest.afterCopy(src);   // tests: lose files here
+      const placed = fitted(state.plan.M);
       const plan = {
         segments: expSegs, speed: state.speed, fps, outW: w, outH: h, maxBitrate: dest.maxBitrate,
-        M: state.plan.M, look: t => lookAt(expSegs, baseLook, t), audio: state.exp.audio, sound, interp: state.smoothSlow, denoise: !!state.exp.clean,
+        M: placed.M, bars: placed.bars, look: t => lookAt(expSegs, baseLook, t), audio: state.exp.audio, sound, interp: state.smoothSlow, denoise: !!state.exp.clean,
         focus, C: focus && state.analysis ? state.analysis.C : null,
         deband: debandFn(), black: !!(state.analysis && state.stab.on && darkMode()), joins: joinsFor(fps, w, h),
         bitrateMode: test.size === 'variable' ? 'variable' : (dest.bitrateMode || 'constant'),
@@ -335,8 +337,7 @@ export function initExport() {
       const d = new Date(), p2 = n => String(n).padStart(2, '0');
       const name = `MacroCut_${stem()}_${d.getFullYear()}${p2(d.getMonth() + 1)}${p2(d.getDate())}-${p2(d.getHours())}${p2(d.getMinutes())}${dest.tag ? `_${dest.tag}` : ''}.mp4`;
       exportResult = { blob: res.blob, name };
-      lastExport = { blob: res.blob, name, at: Date.now() };
-      saveLastExport(lastExport).catch(e => console.warn('could not keep last export', e));
+      if (!opt.part) keepLast(res.blob, name);   // (a part of a joined video isn't a video of its own)
       const savedIn = opt.save ? await opt.save(res.blob, name) : (download(res.blob, name), 'downloads');   // save straight away: no extra tap needed
       const secs = (performance.now() - t0) / 1000, C = res.timing && res.timing.clock;
       let where = '';

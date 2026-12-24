@@ -137,6 +137,7 @@ function snapshot() {
   };
 }
 async function doSave() {
+  if (state.noSave) return;   // a joined video's matching isn't part of the clip's own edit (js/app/batch.js)
   if (!state.clip || !state.key || state.analysing) { if (state.analysing) scheduleSave(); return; }
   try {
     await saveProject(state.key, snapshot());

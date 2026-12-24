@@ -692,7 +692,7 @@ async function exportOnce(clip, plan, { onProgress = () => {}, signal } = {}, ro
   const show = async (m, look, opts, ts) => {
     if (dry) return;
     const r0 = activeNow(), x = mix && mix.get(ts);
-    SW.sync('draw', () => R.render(m, look, plan.black ? { ...opts, black: true } : opts));
+    SW.sync('draw', () => R.render(m, look, plan.black || plan.bars ? { ...opts, black: !!plan.black, bars: plan.bars } : opts));
     if (x) {
       if (x.keep != null) { SW.sync('draw', () => R.keepFinished(x.keep)); T.render += activeNow() - r0; return; }
       SW.sync('draw', () => R.mixFinished(x.mix != null ? x.mix : -1, x.w != null ? x.w : 1, x.g != null ? x.g : 1));

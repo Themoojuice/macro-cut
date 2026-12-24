@@ -50,7 +50,7 @@ async function openAgain() {
   try { if (await q.dir.queryPermission({ mode: 'read' }) !== 'granted' && await q.dir.requestPermission({ mode: 'read' }) !== 'granted') return; }
   catch (e) { toast('That folder can\'t be opened any more. Choose it again.', 4000); return; }
   const go = q.running && q.items.length;
-  if (await openFolder(q.dir) && go && ticked().length) next();
+  if (await openFolder(q.dir) && go && ticked().length) next(true);
 }
 async function openFolder(dir) {
   const token = P.token = {}; dropSecured();
@@ -69,7 +69,7 @@ async function openFolder(dir) {
   // settings made for this folder before
   let q = P.queue; try { q = q || await loadQueue(); if (q && !await q.dir.isSameEntry(dir)) q = null; } catch (e) { q = null; }
   if (q) { const by = new Map(q.items.map(x => [x.name, x.cfg])); for (const it of found) if (by.has(it.name)) it.cfg = normCfg(by.get(it.name)); }
-  P.queue = { dir, items: [], running: !!(q && q.running) };
+  P.queue = { dir, items: [], running: !!(q && q.running), join: q && q.join };
   setItems(found); syncBar(); if (found.length) remember();
   if (!found.length) { $('clipsSub').textContent = 'No videos straight inside this folder'; $('clipsStart').style.display = ''; }
   return true;
@@ -252,12 +252,12 @@ function syncBar() {
 let remTimer = null;
 function remember(now = false) {
   if (!P.dir || !P.queue) return; clearTimeout(remTimer);
-  const go = () => { P.queue.items = ticked().filter(i => !(B.running && i.state === 'done')).map(i => ({ name: i.name, cfg: i.cfg })); return saveQueue({ ...P.queue }).catch(e => console.warn('queue not saved', e)); };
+  const go = () => { P.queue.items = ticked().filter(i => !(B.running && (i.state === 'done' || (B.joined && i.state === 'made')))).map(i => ({ name: i.name, cfg: i.cfg })); return saveQueue({ ...P.queue }).catch(e => console.warn('queue not saved', e)); };
   if (now) return go(); remTimer = setTimeout(go, 400);
 }
-function next() {
+function next(again = false) {
   stopPlaying(); const rows = ticked(); if (!rows.length) return;
-  openBatch(rows, P.dir);
+  openBatch(rows, P.dir, again && P.queue && P.queue.join);
 }
 
 export function initClips() {
@@ -290,15 +290,15 @@ export function initClips() {
     try { const f = await fileOf(it); P.editing = it; hidePage(); await loadFile(f); } catch (e) { toast('This clip can\'t be read any more. Choose the folder again.', 4000); }
   };
   $('btnClipPlay').onclick = togglePlay;
-  $('btnClipsNext').onclick = next;
-  B.onStart = () => { if (P.queue && P.dir) { P.queue.running = true; remember(true); } };
+  $('btnClipsNext').onclick = () => next();
+  B.onStart = () => { if (P.queue && P.dir) { P.queue.running = true; P.queue.join = { on: B.join, match: B.match, crop: B.crop, res: B.res, order: B.rows.map(r => r.name), ref: B.ref && B.ref.name }; remember(true); } };
   // a finished clip leaves the queue straight away, so what's left is right even if the phone closes MacroCut
   B.onDone = async r => {
     const made = get(MADE, {}); made[r.key] = Date.now() + 3000; put(MADE, made);   // (its edit saves a moment later)
     await remember(true);
   };
   B.onFinish = () => {
-    for (const r of B.rows) if (r.state === 'done') { r.cfg = null; r.edited = null; }
+    for (const r of B.rows) if (r.state === 'done' || (B.joined && r.state === 'made')) { r.cfg = null; r.edited = null; }
     if (P.queue) P.queue.running = false;
     P.active = null; for (const it of P.items) drawTile(it); remember(true); syncBar(); makePics();
   };

@@ -34,6 +34,7 @@ const state = {
   exp: { res: 'source', fps: 'auto', audio: true, clean: false, focus: 'off', hevc: false, bbLen: 30 },
   sound: { ...SOUND_DEFAULTS }, soundPrefs: { voice: true, hiss: 'low', bangs: 'auto' },
   muted: false, playing: false, compare: false,
+  fit: null,
   mediaTime: 0, plan: null, planRaw: null, previewInfo: null, tab: 'tab-trim',
 };
 // Plain-language strength levels → engine settings
@@ -63,7 +64,9 @@ const even = x => Math.max(2, Math.round(x / 2) * 2);
 const ASPECTS = { '9:16': 9 / 16, '4:5': 4 / 5, '1:1': 1, '16:9': 16 / 9 };
 
 function srcAspect() { return state.clip.dispW / state.clip.dispH; }
+// While clips are being made to join (js/app/batch.js), state.fit = { w, h, crop } is the size they all have to be.
 function outAspect() {
+  if (state.fit && state.fit.crop) return state.fit.w / state.fit.h;
   const A = srcAspect();
   if (state.frame.aspect === 'native') return state.frame.quarter & 1 ? 1 / A : A;
   return ASPECTS[state.frame.aspect];
@@ -89,6 +92,15 @@ const DEST = {
 };
 // what the encoder is asked for (same rule as the engine), for the size estimate
 const targetBitrate = (w, h, fps, k) => Math.min((DEST[k] && DEST[k].maxBitrate) || 80e6, Math.max(6e6, Math.round(w * h * fps * 0.22)));
+// The picture inside a joined video's frame: the whole of a clip that's another shape, black either side (bars, in pixels).
+// Returns the framing map for that frame, from the clip's own (M: 4 numbers per frame; output height = 1).
+function fitted(M) {
+  const F = state.fit; if (!F || F.crop) return { M, bars: null };
+  const A = outAspect(), k = Math.min(1, F.w / F.h / A), bars = [Math.max(0, Math.round((F.w - F.h * A) / 2)), Math.max(0, Math.round(F.h * (1 - k) / 2))];
+  if (bars[0] < 2 && bars[1] < 2) return { M, bars: null };
+  const o = M.slice(); for (let i = 0; i < o.length; i += 4) { o[i] /= k; o[i + 1] /= k; }
+  return { M: o, bars };
+}
 function exportDims() { return outputDims(RES[state.exp.res] || 2160); }
 function previewDims() {
   const [w, h] = outputDims(2160), k = Math.min(1, 1280 / Math.max(w, h));
@@ -316,4 +328,4 @@ export function initBase() {
   });
 }
 
-export { $, DEST, JOIN_SECS, darkFound, joinsFor, darkMode, debandAt, debandFn, EVEN_OFF, effEven, evenOn, evenSwing, evenUsable, glowC, onDrawn, setEffEven, shiftAt, stripesFound, stripesOn, LEVELS, LOST_ACCESS, RES, STORE, activeFreezes, activeSeg, anySlow, freezeHere, silentBits, applyPreviewRate, currentIndex, currentM, draw, editableLook, effLook, effSpeed, exportDims, fmt, hideToast, invalidate, keptMask, lookAtTime, lostAccess, markPlanDirty, outAspect, outputDims, partMode, persist, planDirty, prefsJSON, previewDims, progress, recompute, renderScope, renderer, requestDraw, setEditableLook, setRenderer, srcAspect, state, syncPartControls, targetBitrate, toast, video, view };
+export { $, fitted, DEST, JOIN_SECS, darkFound, joinsFor, darkMode, debandAt, debandFn, EVEN_OFF, effEven, evenOn, evenSwing, evenUsable, glowC, onDrawn, setEffEven, shiftAt, stripesFound, stripesOn, LEVELS, LOST_ACCESS, RES, STORE, activeFreezes, activeSeg, anySlow, freezeHere, silentBits, applyPreviewRate, currentIndex, currentM, draw, editableLook, effLook, effSpeed, exportDims, fmt, hideToast, invalidate, keptMask, lookAtTime, lostAccess, markPlanDirty, outAspect, outputDims, partMode, persist, planDirty, prefsJSON, previewDims, progress, recompute, renderScope, renderer, requestDraw, setEditableLook, setRenderer, srcAspect, state, syncPartControls, targetBitrate, toast, video, view };

@@ -6,7 +6,7 @@
   <meta name="theme-color" content="#0b0d10" />
   <title>MacroCut</title>
   <link rel="manifest" href="manifest.json" />
-  <link rel="stylesheet" href="css/app.css?v=41" />
+  <link rel="stylesheet" href="css/app.css?v=42" />
   <script src="vendor/mp4box.all.min.js"></script>
   <script src="vendor/mp4-muxer.js"></script>
 </head>
@@ -396,6 +396,12 @@
     <div class="sheet">
       <h2 id="batchTitle">Make clips</h2>
       <div id="batchOptions" style="display:flex;flex-direction:column;gap:10px">
+        <label class="toggle" id="batchJoinRow"><input type="checkbox" id="batchJoin" /> <span><b>Join into one video</b>, in the order below</span></label>
+        <div id="batchJoinOpts" style="display:none;flex-direction:column;gap:10px">
+          <label class="toggle"><input type="checkbox" id="batchMatch" /> <span>Match light and colour: compares the spider in each clip, not the background</span></label>
+          <div class="section-label">Clips that are another shape</div>
+          <div class="pill-group" id="batchShape"><button class="pill-btn" data-crop="0">Show all, black edges</button><button class="pill-btn" data-crop="1">Fill, crop the sides</button></div>
+        </div>
         <div class="section-label">Made for</div>
         <div class="pill-group" id="batchRes"></div>
         <div class="hint" id="batchResHint"></div>
@@ -403,6 +409,8 @@
         <label class="toggle" id="batchFolderRow"><input type="checkbox" id="batchFolder" /> <span>Save into a <b>MacroCut</b> folder beside the clips. Chrome asks once if it may.</span></label>
         <div class="hint" id="batchBefore"></div>
       </div>
+      <div id="batchJoined" style="display:none;flex-direction:column;gap:8px"><video id="joinedVideo" controls playsinline loop></video><div class="stat" id="joinedInfo"></div></div>
+      <div class="hint" id="batchSaid" style="display:none"></div>
       <div class="batch-list" id="batchList"></div>
       <div class="hint" id="batchNote" style="display:none">Leave MacroCut open and the phone on charge. Don't lock it: the screen stays on by itself and goes black after a while. It buzzes when all are done.</div>
       <div class="row-end">
@@ -415,6 +423,6 @@
   <div id="restScreen" style="display:none"><div id="restText"></div></div>
 
   <video id="video" playsinline muted preload="auto" style="position:fixed;left:-9999px;top:-9999px;width:2px;height:2px;opacity:0;pointer-events:none"></video>
-  <script type="module" src="js/app.js?v=41"></script>
+  <script type="module" src="js/app.js?v=42"></script>
 </body>
 </html>
