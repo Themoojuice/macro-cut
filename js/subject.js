@@ -315,6 +315,28 @@ export function buildTrack(looks, w, h) {
   const firm = out.map(m => m.map(v => smooth(0.15, 0.65, v))), F = K.map((q, k) => ({ t: q.t, C: q.C, m: firm[k], p: place(firm[k], w, h, q.C) }));
   return { w, h, t: F.map(q => q.t), C: F.map(q => Array.from(q.C)), m: F.map(q => Uint8Array.from(q.m, v => Math.round(255 * v))), d: F.map((q, k) => (k < n - 1 ? moved(q, F[k + 1], w, h) : [0, 0])) };
 }
+// Stepping stones: between two looks the spider is taken to move in a straight line; a walk or a jump isn't one. mids: [{ t, C,
+// g: grid }], frames between looks, without a mask. Each is searched for the spider as the looks either side saw it (no
+// network needed: a few ms). Where it's elsewhere than the line said, that look's mask goes there: [{ t, C, m (0…1) }] to add.
+// G, at: the looks' grids and [{ t, C }], M: their masks (0…1). Every value is for looks in time order.
+export function steppingStones(track, G, M, at, mids) {
+  const { w, h } = track, out = [], tmp = new Float32Array(w * h);
+  for (const q of mids) {
+    let k = 0; while (k < track.t.length - 1 && track.t[k + 1] <= q.t) k++; if (k >= track.t.length - 1) continue;
+    let best = null;
+    // where the line puts it, and where it is: as seen from the looks before and after
+    let a = -1, b = -1; at.forEach((x, j) => { if (x.t <= q.t) a = j; else if (b < 0) b = j; });
+    for (const j of [a, b]) {
+      if (j < 0 || Math.abs(at[j].t - q.t) > 2) continue; const f = findPatch(G[j], M[j], at[j].C, q.g, q.C, w, h); if (!f || f.r < Math.max(0.65, f.need)) continue;
+      if (!best || f.r > best.f.r) best = { j, f };
+    }
+    if (!best) continue;
+    const { j, f } = best, C = q.C, d = [(C[0] * f.x - C[1] * f.y) / h, (C[1] * f.x + C[0] * f.y) / h]; carry(M[j], w, h, at[j].C, C, d[0], d[1], tmp);
+    const now = place(tmp, w, h, C), m1 = Float32Array.from(maskAt(track, q.t, C), v => v / 255), line = place(m1, w, h, C);
+    if (now.a > 0 && (!line.a || Math.hypot(now.x - line.x, now.y - line.y) * h > 1.2)) out.push({ t: q.t, C, m: Float32Array.from(tmp) });
+  }
+  return out;
+}
 // The mask at time t, in the frame seen with camera C: Uint8Array w × h
 const TMP = {};
 export function maskAt(track, t, C, out = null) {

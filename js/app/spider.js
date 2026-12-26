@@ -14,7 +14,7 @@ import { frameAt, invert } from '../core.js';
 import { exposureSwing } from '../expo.js';
 import { AUTO_KEYS, autoLight } from '../light.js';
 import { adjFor, baseOf } from '../look.js';
-import { evenHelps, finder, followTap, grid, gridSize, levelOf, lookGap, looksBetween, looksFor, lookSize, remember, ride, small, vote } from '../subject.js';
+import { evenHelps, finder, followTap, grid, gridSize, levelOf, lookGap, looksBetween, looksFor, lookSize, remember, ride, small, steppingStones, vote } from '../subject.js';
 import { $, EVEN_OFF, LOST_ACCESS, PER_STOP, SPOT_OFF, camAt, currentIndex, currentM, draw, evenShift, evenUsable, exposureFit, finding, hideToast, hueShift, lostAccess, onCurve, onDrawn, persist, planDirty, recompute, requestDraw, responseF, spiderLevels, srcAspect, state, toast, trackNow, view } from './base.js';
 import { keepAwake, parkVideo, pause, seek } from './clip.js';
 import { analyse, onSync } from './controls.js';
@@ -93,6 +93,19 @@ async function retrace(F, rough = false) {
   F.raw = remember(G, M, at, { sure: F.taps.map(q => F.i.indexOf(q.i)) }).map(m => Uint8Array.from(m, v => Math.round(255 * Math.min(1, v))));
   const track = trackNow(F); F.v = G.map((g, k) => levelOf(g.V, Float32Array.from(track.m[k], v => v / 255)));
   return F;
+}
+// Between the looks (see steppingStones): frames half way are read, small, and kept while the clip is open. F as retrace left it.
+async function between(F, sig, park) {
+  const T = state.clip.times, has = k => F.v[k] === F.v[k], list = [], mids = state.mids = state.mids || new Map();
+  for (let k = 0; k < F.i.length - 1; k++) { const a = F.i[k], b = F.i[k + 1], gap = T[b] - T[a]; if (gap < 0.2 || gap > 2.5 || !(has(k) || has(k + 1))) continue; for (const u of gap > 0.9 ? [1 / 3, 2 / 3] : [1 / 2]) list.push(Math.round(a + (b - a) * u)); }
+  const need = list.filter(i => !mids.has(i)), W = 2 * F.w, H = 2 * F.h;
+  if (need.length) {
+    if (!job.quiet) { $('lightNote').textContent = 'Following it between the pictures…'; bar(0); } await park(); let n = 0;
+    await readLooks(need, W, H, sig, (i, px) => { mids.set(i, small(px, null, W, H, F.w, F.h).px); if (!job.quiet) bar(++n / need.length); });
+  }
+  const M = F.raw.map(m => Float32Array.from(m, v => v / 255)), at = F.i.map(i => ({ t: T[i], C: camAt(i) })), G = gridsOf(F), none = new Uint8Array(F.w * F.h), line = trackNow(F), stones = [];
+  for (const i of list) { if (!mids.has(i)) continue; const q = steppingStones(line, G, M, at, [{ t: T[i], C: camAt(i), g: grid(mids.get(i), none, F.w, F.h) }])[0]; if (q) stones.push({ i, m: Uint8Array.from(q.m, v => Math.round(255 * Math.min(1, v))) }); await breathe(); }
+  return { ...F, stones };
 }
 const seen = F => F.v.filter(v => v === v).length;
 // How bright the whole picture is in each look, stops
@@ -193,7 +206,7 @@ async function lightSpider(opt = {}) {
       if (!opt.quiet) card('Looking for the spider…');
       await park(); const total = state.segments.reduce((a, s) => a + s.end - s.start, 0), every = lookGap(total), old = opt.fresh ? [] : F ? F.taps : [];
       const frames = [...new Set([...looksFor(state.segments, c.times, c.samples.filter(s => s.key).map(s => s.ts / 1e6)), ...old.map(q => q.i)])].sort((a, b) => a - b);
-      try { F = await look(frames, { i: [], px: [], net: [], taps: old, every }, sig, progressNote); }
+      try { F = await between(await look(frames, { i: [], px: [], net: [], taps: old, every }, sig, progressNote), sig, park); }
       catch (e) { if (e.name === 'AbortError' || lostAccess(e)) throw e; console.error(e); failed = `finder: ${e.message || e}`; return null; }
     }
     if (!opt.quiet) card('Setting the light…'); bar(1); job.say('light', 1);
@@ -222,7 +235,7 @@ async function tapped(e) {
     if (!F.i.includes(i)) { card('Having a closer look…'); await park(); F = await look([i], F, sig, progressNote, 0); }
     // a tap close in time to an earlier one replaces it
     const T = state.clip.times, taps = [...F.taps.filter(q => Math.abs(T[q.i] - T[i]) > 0.6), { i, x: u * F.w - 0.5, y: v * F.h - 0.5 }].sort((a, b) => a.i - b.i);
-    F = await retrace({ ...F, taps }); card('Setting the light…'); bar(1);
+    F = await between(await retrace({ ...F, taps, stones: null }), sig, park); card('Setting the light…'); bar(1);
     const q = await settle(F, sig); shown(q, F); return q;
   }).catch(err => { console.error(err); failed = lostAccess(err) ? LOST_ACCESS : `Couldn't use that tap: ${err.message || err}`; return null; });
   if (!out && failed) toast(failed, 5000);
@@ -231,7 +244,7 @@ async function tapped(e) {
 // ───────────── the controls ─────────────
 function drawStrip(F) {
   const T = trackNow(F); if (stripFor === T) return; stripFor = T; const box = $('spotStrip'); box.innerHTML = '';
-  F.i.forEach((i, k) => { const cv = thumb(F.px[k], T.m[k], F.w, F.h); cv.title = 'Wrong here? Tap this picture'; cv.onclick = () => startPick(state.clip.times[i]); cv.dataset.k = k; box.append(cv); });
+  F.i.forEach((i, k) => { const cv = thumb(F.px[k], T.m[T.look[k]], F.w, F.h); cv.title = 'Wrong here? Tap this picture'; cv.onclick = () => startPick(state.clip.times[i]); cv.dataset.k = k; box.append(cv); });
 }
 function syncSpot() {
   if (!$('spotBox')) return; const F = state.clip ? finding() : null, S = state.spot, on = !!F && S.on; $('spotBox').style.display = F ? '' : 'none';
@@ -264,7 +277,7 @@ function initSpider() {
   $('spotOn').onchange = e => set({ on: e.target.checked }); $('spotRide').onchange = e => set({ ride: e.target.checked }); $('spotHue').onchange = e => set({ hue: e.target.checked });
   $('btnSpotTap').onclick = () => (picking ? stopPick() : startPick());
   $('btnSpotShow').onclick = () => { stopPick(); clearTimeout(flash.t); state.showOn = !(state.showSpot === 1 && state.showOn); state.showSpot = state.showOn ? 1 : 0; syncSpot(); requestDraw(); };
-  $('btnSpotAgain').onclick = async () => { const F = finding(); let bad = null; await run(async sig => { const N = await retrace({ ...F, taps: [] }); card('Setting the light…'); bar(1); shown(await settle(N, sig), N); }).catch(e => { bad = e; }); if (bad) toast(`Couldn't: ${bad.message}`, 4000); };
+  $('btnSpotAgain').onclick = async () => { const F = finding(); let bad = null; await run(async (sig, park) => { const N = await between(await retrace({ ...F, taps: [], stones: null }), sig, park); card('Setting the light…'); bar(1); shown(await settle(N, sig), N); }).catch(e => { bad = e; }); if (bad) toast(`Couldn't: ${bad.message}`, 4000); };
   $('btnLightStop').onclick = stopLight;
   view.addEventListener('pointerdown', e => { if (picking && state.tab === 'tab-look') { e.stopImmediatePropagation(); tapped(e); } }, true);
   onSync(syncSpot); onDrawn(here); syncSpot();

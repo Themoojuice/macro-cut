@@ -23,7 +23,7 @@ let video, view;   // set in initBase()
 // ───────────── state ─────────────
 // at: the moment (clip time) whose brightness the rest is matched to; null = the usual level of the parts it covers
 const EVEN_OFF = { on: false, strength: 1, at: null };
-// light on the spider: lift on it, dim on everything else (stops), top: its brightest tenth (linear light, js/light.js lampOn),
+// light on the spider: lift on it, dim on everything else (stops), top: where its brightest quarter starts (linear light, js/light.js lampOn),
 // ride: follow light that changes on it; hue: hold the colours where the phone's white balance drifts; tr: which finding of it (state.tracks) this goes with
 const SPOT_OFF = { on: false, lift: 0, dim: 0, top: 1, ride: true, hue: true, tr: 0 };
 const state = {
@@ -182,7 +182,7 @@ const shiftAt = i => { const e = lightShift(); return e && e.on[i] ? e.shift[i] 
 
 // ── light on the spider: where it is (js/subject.js), from a look at a couple of frames a second ──
 // A finding: { w, h, i: frame numbers looked at, raw: Uint8Array mask per look (as filmed), v: how bright the spider was in each
-// (0…255 coded, NaN = not there), tap }. The masks are carried between looks with the camera's movement, so what's worked
+// (0…255 coded, NaN = not there), taps, stones: [{ i, m }] masks at frames in between, where it didn't move in a straight line }. The masks are carried between looks with the camera's movement, so what's worked
 // out from them is remade when the clip is measured again.
 const camAt = i => (state.analysis ? state.analysis.C[i] : IDENT);
 const builtFor = new WeakMap();
@@ -190,7 +190,8 @@ const finding = () => state.tracks.get(state.spot.tr) || null;
 function trackNow(F = finding()) {
   if (!F) return null;
   const b = builtFor.get(F); if (b && b.a === state.analysis) return b.T;
-  const T = buildTrack(F.i.map((i, k) => ({ t: state.clip.times[i], C: camAt(i), m: Float32Array.from(F.raw[k], v => v / 255) })), F.w, F.h);
+  const all = [...F.i.map((i, k) => ({ i, k, m: F.raw[k] })), ...(F.stones || [])].sort((p, q) => p.i - q.i), T = buildTrack(all.map(q => ({ t: state.clip.times[q.i], C: camAt(q.i), m: Float32Array.from(q.m, v => v / 255) })), F.w, F.h);
+  T.look = []; all.forEach((q, j) => { if (q.k != null) T.look[q.k] = j; });   // which of its masks belong to the looks
   builtFor.set(F, { a: state.analysis, T }); return T;
 }
 // brightness → exposure: this clip's own response where it was measured, else the usual one

@@ -1,6 +1,6 @@
 // Where the spider is, over time (js/subject.js), on a made-up scene whose answer is known: a textured spider walking over
 // textured bark while the camera moves, with a network that sometimes misses it, sees something else, or sees too much.
-import { buildTrack, evenHelps, followTap, grid, gridSize, holdColour, levelOf, lookGap, looksBetween, looksFor, lookSize, maskAt, overTime, remember, ride, small, vote } from '../js/subject.js';
+import { buildTrack, evenHelps, followTap, grid, gridSize, holdColour, levelOf, lookGap, looksBetween, looksFor, lookSize, maskAt, overTime, remember, ride, small, steppingStones, vote } from '../js/subject.js';
 let bad = 0; const check = (n, ok, x = '') => { console.log(`${ok ? 'PASS' : 'FAIL'} ${n}${x !== '' ? `  ${x}` : ''}`); if (!ok) bad++; };
 let seed = 7; const rnd = () => (seed = (seed * 16807) % 2147483647) / 2147483647;
 const W = 160, H = 90, noise = (n, s) => { const t = Float32Array.from({ length: n * n }, rnd); return (x, y) => { x = ((x * s) % n + n) % n; y = ((y * s) % n + n) % n; const i = x | 0, j = y | 0, u = x - i, v = y - j, g = (a, b) => t[(b % n) * n + a % n]; return (g(i, j) * (1 - u) + g(i + 1, j) * u) * (1 - v) + (g(i, j + 1) * (1 - u) + g(i + 1, j + 1) * u) * v; }; };
@@ -8,8 +8,8 @@ const bark = noise(64, 30), hair = noise(32, 20);
 // where the spider's middle is (world), and the camera (frame → world)
 const at = t => [-0.3 + 0.12 * t, 0.05 * Math.sin(t)], cam = t => [1, 0.01 * Math.sin(t), 0.06 * Math.sin(0.8 * t), 0.04 * Math.cos(t)];
 const R = 0.13, world = (C, x, y) => { const X = (x + 0.5 - W / 2) / H, Y = (y + 0.5) / H - 0.5; return [C[0] * X - C[1] * Y + C[2], C[1] * X + C[0] * Y + C[3]]; };
-function scene(t, { gone = false, gain = 1, stem = false } = {}) {
-  const C = cam(t), [sx, sy] = at(t), px = new Uint8Array(4 * W * H), truth = new Float32Array(W * H), st = new Uint8Array(W * H);
+function scene(t, { gone = false, gain = 1, stem = false, spot = null } = {}) {
+  const C = cam(t), [sx, sy] = spot || at(t), px = new Uint8Array(4 * W * H), truth = new Float32Array(W * H), st = new Uint8Array(W * H);
   for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
     const [X, Y] = world(C, x, y), d = Math.hypot((X - sx) / 1.3, Y - sy) / R, on = !gone && d < 1, i = y * W + x, s = stem && !on && Math.abs(Y - sy - 0.2) < 0.08;
     const c = on ? [60 + 90 * hair(X - sx, Y - sy), 50 + 70 * hair(X - sx, Y - sy), 45 + 60 * hair(X - sx, Y - sy)] : s ? [120, 160 + 20 * bark(X, Y), 40] : [90 + 110 * bark(X, Y), 80 + 95 * bark(X, Y), 70 + 80 * bark(X, Y)];
@@ -58,6 +58,10 @@ const looks = Array.from({ length: 13 }, (_, k) => scene(0.5 * k));
 { const S = Array.from({ length: 24 }, (_, k) => scene(0.5 * k, { gain: 1 + 0.2 * Math.sin(k) })), blue = k => 0.25 * Math.min(1, Math.max(0, (k - 12) / 2)), px = S.map((q, k) => q.px.map((v, i) => (i % 4 === 2 ? Math.round(255 * Math.min(1, (v / 255) * 2 ** (blue(k) / 2.2))) : v))), D = holdColour(px, S.map(q => q.truth.map(v => 255 * v)), S.map(q => ({ t: q.t, C: q.C })), W, H), step = D.bg[4] - D.bg[20];
   check('white balance drift found on the background and put right', Math.abs(step - 0.25) < 0.06 && D.rg.every(v => Math.abs(v) < 0.02), step.toFixed(2)); check('…and nothing done to a clip without any', (d => d.rg.every(v => Math.abs(v) < 0.02) && d.bg.every(v => Math.abs(v) < 0.02))(holdColour(S.map(q => q.px), S.map(q => q.truth.map(v => 255 * v)), S.map(q => ({ t: q.t, C: q.C })), W, H))); }
 { check('looks per clip: 0.5 s apart, further in long ones, never over 2 s', lookGap(8) === 0.5 && lookGap(60) < 1.2 && lookGap(240) < 1.8 && lookGap(3600) < 2); }
+// it sits still, then jumps just before the next look: the line between the two has it half way too early
+{ const A = [-0.3, 0], B = [0.1, 0.1], S = [scene(0, { spot: A }), scene(1, { spot: B }), scene(2, { spot: B })], at3 = S.map(q => ({ t: q.t, C: q.C })), M = S.map(q => q.truth), G = S.map(q => grid(q.px, new Uint8Array(W * H), W, H)), looks3 = S.map(q => ({ t: q.t, C: q.C, m: q.truth })), T = buildTrack(looks3, W, H), half = scene(0.5, { spot: A }), late = scene(1.5, { spot: B }), mid = q => ({ t: q.t, C: q.C, g: grid(q.px, new Uint8Array(W * H), W, H) });
+  const st = steppingStones(T, G, M, at3, [mid(half), mid(late)]), T2 = buildTrack([...looks3, ...st].sort((p, q) => p.t - q.t), W, H), before = iou(f8(maskAt(T, 0.5, half.C)), half.truth), after = iou(f8(maskAt(T2, 0.5, half.C)), half.truth);
+  check('a jump: found where it really was in between', st.length === 1 && st[0].t === 0.5 && after > 0.8 && before < 0.3, `${before.toFixed(2)} → ${after.toFixed(2)}`); }
 // how bright
 { const v = Float32Array.from({ length: 1000 }, (_, i) => (i < 300 ? 60 : 200)), m = Float32Array.from({ length: 1000 }, (_, i) => (i < 300 ? 1 : 0)); check('its brightness is the spider\'s, not the picture\'s', Math.abs(levelOf(v, m) - 60) < 1.5, levelOf(v, m).toFixed(1)); check('not there: no number', Number.isNaN(levelOf(v, new Float32Array(1000)))); }
 // the ride
