@@ -174,25 +174,28 @@ export function holdColour(px, masks, at, w, h) {
   const K = px.length, zero = () => new Float64Array(K), out = { rg: zero(), bg: zero() }, E = []; if (K < 4) return out;
   const LG = Float32Array.from({ length: 256 }, (_, v) => Math.log2(LIN[v] + 1e-5));
   const pair = (p, r) => {
-    const I = invert(at[r].C), A = at[p].C, a = I[0] * A[0] - I[1] * A[1], b = I[1] * A[0] + I[0] * A[1], e = I[0] * A[2] - I[1] * A[3] + I[2], f = I[1] * A[2] + I[0] * A[3] + I[3], u = [], v = [], P = px[p], Q = px[r];
+    const I = invert(at[r].C), A = at[p].C, a = I[0] * A[0] - I[1] * A[1], b = I[1] * A[0] + I[0] * A[1], e = I[0] * A[2] - I[1] * A[3] + I[2], f = I[1] * A[2] + I[0] * A[3] + I[3], u = [], v = [], P = px[p], Q = px[r]; let sp = 0, sq = 0, pp = 0, qq = 0, pq = 0;
     for (let y = 2; y < h; y += 3) for (let x = 2; x < w; x += 3) {
       const i = y * w + x; if (masks[p][i] > 60) continue;
       const X = (x + 0.5 - w / 2) / h, Y = (y + 0.5) / h - 0.5, x2 = Math.round((a * X - b * Y + e) * h + w / 2 - 0.5), y2 = Math.round((b * X + a * Y + f + 0.5) * h - 0.5); if (x2 < 0 || y2 < 0 || x2 >= w || y2 >= h) continue;
       const j = y2 * w + x2; if (masks[r][j] > 60) continue; const p0 = P[4 * i], p1 = P[4 * i + 1], p2 = P[4 * i + 2], q0 = Q[4 * j], q1 = Q[4 * j + 1], q2 = Q[4 * j + 2];
       if (Math.max(p0, p1, p2, q0, q1, q2) > 242 || Math.min(p0, p1, p2, q0, q1, q2) < 14) continue;   // blown or nearly black: no colour to go by
       u.push(LG[q0] - LG[q1] - LG[p0] + LG[p1]); v.push(LG[q2] - LG[q1] - LG[p2] + LG[p1]);
+      const a1 = LG[p1], b1 = LG[q1]; sp += a1; sq += b1; pp += a1 * a1; qq += b1 * b1; pq += a1 * b1;
     }
-    return u.length < 150 ? null : { p, r, rg: quant(u, 0.5), bg: quant(v, 0.5), wide: quant(v, 0.75) - quant(v, 0.25) };
+    // are these the same place at all? (A camera that has wandered from leaf to pipe reads as a colour change, a wild one.)
+    const n = u.length, like = (pq - sp * sq / n) / Math.sqrt(Math.max(1e-9, (pp - sp * sp / n) * (qq - sq * sq / n)));
+    return n < 150 || !(like > 0.75) ? null : { p, r, rg: quant(u, 0.5), bg: quant(v, 0.5), wide: quant(v, 0.75) - quant(v, 0.25) };
   };
   for (let p = 0; p < K; p++) for (const s of [1, 2, 3, 5, 8]) if (p + s < K && at[p + s].t - at[p].t < 12) { const d = pair(p, p + s); if (d) E.push(d); }
-  if (E.length < K - 1) return out;
+  if (E.length < 3) return out;
   for (const k of ['rg', 'bg']) {
     const x = zero(), a = zero(), b = zero();
     for (let it = 0; it < 300; it++) {
       a.fill(0); b.fill(0); for (const q of E) { const e = q[k] - (x[q.r] - x[q.p]), g = 1 / (q.wide + 0.05) / Math.max(0.02, Math.abs(e)); a[q.r] += g * (x[q.p] + q[k]); b[q.r] += g; a[q.p] += g * (x[q.r] - q[k]); b[q.p] += g; }
       for (let i = 0; i < K; i++) if (b[i]) x[i] = 0.5 * (x[i] + a[i] / b[i]);
     }
-    out[k] = ride(at.map(q => q.t), Array.from(x, v => 3 * v), { from: 0.06, full: 0.18, follow: 0.9, most: 1.5 }).map(v => v / 3);   // (a colour change shows at a third of a brightness change)
+    out[k] = ride(at.map(q => q.t), Array.from(x, (v, i) => (b[i] ? 3 * v : NaN)), { from: 0.06, full: 0.18, follow: 0.9, most: 1.5 }).map(v => v / 3);   // (a colour change shows at a third of a brightness change)
   }
   return out;
 }
