@@ -296,7 +296,8 @@ function shifted(look, d) {
 }
 // Sample pictures (as filmed) with a look on them, → what's in focus as colours
 let RJ = null;
-// (spider: its own light too, and only what's spider counts; every frame of every clip has to have it marked)
+// (spider: with its own light on it, and all of it counts, in focus or not. What else is in focus still does too: on the
+// spider alone, one that has turned its darker side to the camera would leave the second clip's background too bright)
 function lookedAt(frames, look, spider = null) {
   const { w, h } = frames[0]; if (!RJ || RJ.gl.isContextLost()) RJ = new Renderer(typeof OffscreenCanvas !== 'undefined' ? new OffscreenCanvas(w, h) : document.createElement('canvas'));
   const gl = RJ.gl, info = { texW: w, texH: h, dispW: w, dispH: h, rot: 0, hdr: 0 }, L = { ...resolveLook(look), vignette: 0, glow: 0 }; RJ.setSize(w, h);
@@ -304,7 +305,7 @@ function lookedAt(frames, look, spider = null) {
     RJ.upload(new ImageData(new Uint8ClampedArray(f.rgb), w, h), info, false); RJ.render([1, 0, 0, 0], spider && f.spot ? { ...L, spot: { mask: f.spot, w, h, lift: spider.lift, dim: spider.dim, top: spider.top } } : L, {});
     const px = new Uint8Array(w * h * 4), rgb = new Uint8Array(w * h * 4); gl.bindFramebuffer(gl.FRAMEBUFFER, null); gl.readPixels(0, 0, w, h, gl.RGBA, gl.UNSIGNED_BYTE, px);
     for (let y = 0; y < h; y++) rgb.set(px.subarray(4 * w * (h - 1 - y), 4 * w * (h - y)), 4 * w * y);   // (read back bottom row first)
-    let subj = f.subj; if (spider) { subj = new Uint8Array(4 * w * h); if (f.spot) for (let i = 0; i < w * h; i++) subj[4 * i] = f.spot[i]; }
+    let subj = f.subj; if (spider && f.spot) { subj = f.subj.slice(); for (let i = 0; i < w * h; i++) subj[4 * i] = Math.max(subj[4 * i], f.spot[i]); }
     return { rgb, subj, w, h };
   }));
 }
