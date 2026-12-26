@@ -2,6 +2,7 @@
 // "filmed at the wrong kelvin" fix, light, detail, colour, an 8-colour mixer, shadow / midtone / highlight colour wheels,
 // vignette, and a live histogram over the picture. Light tools (Auto light, Even out brightness): lighttools.js.
 // Part of the app split out of js/app.js; controls.js builds it from initControls() and re-exports what others use.
+import { stopPick } from './spider.js';
 import { baseOf, oneSided, hasTweaks, HSL_BANDS, KEYS, GRADE_KEYS, neutralise, tempFor, filmedAt } from '../look.js';
 import { $, currentM, lookAtTime, onDrawn, persist, renderScope, renderer, requestDraw, state, toast, view, editableLook, effLook } from './base.js';
 
@@ -354,6 +355,7 @@ export function buildLookPanel() {
 }
 // Called when the tab or the clip changes.
 export function lookTabShown() {
+  if (state.tab !== 'tab-look') stopPick();
   if (state.tab !== 'tab-look' && pickingWhite) { pickingWhite = false; $('btnPickWhite').classList.remove('active'); view.classList.remove('picking'); }
   syncScopeBox();
 }

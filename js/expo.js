@@ -19,8 +19,9 @@ export const LINK = 2 * BINS + NQ, EV_N = LINK + 1 + 2 * BINS;
 const MID = EDGES.slice(1).map((e, i) => Math.sqrt(e * EDGES[i]));
 // how much each range follows the exposure, relative to the middle tones, before the clip says otherwise (measured on
 // an S25 Ultra's own auto-exposure jump: 0.48 at mid grey, 0.33 at 165, 0.24 at 205, 0.04 at 225)
-const PRIOR = [1.05, 1.1, 1.1, 1.08, 1.04, 1, 0.9, 0.72, 0.52, 0.28, 0.1];
-const PULL = 0.008;
+export const PRIOR = [1.05, 1.1, 1.1, 1.08, 1.04, 1, 0.9, 0.72, 0.52, 0.28, 0.1];
+const LONG = 20;   // a reference under LONG frames back drifts along with the steps: it doesn't count as one
+const PULL = 0.008, FAR = 1.5;   // …and no range may answer more than half as much again, or less than two thirds, of what the phone's own jumps showed
 export const PER_STOP = 0.34;   // log coded brightness per stop of light in the middle tones (sRGB-like)
 
 // One frame's exposure change on its own (log, middle tones), with the usual response: rough, but there straight away.
@@ -29,21 +30,27 @@ export function frameStep(ev) {
   return c > 0.02 ? a / c : 0;
 }
 // The fit. ev: EV_N per frame. Returns { E: exposure of each frame (log, middle tones; frame 0 = 0), s: response per
-// range, seen: how much evidence each range had, F: Float32Array(256) brightness → exposure }.
+// range, seen: how much evidence each range had, F: Float32Array(256) brightness → exposure, sure: share of frames with a far reference }.
 export function fitExposure(ev, n = Math.floor(ev.length / EV_N), opts = {}) {
   const s = Float64Array.from(PRIOR), seen = new Float64Array(BINS);
   // the comparisons: row k = frame k with the one before, row n + k = with its reference
   const e = new Float64Array(2 * n), at = r => (r < n ? r * EV_N : (r - n) * EV_N + LINK + 1), has = r => (r < n ? r > 0 : ev[(r - n) * EV_N + LINK] > 0);
   // a range counts by its share of the picture, up to a quarter (a big flat background shouldn't drown everything else)
   const W = (o, b) => { const c = ev[o + BINS + b]; return c >= 0.004 ? Math.min(0.25, c) : 0; };
+  const V = (o, b) => ev[o + BINS + b], vote = new Uint8Array(BINS);
   for (let it = 0; it < 12; it++) {
     for (let r = 1; r < 2 * n; r++) {
       e[r] = NaN; if (!has(r)) continue;
-      const o = at(r), tol = r < n ? 0.012 : 0.03; let a = 0, c = 0;
-      for (let b = 0; b < BINS; b++) { const w = W(o, b); if (!w) continue; a += w * s[b] * ev[o + b]; c += w * s[b] * s[b]; }
+      const o = at(r), tol = r < n ? 0.012 : 0.03; let a = 0, c = 0, m = 0;
+      for (let b = 0; b < BINS; b++) { const w = W(o, b); if (!w) continue; c += w * s[b] * s[b]; vote[m++] = b; }
       if (!(c > 0.003)) continue;
-      // once more, trusting ranges that disagree less (something moving through one range, a glint)
-      let x = a / c; a = 0; c = 0;
+      // every range votes by how much of the picture it is, and the middle vote wins: a dark spider turning changes the
+      // dark tones only, and the pale leaf that is most of the picture knows that the exposure hasn't moved
+      const v = vote.subarray(0, m).sort((p, q) => ev[o + p] / s[p] - ev[o + q] / s[q]); let half = 0, k = 0; for (const b of v) half += V(o, b);
+      for (let acc = 0; k < m; k++) { acc += V(o, v[k]); if (acc >= half / 2) break; }
+      const x = ev[o + v[k]] / s[v[k]];
+      // then as exact as the ranges that agree with it allow
+      a = 0; c = 0;
       for (let b = 0; b < BINS; b++) { const w0 = W(o, b); if (!w0) continue; const d = ev[o + b], q = (d - x * s[b]) / tol, w = w0 / (1 + q * q); a += w * s[b] * d; c += w * s[b] * s[b]; }
       e[r] = c > 1e-4 ? a / c : x;
     }
@@ -54,12 +61,13 @@ export function fitExposure(ev, n = Math.floor(ev.length / EV_N), opts = {}) {
         const o = at(r), w0 = W(o, b); if (!w0) continue;
         const d = ev[o + b], q = (d - e[r] * s[b]) / 0.03, w = (r < n ? w0 : 0.1 * w0) / (1 + q * q); a += w * e[r] * d; c += w * e[r] * e[r];   // references: large changes, but the views line up less exactly
       }
-      s[b] = Math.min(1.8, Math.max(0.04, a / c)); seen[b] = c - PULL;
+      s[b] = Math.min(FAR * PRIOR[b], Math.max(PRIOR[b] / FAR, a / c)); seen[b] = c - PULL;
     }
     const m = (s[4] + s[5]) / 2; for (let b = 0; b < BINS; b++) s[b] /= m;   // middle tones = 1
   }
   const F = responseCurve(s);
-  return { E: settle(ev, n, e, F, opts), s: Float32Array.from(s), seen: Float32Array.from(seen), F };
+  let sure = 0; for (let k = 0; k < n; k++) if (ev[k * EV_N + LINK] >= LONG) sure++;
+  return { E: settle(ev, n, e, F, opts), s: Float32Array.from(s), seen: Float32Array.from(seen), F, sure: sure / Math.max(1, n) };
 }
 // From comparisons to one exposure per frame. Adding up thousands of small changes has no memory: a tiny bias (coming into
 // focus, panning through the lens's darker corners) grows without limit. The references hold it: each frame is also
@@ -84,9 +92,9 @@ function settle(ev, n, e, F, { step = STEP, ref = REF, level = null } = {}) {
   for (let k = 1; k < n; k++) {
     const o = k * EV_N; let share = 0; for (let b = 0; b < BINS; b++) share += ev[o + BINS + b];
     const known = Number.isFinite(e[k]), lost = share < 0.12; A.push(k - 1); B.push(k); D.push(known ? e[k] : 0); S.push(known && !lost ? step : LOST); O.push(known && !lost ? 0.03 : 0.2);
-    if (Number.isFinite(e[n + k])) { refs++; A.push(k - ev[o + LINK]); B.push(k); D.push(e[n + k]); S.push(ref); O.push(0.06); }
+    if (Number.isFinite(e[n + k])) { if (ev[o + LINK] >= LONG) refs++; A.push(k - ev[o + LINK]); B.push(k); D.push(e[n + k]); S.push(ref); O.push(0.06); }
   }
-  const lv = level ?? (refs > 0.2 * n ? LEVEL : LEVEL_ALONE), x = Float64Array.from(G), m = A.length, w = new Float64Array(m), wl = new Float64Array(n);
+  const lv = level ?? (refs > 0.1 * n ? LEVEL : LEVEL_ALONE), x = Float64Array.from(G), m = A.length, w = new Float64Array(m), wl = new Float64Array(n);
   const y = new Float64Array(n), z = new Float64Array(n), p = new Float64Array(n), q = new Float64Array(n), Td = new Float64Array(n), Tu = new Float64Array(n);
   for (let it = 0; it < 12; it++) {
     for (let i = 0; i < m; i++) { const r = it ? (D[i] - x[B[i]] + x[A[i]]) / O[i] : 0; w[i] = 1 / (S[i] * S[i] * (1 + r * r)); }

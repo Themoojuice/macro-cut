@@ -4,8 +4,8 @@ import { openClip, decodeRange, withTimeout } from '../media.js';
 import { Renderer } from '../gpu.js';
 import { defaultLook } from '../look.js';
 import { frameInfo } from '../engine.js';
-import { clipKey, loadProject, dropClipCopies } from '../store.js';
-import { $, EVEN_OFF, LEVELS, LOST_ACCESS, activeFreezes, applyPreviewRate, currentIndex, darkMode, debandAt, draw, fmt, hideToast, lostAccess, markPlanDirty, previewDims, recompute, renderer, requestDraw, setRenderer, shiftAt, state, toast, video, view } from './base.js';
+import { clipKey, loadFinding, loadProject, dropClipCopies } from '../store.js';
+import { $, EVEN_OFF, SPOT_OFF, LEVELS, LOST_ACCESS, activeFreezes, applyPreviewRate, currentIndex, darkMode, debandAt, draw, fmt, hideToast, lostAccess, markPlanDirty, previewDims, recompute, renderer, requestDraw, setRenderer, shiftAt, state, toast, video, view } from './base.js';
 import { clearHeatmap, drawHeatmap, renderSegments, updatePlayhead } from './timeline.js';
 import { syncControls, updateSpeedInfo } from './controls.js';
 import { player, refreshSound, renderSound, resetSoundFor, syncSound } from './sound.js';
@@ -41,7 +41,7 @@ async function loadFile(file) {
     // it needs. Free the space of any earlier working copy (older versions copied whole clips).
     dropClipCopies().catch(() => {});
     const clip = await openClip(file, msg => toast(msg));
-    state.analysis = null; state.stab.roi = null; state.stab.on = false; state.stab.dark = null; state.deband = { on: null, strength: 1 }; state.even = { ...EVEN_OFF }; state.joins = false;
+    state.analysis = null; state.stab.roi = null; state.stab.on = false; state.stab.dark = null; state.deband = { on: null, strength: 1 }; state.even = { ...EVEN_OFF }; state.spot = { ...SPOT_OFF }; state.tracks = new Map(); state.savedFinding = null; state.showSpot = 0; state.showOn = false; state.joins = false;
     state.segments = [{ start: 0, end: clip.duration }]; state.sel = 0; state.freezes = []; clearUndo();
     state.look = defaultLook();   // every new clip starts at Natural with all sliders at 0
     resetSoundFor(clip);
@@ -69,7 +69,7 @@ async function loadFile(file) {
     state.clip = clip; syncSound();
     state.key = clipKey(original);
     let restored = null;
-    try { restored = await withTimeout(loadProject(state.key), 4000, 'saved edit'); } catch (e) { console.warn('no saved edit', e); }
+    try { restored = await withTimeout(loadProject(state.key), 4000, 'saved edit'); if (restored && restored.spot && restored.spot.tr) restored.found = await withTimeout(loadFinding(state.key), 4000, 'spider').catch(() => null); } catch (e) { console.warn('no saved edit', e); }
     if (restored) { try { applyProject(restored); } catch (e) { console.warn('saved edit unreadable', e); restored = null; } }
     $('metaBadge').textContent = `${clip.dispW}×${clip.dispH} · ${Math.round(clip.fps)}fps${clip.hdr ? ' · HDR' : ''}`;
     $('durTime').textContent = fmt(clip.duration);

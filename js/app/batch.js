@@ -9,13 +9,14 @@ import { Renderer } from '../gpu.js';
 import { matchShift, shiftToWB, subjectPoints } from '../match.js';
 import { joinMP4 } from '../mp4join.js';
 import { about, cfgWords, clock, sliderOf } from '../clipcfg.js';
-import { $, DEST, EVEN_OFF, LEVELS, RES, evenUsable, hideToast, invalidate, outAspect, outputDims, persist, state, toast } from './base.js';
+import { $, LOST_ACCESS, DEST, EVEN_OFF, SPOT_OFF, LEVELS, RES, evenUsable, hideToast, invalidate, outAspect, outputDims, persist, state, toast } from './base.js';
 import { keepAwake, loadFile, pause } from './clip.js';
 import { analyse, setStabOn, syncControls } from './controls.js';
 import { batchExport, exportFps, finishedAlert, keepLast, prepareAlerts, stopExport } from './export.js';
 import { flushSave } from './history.js';
 import { readFrames, runAutoLight } from './lighttools.js';
 import { setAdj } from './lookpanel.js';
+import { lightSpider, stopLight } from './spider.js';
 import { download, ensureAnalysis } from './stills.js';
 import { holdPage } from './guard.js';
 import { batchRoom, clipKey, copyWhole, dropBatchCopies, loadProject } from '../store.js';
@@ -52,6 +53,7 @@ function message(r) {
     case 'opening': return 'Opening…';
     case 'measuring': return 'Measuring the clip…';
     case 'light': return 'Setting the light…';
+    case 'spider': return r.at && r.at[0] === 'look' ? `Finding the spider… ${Math.round(100 * r.at[1])}%` : r.at && r.at[0] === 'measure' ? 'Measuring the clip…' : 'Lighting the spider…';
     case 'looking': return 'Looking at the spider…';
     case 'looked': return `Ready${r.note ? `. ${r.note}` : ''}`;
     case 'made': return `✓ Made${r.note ? `. ${r.note}` : ''}`;
@@ -82,7 +84,7 @@ function render() {
   $('batchSaid').textContent = fin ? B.note || '' : ''; $('batchSaid').style.display = fin && B.note ? '' : 'none';
   const sorting = !single && !B.running && !fin, ref = B.rows.includes(B.ref) ? B.ref : B.rows[0];
   $('batchList').innerHTML = B.rows.map((r, i) => {
-    const pct = r.state === 'rendering' ? Math.round(r.p * 100) : 4, busy = ['opening', 'measuring', 'light', 'rendering'].includes(r.state);
+    const pct = r.state === 'rendering' ? Math.round(r.p * 100) : 4, busy = ['opening', 'measuring', 'light', 'spider', 'rendering'].includes(r.state);
     return `<div class="batch-row ${r.state}">${sorting ? `<div class="batch-order">${r.pic ? `<img src="${r.pic.src}" alt="">` : ''}<button class="pill-btn" data-up="${i}" aria-label="Earlier"${i ? '' : ' disabled'}>↑</button><button class="pill-btn" data-down="${i}" aria-label="Later"${i < n - 1 ? '' : ' disabled'}>↓</button>${B.match ? `<button class="pill-btn${r === ref ? ' active' : ''}" data-ref="${i}">${r === ref ? '★ Match to this' : '☆ Match to this'}</button>` : ''}</div>` : ''}<div class="batch-name">${i + 1}. ${esc(r.name)}</div><div class="batch-msg">${esc(message(r))}</div>`
       + (busy ? `<div class="bar"><div style="width:${pct}%"></div></div>` : '')
       + (r.state === 'done' && r.blob ? `<button class="pill-btn batch-save" data-i="${i}">Save again</button>` : '') + '</div>';
@@ -209,7 +211,7 @@ async function applyCfg(r, before) {
     state.stab.on = on;
   } else {
     // the whole clip (or the part you kept before, if you edited this clip already) gets one look and the steadiness
-    state.look = cloneLook(c.look); state.even = { ...EVEN_OFF, on: c.even };
+    state.look = cloneLook(c.look); state.even = { ...EVEN_OFF, on: c.even }; state.spot = { ...SPOT_OFF, tr: state.spot.tr };   // (where the spider is, if that's known, still holds)
     for (const sg of state.segments) { delete sg.look; delete sg.even; }
     const on = c.level !== 'off'; if (on) { state.stab.level = c.level; state.stab.maxCrop = LEVELS[c.level].maxCrop; }
     state.stab.on = false;
@@ -218,10 +220,20 @@ async function applyCfg(r, before) {
     setStabOn(on);
     if (c.even && !evenUsable()) { state.even = { ...EVEN_OFF }; r.note = 'Brightness left as filmed (black background)'; }
     invalidate();
+    const nudge = () => { const e = sliderOf(c, 'exposure') / 100; if (e) setAdj(state.look, 'exposure', Math.max(-1, Math.min(1, (state.look.adj.exposure || 0) + e))); };
+    if (c.spider) {
+      r.at = null; busy('spider'); const said = r.note, q = await lightSpider({ quiet: true, say: (what, p) => { const was = message(r); r.at = [what, p]; if (message(r) !== was) render(); } });
+      if (B.stopped) return null;
+      if (!q.ok) { if (q.error === LOST_ACCESS) return LOST; r.note = q.error || 'The light couldn\'t be judged'; }
+      else {
+        r.note = q.spider ? said : 'No spider found, so it\'s lit as a whole picture';
+        if (r.auto) { for (const k of AUTO_KEYS) if (k in r.auto) setAdj(state.look, k, r.auto[k]); if (q.spider && r.auto.spot) Object.assign(state.spot, r.auto.spot); } else nudge();   // joined: the reference clip's
+      }
+    }
     if (c.auto) {
       busy('light');
       if (r.auto) { for (const k of AUTO_KEYS) if (k in r.auto) setAdj(state.look, k, r.auto[k]); }   // joined: the reference clip's
-      else if (await runAutoLight()) { const e = sliderOf(c, 'exposure') / 100; if (e) setAdj(state.look, 'exposure', Math.max(-1, Math.min(1, (state.look.adj.exposure || 0) + e))); }
+      else if (await runAutoLight()) nudge();
       else r.note = 'Too dark to judge the light';
     }
   }
@@ -284,14 +296,16 @@ function shifted(look, d) {
 }
 // Sample pictures (as filmed) with a look on them, → what's in focus as colours
 let RJ = null;
-function lookedAt(frames, look) {
+// (spider: its own light too, and only what's spider counts; every frame of every clip has to have it marked)
+function lookedAt(frames, look, spider = null) {
   const { w, h } = frames[0]; if (!RJ || RJ.gl.isContextLost()) RJ = new Renderer(typeof OffscreenCanvas !== 'undefined' ? new OffscreenCanvas(w, h) : document.createElement('canvas'));
   const gl = RJ.gl, info = { texW: w, texH: h, dispW: w, dispH: h, rot: 0, hdr: 0 }, L = { ...resolveLook(look), vignette: 0, glow: 0 }; RJ.setSize(w, h);
   return subjectPoints(frames.map(f => {
-    RJ.upload(new ImageData(new Uint8ClampedArray(f.rgb), w, h), info, false); RJ.render([1, 0, 0, 0], L, {});
+    RJ.upload(new ImageData(new Uint8ClampedArray(f.rgb), w, h), info, false); RJ.render([1, 0, 0, 0], spider && f.spot ? { ...L, spot: { mask: f.spot, w, h, lift: spider.lift, dim: spider.dim, top: spider.top } } : L, {});
     const px = new Uint8Array(w * h * 4), rgb = new Uint8Array(w * h * 4); gl.bindFramebuffer(gl.FRAMEBUFFER, null); gl.readPixels(0, 0, w, h, gl.RGBA, gl.UNSIGNED_BYTE, px);
     for (let y = 0; y < h; y++) rgb.set(px.subarray(4 * w * (h - 1 - y), 4 * w * (h - y)), 4 * w * y);   // (read back bottom row first)
-    return { rgb, subj: f.subj, w, h };
+    let subj = f.subj; if (spider) { subj = new Uint8Array(4 * w * h); if (f.spot) for (let i = 0; i < w * h; i++) subj[4 * i] = f.spot[i]; }
+    return { rgb, subj, w, h };
   }));
 }
 const inWords = d => {
@@ -301,12 +315,12 @@ const inWords = d => {
 };
 // How far each clip's light is from the reference's, measured on the pictures as they'd come out and checked by doing it again
 async function matchAll(rows, ref) {
-  const own = r => (r.cfg.asIs ? 0 : (resolveLook(r.cfg.look).exposure || 0)), goal = lookedAt(ref.frames, ref.look);
+  const own = r => (r.cfg.asIs ? 0 : (resolveLook(r.cfg.look).exposure || 0)), sp = rows.every(r => r.lamp && r.frames.some(f => f.spot)), at = (r, L) => lookedAt(r.frames, L, sp ? r.lamp : null), goal = at(ref, ref.look);
   for (const r of rows) {
     if (r === ref) { r.said = 'The others match this one'; continue; }
     const d = { ev: 0, rg: 0, bg: 0 }; let fit = 0, got = !!goal;
     for (let it = 0; it < 4 && got; it++) {
-      const wb = shiftToWB(d.rg, d.bg), s = matchShift(lookedAt(r.frames, shifted(r.look, { ev: d.ev, ...wb })), goal); if (!s) { got = false; break; }
+      const wb = shiftToWB(d.rg, d.bg), s = matchShift(at(r, shifted(r.look, { ev: d.ev, ...wb })), goal); if (!s) { got = false; break; }
       d.ev = Math.max(-1.8, Math.min(1.8, d.ev + s.ev)); d.rg += s.rg; d.bg += s.bg; fit = s.fit; await sleep(0);
       if (Math.abs(s.ev) < 0.03 && Math.hypot(s.rg, s.bg) < 0.03) break;
     }
@@ -324,13 +338,14 @@ async function joinLoop() {
   B.phase = 'Looking at';
   for (const r of [ref0, ...rows.filter(x => x !== ref0)]) {
     if (r.state !== 'waiting') continue;
-    if (B.match && r !== ref0 && r.cfg.auto && !r.cfg.asIs && ref0.lit) r.auto = ref0.lit;
+    if (B.match && r !== ref0 && (r.cfg.auto || r.cfg.spider) && !r.cfg.asIs && ref0.lit) r.auto = ref0.lit;
     const ok = await twice(r, async x => {
       const o = await openOne(x); if (!o) return o;
       x.state = 'looking'; render();
       Object.assign(x, { look: cloneLook(state.look), aspect: outAspect(), dims: outputDims(RES[B.res]), rate: exportFps() });
-      if (x === ref0 && x.cfg.auto) x.lit = Object.fromEntries(AUTO_KEYS.map(k => [k, state.look.adj[k] || 0]));
-      if (B.match) { const f = await readFrames(rows.length > 10 ? 8 : 14); x.frames = f.length ? f : null; if (!f.length) return fail(x, 'Couldn\'t read this clip\'s pictures'); }
+      x.lamp = state.spot.on ? { lift: state.spot.lift, dim: state.spot.dim, top: state.spot.top } : null;
+      if (x === ref0 && (x.cfg.auto || x.cfg.spider)) x.lit = { ...Object.fromEntries(AUTO_KEYS.map(k => [k, state.look.adj[k] || 0])), spot: x.lamp && { lift: x.lamp.lift, dim: x.lamp.dim } };
+      if (B.match) { const f = await readFrames(rows.length > 10 ? 8 : 14, !!x.lamp); x.frames = f.length ? f : null; if (!f.length) return fail(x, 'Couldn\'t read this clip\'s pictures'); }
       return true;
     });
     if (ok === null) return stopped();
@@ -401,7 +416,7 @@ export function initBatch() {
     if (B.running) {
       B.stopped = true;
       if (state.analysing) state.analysing.abort();
-      stopExport(); render();
+      stopLight(); stopExport(); render();
       return;
     }
     for (const r of B.rows) r.blob = r.frames = null; dropJoined();

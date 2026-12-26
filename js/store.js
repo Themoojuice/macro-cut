@@ -22,7 +22,10 @@ async function tx(mode, fn) {
 export const clipKey = file => `${file.name}|${file.size}|${file.lastModified || 0}`;
 export const loadProject = key => tx('readonly', s => s.get(key));
 export const saveProject = (key, p) => tx('readwrite', s => s.put(p, key));
-export const deleteProject = key => tx('readwrite', s => s.delete(key));
+export const deleteProject = key => tx('readwrite', s => { s.delete('found:' + key); return s.delete(key); });
+// Where the spider is in a clip (Light the spider): a few MB, so it's kept next to the edit and written only when it changes
+export const saveFinding = (key, f) => tx('readwrite', s => (f ? s.put(f, 'found:' + key) : s.delete('found:' + key)));
+export const loadFinding = key => tx('readonly', s => s.get('found:' + key));
 
 // Stack scores (the stacking game): one record per stacked still, keyed 'stack:<time>' in the same store as the edits.
 const STACK_RANGE = () => IDBKeyRange.bound('stack:', 'stack:\uffff');
