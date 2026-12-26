@@ -626,7 +626,7 @@ uniform vec2 u_size; uniform int u_dbg; uniform float u_sd; uniform vec2 u_sw;
 uniform float u_cas, u_detail, u_denoise;
 uniform float u_exposure, u_contrast, u_shadows, u_highlights, u_whites, u_blacks, u_sat, u_vib, u_vignette;
 uniform float u_clarity, u_glow; uniform highp sampler2D u_ab, u_g1, u_g2;   // 1/8-size: clarity's base, glow near and far
-uniform highp sampler2D u_sp; uniform int u_spot; uniform vec4 u_lamp;   // light on the spider: lift, dim (stops), where its brightest quarter starts (linear), 1 = show where
+uniform highp sampler2D u_sp; uniform int u_spot; uniform vec4 u_lamp;   // light on the spider: lift, dim (stops), where its brightest tenth starts (linear), 1 = show where
 uniform mat3 u_wb; uniform int u_wbOn, u_hslOn, u_gradeOn;
 uniform vec3 u_hsl[8];          // per colour band: hue shift, saturation, brightness (each −1…+1)
 uniform float u_hslC[8];        // band centres, OKLab hue in degrees, ascending

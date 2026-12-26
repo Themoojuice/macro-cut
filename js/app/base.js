@@ -23,7 +23,7 @@ let video, view;   // set in initBase()
 // ───────────── state ─────────────
 // at: the moment (clip time) whose brightness the rest is matched to; null = the usual level of the parts it covers
 const EVEN_OFF = { on: false, strength: 1, at: null };
-// light on the spider: lift on it, dim on everything else (stops), top: where its brightest quarter starts (linear light, js/light.js lampOn),
+// light on the spider: lift on it, dim on everything else (stops), top: where its brightest tenth starts (linear light, js/light.js lampOn),
 // ride: follow light that changes on it; hue: hold the colours where the phone's white balance drifts; tr: which finding of it (state.tracks) this goes with
 const SPOT_OFF = { on: false, lift: 0, dim: 0, top: 1, ride: true, hue: true, tr: 0 };
 const state = {

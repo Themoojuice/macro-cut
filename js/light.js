@@ -37,7 +37,7 @@ export function tone(r, g, b, P, gain, out) {
 // from the preset's own values and only moves as far as the picture needs (a small cost for every step away), so a
 // clip that's already well lit hardly changes and a preset keeps its character.
 // The spider's own light, by brightness (js/gpu.js FS_FINAL does the same). What's clearly brighter than its brightest
-// quarter (top, linear light) isn't spider, whatever the mask says, and gets less: else a dark spider on a pale leaf wears a
+// tenth (top, linear light) isn't spider, whatever the mask says, and gets less: else a dark spider on a pale leaf wears a
 // halo, and a mask a hair behind a moving one lights up the wood beside it.
 // lg: log2(brightness / top). It fades over 2 × lift stops: any faster, and brighter things would come out darker than less
 // bright ones (rings on pale leg bands).
@@ -93,9 +93,9 @@ export function autoLight(frames, look) {
   const NB = 256, hs = new Float64Array(NB), hf = new Float64Array(NB), hb = new Float64Array(NB), o = [0, 0];
   const pct = (h, tot, q) => { let a = 0; const w = q * tot; for (let i = 0; i < NB; i++) { if (a + h[i] >= w) return (i + (w - a) / (h[i] || 1)) / NB * 1.1; a += h[i]; } return 1.1; };
   let top = 1; const lum = j => 0.2126 * P[j] + 0.7152 * P[j + 1] + 0.0722 * P[j + 2], lg = new Float64Array(n1);
-  if (lit) {   // where the spider's brightest quarter starts
+  if (lit) {   // where the spider's brightest tenth starts
     const h = new Float64Array(400); let s = 0; for (let j = 0; j < P.length; j += Q) if (P[j + 5] > 0.5) { h[Math.min(399, 200 * Math.sqrt(lum(j)) | 0)] += P[j + 5]; s += P[j + 5]; }
-    if (s > 0) { let a = 0, b = 0; while (b < 399 && (a += h[b]) < 0.75 * s) b++; top = Math.max(0.02, ((b + 1) / 200) ** 2); }
+    if (s > 0) { let a = 0, b = 0; while (b < 399 && (a += h[b]) < 0.9 * s) b++; top = Math.max(0.02, ((b + 1) / 200) ** 2); }
     for (let j = 0; j < n1; j++) lg[j] = Math.log2(Math.max(1e-5, lum(j * Q)) / top);
   }
   const measure = S => {

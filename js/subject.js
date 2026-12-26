@@ -317,7 +317,7 @@ export function buildTrack(looks, w, h) {
 }
 // Stepping stones: between two looks the spider is taken to move in a straight line; a walk or a jump isn't one. mids: [{ t, C,
 // g: grid }], frames between looks, without a mask. Each is searched for the spider as the looks either side saw it (no
-// network needed: a few ms). Where it's elsewhere than the line said, that look's mask goes there: [{ t, C, m (0…1) }] to add.
+// network needed: a few ms). Where it's elsewhere than the line said, that look's mask goes there: [{ t, C, m (0…1), off: how far from the line, grid cells }] to add.
 // G, at: the looks' grids and [{ t, C }], M: their masks (0…1). Every value is for looks in time order.
 export function steppingStones(track, G, M, at, mids) {
   const { w, h } = track, out = [], tmp = new Float32Array(w * h);
@@ -333,7 +333,7 @@ export function steppingStones(track, G, M, at, mids) {
     if (!best) continue;
     const { j, f } = best, C = q.C, d = [(C[0] * f.x - C[1] * f.y) / h, (C[1] * f.x + C[0] * f.y) / h]; carry(M[j], w, h, at[j].C, C, d[0], d[1], tmp);
     const now = place(tmp, w, h, C), m1 = Float32Array.from(maskAt(track, q.t, C), v => v / 255), line = place(m1, w, h, C);
-    if (now.a > 0 && (!line.a || Math.hypot(now.x - line.x, now.y - line.y) * h > 1.2)) out.push({ t: q.t, C, m: Float32Array.from(tmp) });
+    const off = line.a ? Math.hypot(now.x - line.x, now.y - line.y) * h : 9; if (now.a > 0 && off > 1.2) out.push({ t: q.t, C, m: Float32Array.from(tmp), off });
   }
   return out;
 }

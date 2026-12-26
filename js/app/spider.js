@@ -98,13 +98,22 @@ async function retrace(F, rough = false) {
 async function between(F, sig, park) {
   const T = state.clip.times, has = k => F.v[k] === F.v[k], list = [], mids = state.mids = state.mids || new Map();
   for (let k = 0; k < F.i.length - 1; k++) { const a = F.i[k], b = F.i[k + 1], gap = T[b] - T[a]; if (gap < 0.2 || gap > 2.5 || !(has(k) || has(k + 1))) continue; for (const u of gap > 0.9 ? [1 / 3, 2 / 3] : [1 / 2]) list.push(Math.round(a + (b - a) * u)); }
-  const need = list.filter(i => !mids.has(i)), W = 2 * F.w, H = 2 * F.h;
-  if (need.length) {
-    if (!job.quiet) { $('lightNote').textContent = 'Following it between the pictures…'; bar(0); } await park(); let n = 0;
-    await readLooks(need, W, H, sig, (i, px) => { mids.set(i, small(px, null, W, H, F.w, F.h).px); if (!job.quiet) bar(++n / need.length); });
+  const M = F.raw.map(m => Float32Array.from(m, v => v / 255)), at = F.i.map(i => ({ t: T[i], C: camAt(i) })), G = gridsOf(F), none = new Uint8Array(F.w * F.h), stones = [], W = 2 * F.w, H = 2 * F.h; let todo = list;
+  // where a stone is far off the line (the phone jerked, the spider jumped), again half way either side of it
+  for (let round = 0; round < 3 && todo.length; round++) {
+    const need = todo.filter(i => !mids.has(i)).sort((a, b) => a - b), line = trackNow({ ...F, stones }), more = new Set();
+    if (need.length) {
+      if (!job.quiet) { $('lightNote').textContent = 'Following it between the pictures…'; bar(0); } await park(); let n = 0;
+      await readLooks(need, W, H, sig, (i, px) => { mids.set(i, small(px, null, W, H, F.w, F.h).px); if (!job.quiet) bar(++n / need.length); });
+    }
+    const got = [], known = [...F.i, ...stones.map(q => q.i), ...todo].sort((a, b) => a - b);
+    for (const i of todo) {
+      if (!mids.has(i)) continue; const q = steppingStones(line, G, M, at, [{ t: T[i], C: camAt(i), g: grid(mids.get(i), none, F.w, F.h) }])[0]; await breathe(); if (!q) continue;
+      got.push({ i, m: Uint8Array.from(q.m, v => Math.round(255 * Math.min(1, v))) }); if (q.off < 2.5) continue;
+      const k = known.indexOf(i); for (const j of [known[k - 1], known[k + 1]]) if (j != null && Math.abs(j - i) >= 3 && more.size < 24) more.add(Math.round((i + j) / 2));
+    }
+    stones.push(...got); stones.sort((a, b) => a.i - b.i); todo = [...more].filter(i => !known.includes(i));
   }
-  const M = F.raw.map(m => Float32Array.from(m, v => v / 255)), at = F.i.map(i => ({ t: T[i], C: camAt(i) })), G = gridsOf(F), none = new Uint8Array(F.w * F.h), line = trackNow(F), stones = [];
-  for (const i of list) { if (!mids.has(i)) continue; const q = steppingStones(line, G, M, at, [{ t: T[i], C: camAt(i), g: grid(mids.get(i), none, F.w, F.h) }])[0]; if (q) stones.push({ i, m: Uint8Array.from(q.m, v => Math.round(255 * Math.min(1, v))) }); await breathe(); }
   return { ...F, stones };
 }
 const seen = F => F.v.filter(v => v === v).length;
