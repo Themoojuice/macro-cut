@@ -1,6 +1,6 @@
 // Where the spider is, over time (js/subject.js), on a made-up scene whose answer is known: a textured spider walking over
 // textured bark while the camera moves, with a network that sometimes misses it, sees something else, or sees too much.
-import { buildTrack, evenHelps, followTap, grid, gridSize, holdColour, levelOf, lookGap, looksBetween, looksFor, lookSize, maskAt, overTime, remember, ride, small, steppingStones, vote } from '../js/subject.js';
+import { buildTrack, evenHelps, followTap, grid, gridSize, holdColour, levelOf, lookGap, looksBetween, looksFor, lookSize, maskAt, overTime, remember, ride, small, steppingStones, vote, walk } from '../js/subject.js';
 let bad = 0; const check = (n, ok, x = '') => { console.log(`${ok ? 'PASS' : 'FAIL'} ${n}${x !== '' ? `  ${x}` : ''}`); if (!ok) bad++; };
 let seed = 7; const rnd = () => (seed = (seed * 16807) % 2147483647) / 2147483647;
 const W = 160, H = 90, noise = (n, s) => { const t = Float32Array.from({ length: n * n }, rnd); return (x, y) => { x = ((x * s) % n + n) % n; y = ((y * s) % n + n) % n; const i = x | 0, j = y | 0, u = x - i, v = y - j, g = (a, b) => t[(b % n) * n + a % n]; return (g(i, j) * (1 - u) + g(i + 1, j) * u) * (1 - v) + (g(i, j + 1) * (1 - u) + g(i + 1, j + 1) * u) * v; }; };
@@ -62,6 +62,11 @@ const looks = Array.from({ length: 13 }, (_, k) => scene(0.5 * k));
 { const A = [-0.3, 0], B = [0.1, 0.1], S = [scene(0, { spot: A }), scene(1, { spot: B }), scene(2, { spot: B })], at3 = S.map(q => ({ t: q.t, C: q.C })), M = S.map(q => q.truth), G = S.map(q => grid(q.px, new Uint8Array(W * H), W, H)), looks3 = S.map(q => ({ t: q.t, C: q.C, m: q.truth })), T = buildTrack(looks3, W, H), half = scene(0.5, { spot: A }), late = scene(1.5, { spot: B }), mid = q => ({ t: q.t, C: q.C, g: grid(q.px, new Uint8Array(W * H), W, H) });
   const st = steppingStones(T, G, M, at3, [mid(half), mid(late)]), T2 = buildTrack([...looks3, ...st].sort((p, q) => p.t - q.t), W, H), before = iou(f8(maskAt(T, 0.5, half.C)), half.truth), after = iou(f8(maskAt(T2, 0.5, half.C)), half.truth);
   check('a jump: found where it really was in between', st.length === 1 && st[0].t === 0.5 && after > 0.8 && before < 0.3, `${before.toFixed(2)} → ${after.toFixed(2)}`); }
+// the phone shakes there and back between two looks 0.2 s apart, faster than the camera's path knows: every frame there is checked
+{ const T = Array.from({ length: 33 }, (_, i) => i / 30), jerk = { 13: 0.07, 14: 0.1, 15: -0.09 }, spot = i => [-0.1 + (jerk[i] || 0), 0.02], still = i => scene(0, { spot: spot(i) }), fr = [0, 11, 17, 32], S = fr.map(still), C = S[0].C, L = fr.map((i, k) => ({ i, t: T[i], C, m: S[k].truth, seen: true })), G = S.map(q => grid(q.px, new Uint8Array(W * H), W, H)); let reads = 0;
+  const st = await walk(L, G, { w: W, h: H, times: T, cam: () => C, read: async list => { reads += list.length; return new Map(list.map(i => [i, grid(still(i).px, new Uint8Array(W * H), W, H)])); } }), tr = x => buildTrack([...L, ...x.map(q => ({ ...q, t: T[q.i], C }))].sort((p, q) => p.t - q.t), W, H), on = x => Math.min(...T.map((t, i) => iou(f8(maskAt(tr(x), t, C)), still(i).truth)));
+
+  check('a shake of the phone between two close looks: followed frame by frame', on([]) < 0.6 && on(st) > 0.8, `${on([]).toFixed(2)} → ${on(st).toFixed(2)} at worst, ${st.length} masks added`); check('…and nowhere else', reads < 10, `${reads} frames read`); }
 // how bright
 { const v = Float32Array.from({ length: 1000 }, (_, i) => (i < 300 ? 60 : 200)), m = Float32Array.from({ length: 1000 }, (_, i) => (i < 300 ? 1 : 0)); check('its brightness is the spider\'s, not the picture\'s', Math.abs(levelOf(v, m) - 60) < 1.5, levelOf(v, m).toFixed(1)); check('not there: no number', Number.isNaN(levelOf(v, new Float32Array(1000)))); }
 // the ride

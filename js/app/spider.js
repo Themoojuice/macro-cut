@@ -14,7 +14,7 @@ import { frameAt, invert } from '../core.js';
 import { exposureSwing } from '../expo.js';
 import { AUTO_KEYS, autoLight } from '../light.js';
 import { adjFor, baseOf } from '../look.js';
-import { evenHelps, finder, followTap, grid, gridSize, levelOf, lookGap, looksBetween, looksFor, lookSize, remember, ride, small, steppingStones, vote } from '../subject.js';
+import { evenHelps, finder, followTap, grid, gridSize, levelOf, lookGap, looksBetween, looksFor, lookSize, remember, ride, small, vote, walk } from '../subject.js';
 import { $, EVEN_OFF, LOST_ACCESS, PER_STOP, SPOT_OFF, camAt, currentIndex, currentM, draw, evenShift, evenUsable, exposureFit, finding, hideToast, hueShift, lostAccess, onCurve, onDrawn, persist, planDirty, recompute, requestDraw, responseF, spiderLevels, srcAspect, state, toast, trackNow, view } from './base.js';
 import { keepAwake, parkVideo, pause, seek } from './clip.js';
 import { analyse, onSync } from './controls.js';
@@ -94,27 +94,19 @@ async function retrace(F, rough = false) {
   const track = trackNow(F); F.v = G.map((g, k) => levelOf(g.V, Float32Array.from(track.m[k], v => v / 255)));
   return F;
 }
-// Between the looks (see steppingStones): frames half way are read, small, and kept while the clip is open. F as retrace left it.
+// Between the looks (see walk): frames half way are read, small, and kept while the clip is open. F as retrace left it.
 async function between(F, sig, park) {
-  const T = state.clip.times, has = k => F.v[k] === F.v[k], list = [], mids = state.mids = state.mids || new Map();
-  for (let k = 0; k < F.i.length - 1; k++) { const a = F.i[k], b = F.i[k + 1], gap = T[b] - T[a]; if (gap < 0.2 || gap > 2.5 || !(has(k) || has(k + 1))) continue; for (const u of gap > 0.9 ? [1 / 3, 2 / 3] : [1 / 2]) list.push(Math.round(a + (b - a) * u)); }
-  const M = F.raw.map(m => Float32Array.from(m, v => v / 255)), at = F.i.map(i => ({ t: T[i], C: camAt(i) })), G = gridsOf(F), none = new Uint8Array(F.w * F.h), stones = [], W = 2 * F.w, H = 2 * F.h; let todo = list;
-  // where a stone is far off the line (the phone jerked, the spider jumped), again half way either side of it
-  for (let round = 0; round < 3 && todo.length; round++) {
-    const need = todo.filter(i => !mids.has(i)).sort((a, b) => a - b), line = trackNow({ ...F, stones }), more = new Set();
+  const T = state.clip.times, mids = state.mids = state.mids || new Map(), none = new Uint8Array(F.w * F.h), W = 2 * F.w, H = 2 * F.h;
+  const looks = F.i.map((i, k) => ({ i, t: T[i], C: camAt(i), m: Float32Array.from(F.raw[k], v => v / 255), seen: F.v[k] === F.v[k] }));
+  const stones = await walk(looks, gridsOf(F), { w: F.w, h: F.h, times: T, cam: camAt, pause: breathe, read: async list => {
+    const need = list.filter(i => !mids.has(i));
     if (need.length) {
       if (!job.quiet) { $('lightNote').textContent = 'Following it between the pictures…'; bar(0); } await park(); let n = 0;
       await readLooks(need, W, H, sig, (i, px) => { mids.set(i, small(px, null, W, H, F.w, F.h).px); if (!job.quiet) bar(++n / need.length); });
     }
-    const got = [], known = [...F.i, ...stones.map(q => q.i), ...todo].sort((a, b) => a - b);
-    for (const i of todo) {
-      if (!mids.has(i)) continue; const q = steppingStones(line, G, M, at, [{ t: T[i], C: camAt(i), g: grid(mids.get(i), none, F.w, F.h) }])[0]; await breathe(); if (!q) continue;
-      got.push({ i, m: Uint8Array.from(q.m, v => Math.round(255 * Math.min(1, v))) }); if (q.off < 2.5) continue;
-      const k = known.indexOf(i); for (const j of [known[k - 1], known[k + 1]]) if (j != null && Math.abs(j - i) >= 3 && more.size < 24) more.add(Math.round((i + j) / 2));
-    }
-    stones.push(...got); stones.sort((a, b) => a.i - b.i); todo = [...more].filter(i => !known.includes(i));
-  }
-  return { ...F, stones };
+    return new Map(list.filter(i => mids.has(i)).map(i => [i, grid(mids.get(i), none, F.w, F.h)]));
+  } });
+  return { ...F, stones: stones.map(q => ({ i: q.i, m: Uint8Array.from(q.m, v => Math.round(255 * Math.min(1, v))) })) };
 }
 const seen = F => F.v.filter(v => v === v).length;
 // How bright the whole picture is in each look, stops

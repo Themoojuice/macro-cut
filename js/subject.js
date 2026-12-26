@@ -322,23 +322,46 @@ export function buildTrack(looks, w, h) {
 // g: grid }], frames between looks, without a mask. Each is searched for the spider as the looks either side saw it (no
 // network needed: a few ms). Where it's elsewhere than the line said, that look's mask goes there: [{ t, C, m (0…1), off: how far from the line, grid cells }] to add.
 // G, at: the looks' grids and [{ t, C }], M: their masks (0…1). Every value is for looks in time order.
-export function steppingStones(track, G, M, at, mids) {
-  const { w, h } = track, out = [], tmp = new Float32Array(w * h);
-  for (const q of mids) {
-    let k = 0; while (k < track.t.length - 1 && track.t[k + 1] <= q.t) k++; if (k >= track.t.length - 1) continue;
-    let best = null;
-    // where the line puts it, and where it is: as seen from the looks before and after
-    let a = -1, b = -1; at.forEach((x, j) => { if (x.t <= q.t) a = j; else if (b < 0) b = j; });
-    for (const j of [a, b]) {
-      if (j < 0 || Math.abs(at[j].t - q.t) > 2) continue; const f = findPatch(G[j], M[j], at[j].C, q.g, q.C, w, h); if (!f || f.r < Math.max(0.65, f.need)) continue;
-      if (!best || f.r > best.f.r) best = { j, f };
-    }
-    if (!best) continue;
-    const { j, f } = best, C = q.C, d = [(C[0] * f.x - C[1] * f.y) / h, (C[1] * f.x + C[0] * f.y) / h]; carry(M[j], w, h, at[j].C, C, d[0], d[1], tmp);
-    const now = place(tmp, w, h, C), m1 = Float32Array.from(maskAt(track, q.t, C), v => v / 255), line = place(m1, w, h, C);
-    const off = line.a ? Math.hypot(now.x - line.x, now.y - line.y) * h : 9; if (now.a > 0 && off > 1.2) out.push({ t: q.t, C, m: Float32Array.from(tmp), off });
+export const steppingStones = (track, G, M, at, mids) => mids.map(q => stoneAt(track, G, M, at, q)).filter(q => q && q.off > 1.2);
+// One of them, however far it's off; null where the spider can't be made out
+export function stoneAt(track, G, M, at, q) {
+  const { w, h } = track, tmp = new Float32Array(w * h); let k = 0; while (k < track.t.length - 1 && track.t[k + 1] <= q.t) k++; if (k >= track.t.length - 1) return null;
+  let best = null;
+  // where the line puts it, and where it is: as seen from the looks before and after
+  let a = -1, b = -1; at.forEach((x, j) => { if (x.t <= q.t) a = j; else if (b < 0) b = j; });
+  for (const j of [a, b]) {
+    if (j < 0 || Math.abs(at[j].t - q.t) > 2) continue; const f = findPatch(G[j], M[j], at[j].C, q.g, q.C, w, h); if (!f || f.r < Math.max(0.65, f.need)) continue;
+    if (!best || f.r > best.f.r) best = { j, f };
   }
-  return out;
+  if (!best) return null;
+  const { j, f } = best, C = q.C, d = [(C[0] * f.x - C[1] * f.y) / h, (C[1] * f.x + C[0] * f.y) / h]; carry(M[j], w, h, at[j].C, C, d[0], d[1], tmp);
+  const now = place(tmp, w, h, C), m1 = Float32Array.from(maskAt(track, q.t, C), v => v / 255), line = place(m1, w, h, C);
+  return now.a > 0 ? { t: q.t, C, m: tmp, off: line.a ? Math.hypot(now.x - line.x, now.y - line.y) * h : 9 } : null;
+}
+// All the stones a clip needs. looks: [{ i: frame, t, C, m (0…1), seen: is the spider in it }], G: their grids; times: every
+// frame's; cam(i) → its camera; read([frames]) → Promise of Map(frame → grid). Half way between looks first; where the spider is
+// far off the line there (the phone jerked, the spider jumped), or can't be made out, every frame of that gap (30 a second): a
+// jerk takes one or two, and shaking goes there and back. most: how many of those at most, worst first. Resolves [{ i, m }].
+export async function walk(looks, G, { w, h, times, cam, read, pause = async () => {}, most = 240 }) {
+  const M = looks.map(q => q.m), stones = [], fine = new Map(), tried = new Set(looks.map(q => q.i)); let todo = [];
+  const all = (a, b) => { const n = Math.min(b - a, Math.max(1, Math.round((times[b] - times[a]) * 30))); return Array.from({ length: n - 1 }, (_, j) => Math.round(a + (b - a) * (j + 1) / n)); };
+  looks.forEach((p, k) => {
+    const q = looks[k + 1], dt = q ? q.t - p.t : 9; if (dt > 2.5 || !(p.seen || q.seen)) return;
+    todo.push(...(dt < 0.24 ? all(p.i, q.i) : (dt > 0.9 ? [1 / 3, 2 / 3] : [1 / 2]).map(u => Math.round(p.i + (q.i - p.i) * u))));   // (looks this close: something was moving fast)
+  });
+  for (let round = 0; round < 2; round++) {
+    todo = [...new Set(todo)].filter(i => !tried.has(i)).sort((a, b) => a - b); if (!todo.length) break;
+    const got = await read(todo), line = buildTrack([...looks, ...stones].sort((p, q) => p.t - q.t), w, h), more = []; todo.forEach(i => tried.add(i)); const known = [...tried].sort((a, b) => a - b);
+    for (const i of todo) {
+      const g = got.get(i); if (!g) continue; const q = stoneAt(line, G, M, looks, { t: times[i], C: cam(i), g }); await pause();
+      if (q && q.off > 1.2) stones.push({ i, ...q }); else if (q) fine.set(i, q); if (q && q.off < 2) continue;
+      const k = known.indexOf(i); more.push([q ? q.off : 2, [...all(known[k - 1] ?? i, i), ...all(i, known[k + 1] ?? i)]]);
+    }
+    todo = []; for (const [, L] of more.sort((a, b) => b[0] - a[0])) if (todo.length + L.length <= most) todo.push(...L);
+  }
+  // a stone bends the line on both sides of it: what was right there before is held in place
+  const known = [...tried].sort((a, b) => a - b), bent = new Set(stones.map(q => q.i)); known.forEach((i, k) => { if (fine.has(i) && (bent.has(known[k - 1]) || bent.has(known[k + 1]))) stones.push({ i, ...fine.get(i) }); });
+  return stones.sort((a, b) => a.i - b.i);
 }
 // The mask at time t, in the frame seen with camera C: Uint8Array w × h
 const TMP = {};
