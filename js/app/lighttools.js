@@ -7,10 +7,11 @@ import { frameInfo } from '../engine.js';
 import { frameAt } from '../core.js';
 import { defaultLook, resolveLook } from '../look.js';
 import { autoLight } from '../light.js';
-import { $, LOST_ACCESS, activeSeg, darkMode, currentIndex, debandAt, effEven, effLook, evenSwing, evenUsable, fmt, lostAccess, partMode, persist, planDirty, recompute, requestDraw, setEffEven, state, toast } from './base.js';
+import { $, LOST_ACCESS, activeSeg, spotAt, darkMode, currentIndex, debandAt, effEven, effLook, evenSwing, evenUsable, fmt, lostAccess, partMode, persist, planDirty, recompute, requestDraw, setEffEven, state, toast } from './base.js';
 import { keepAwake, parkVideo, pause } from './clip.js';
 import { analyse, onSync } from './controls.js';
 import { beginEdit, lookChanged, setAdj } from './lookpanel.js';
+import { syncSpot } from './spider.js';
 
 const NAMES = { exposure: 'Exposure', contrast: 'Contrast', shadows: 'Brighten shadows', highlights: 'Calm bright areas', whites: 'Whites', blacks: 'Blacks' };
 const SAMPLES = 7;
@@ -31,7 +32,8 @@ function sampleTimes(SAMPLES) {
   return [...out].sort((a, b) => a - b);
 }
 
-async function readFrames(n = SAMPLES) {
+// spider: also where the spider is in each (spot: 0…255 per pixel, null when it isn't there), as the light on it will fall
+async function readFrames(n = SAMPLES, spider = false) {
   if (planDirty) recompute();
   const c = state.clip, frames = [];
   const A = $('view').width / $('view').height, W = A >= 1 ? 480 : Math.round(240 * A) * 2, H = A >= 1 ? Math.round(240 / A) * 2 : 480;
@@ -47,7 +49,12 @@ async function readFrames(n = SAMPLES) {
         R.upload(f, info, true, debandAt(i, info)); f.close();
         R.render(m, null, { raw: true, black }); const rgb = read();
         R.render(m, natural, { debugMask: true, black });   // where the picture is in focus
-        frames.push({ rgb, subj: read(), w: W, h: H });
+        const subj = read(); let spot = null;
+        if (spider) {
+          const sp = spotAt(c.times[i], true);
+          if (sp) { R.render(m, { ...natural, spot: sp }, { debugSpot: true, black }); const q = read(); spot = new Uint8Array(W * H); let on = 0; for (let k = 0; k < spot.length; k++) { spot[k] = q[4 * k]; if (spot[k] > 120) on++; } if (on < 0.0006 * spot.length) spot = null; }
+        }
+        frames.push({ rgb, subj, spot, w: W, h: H });
         stop.abort();   // the rest of this group of frames isn't needed
       } });
     }
@@ -59,6 +66,7 @@ async function readFrames(n = SAMPLES) {
 async function runAutoLight() {
   if (busy || !state.clip || state.analysing) { if (state.analysing) toast('Still measuring the clip: try again in a moment', 2000); return; }
   busy = true; pause();
+  if (state.spot.on) { state.spot = { ...state.spot, on: false }; syncSpot(); }   // this lights the whole picture instead
   const btn = $('btnAutoLight'), was = btn.textContent, key = state.key;
   btn.disabled = true; btn.textContent = '✨ Looking at the clip…';
   try {
@@ -117,7 +125,7 @@ async function setEven(on) {
 function evenAllOff() { state.even = { ...state.even, on: false }; for (const s of state.segments) delete s.even; }
 
 export function initLightTools() {
-  $('autoLightRow').innerHTML = '<button class="btn-primary" id="btnAutoLight" type="button">✨ Auto light</button>';
+  $('autoLightRow').innerHTML = '<button class="btn-ghost" id="btnAutoLight" type="button">✨ Auto light, whole picture</button>';
   $('autoLightRow').append($('btnLookReset'));   // shows once something's changed
   $('evenBox').innerHTML = `<label class="toggle"><input type="checkbox" id="evenOn" /> Even out brightness <span class="whole" id="evenWhere">whole clip</span></label>
     <div class="control-row" id="evenStrRow"><div class="control-label">Strength <b id="v-evenStr"></b></div><input type="range" id="evenStr" min="0" max="1" step="0.05" value="1" aria-label="Even out brightness strength" /></div>

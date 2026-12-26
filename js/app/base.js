@@ -2,9 +2,11 @@
 // Part of the app split out of js/app.js; js/app.js runs every part's init() in order.
 import { Renderer } from '../gpu.js';
 import { defaultLook, cloneLook, resolveLook } from '../look.js';
-import { computeStabilisation, frameAt, glowCameras, lookAt, speedAt, segmentAt } from '../core.js';
+import { IDENT, computeStabilisation, frameAt, glowCameras, lookAt, speedAt, segmentAt } from '../core.js';
 import { debander, darkBackground } from '../band.js';
-import { blownSecs, exposureSwing, fitExposure, fromHdr, shiftTable, usualLevel } from '../expo.js';
+import { PER_STOP, PRIOR, blownSecs, exposureSwing, fitExposure, fromHdr, responseCurve, shiftTable, usualLevel } from '../expo.js';
+import { buildTrack, holdColour, maskAt, overTime, ride } from '../subject.js';
+import { shiftToWB } from '../match.js';
 import { SOUND_DEFAULTS } from '../sound.js';
 import { layoutSplit, updateStabChip, uploadVideo } from './clip.js';
 import { drawMotionGraph, renderSegments } from './timeline.js';
@@ -21,12 +23,16 @@ let video, view;   // set in initBase()
 // ───────────── state ─────────────
 // at: the moment (clip time) whose brightness the rest is matched to; null = the usual level of the parts it covers
 const EVEN_OFF = { on: false, strength: 1, at: null };
+// light on the spider: lift on it, dim on everything else (stops), top: where its brightest tenth starts (linear light, js/light.js lampOn),
+// ride: follow light that changes on it; hue: hold the colours where the phone's white balance drifts; tr: which finding of it (state.tracks) this goes with
+const SPOT_OFF = { on: false, lift: 0, dim: 0, top: 1, ride: true, hue: true, tr: 0 };
 const state = {
   clip: null, segments: [], sel: 0, freezes: [],   // freezes: [{ t: a frame's time, secs }]
   analysis: null, analysing: null,
   stab: { on: false, level: 'medium', maxCrop: 0.22, rotation: true, zoom: true, roiMode: 'all', roi: null, dark: null },
   deband: { on: null, strength: 1 },   // flicker stripes: on null = automatic (on when the measurement finds them)
   even: { ...EVEN_OFF },   // even out brightness (js/expo.js); a part can have its own (segments[k].even), like its own look
+  spot: { ...SPOT_OFF }, tracks: new Map(),   // Light the spider (js/app/lighttools.js), always for the whole clip. tracks: where the spider is, by number (undo goes back to an earlier one)
   joins: false,   // soft joins (best bits): parts dissolve into each other, fade in and out, in the saved video
   frame: { aspect: 'native', rot: 0, quarter: 0, zoom: 1, panX: 0, panY: 0 },
   look: defaultLook(),
@@ -54,7 +60,7 @@ function toast(msg, ms = 0) {
   if (ms) toastTimer = setTimeout(() => { t.style.display = 'none'; }, ms);
 }
 const hideToast = () => { $('toast').style.display = 'none'; };
-const progress = p => { $('progressBar').style.width = p == null ? '0' : `${Math.round(p * 100)}%`; };
+const progress = p => { state.progress = p; $('progressBar').style.width = p == null ? '0' : `${Math.round(p * 100)}%`; };
 
 // ───────────── renderer ─────────────
 let renderer;
@@ -127,7 +133,7 @@ function stripesFn() {
 // brightness. (time, frame info) → the GPU's settings for that frame, or null when there's nothing to do.
 const NO_STRIPES = { q: 0, F: 0, ph: 0, c: new Float32Array(6), M: 0, tone: new Float32Array(16), k: 0 };
 function debandFn() {
-  const stripes = stripesFn(), ev = evenShift();
+  const stripes = stripesFn(), ev = lightShift();
   if (!ev) return stripes;
   const T = state.clip.times, { F, shift, on } = ev;
   return (t, info) => {
@@ -172,7 +178,64 @@ function evenShift() {
   evCache = { fit, key, out: { F: fit.F, on, shift } };
   return evCache.out;
 }
-const shiftAt = i => { const e = evenShift(); return e && e.on[i] ? e.shift[i] : 0; };
+const shiftAt = i => { const e = lightShift(); return e && e.on[i] ? e.shift[i] : 0; };
+
+// ── light on the spider: where it is (js/subject.js), from a look at a couple of frames a second ──
+// A finding: { w, h, i: frame numbers looked at, raw: Uint8Array mask per look (as filmed), v: how bright the spider was in each
+// (0…255 coded, NaN = not there), taps, stones: [{ i, m }] masks at frames in between, where it didn't move in a straight line }. The masks are carried between looks with the camera's movement, so what's worked
+// out from them is remade when the clip is measured again.
+const camAt = i => (state.analysis ? state.analysis.C[i] : IDENT);
+const builtFor = new WeakMap();
+const finding = () => state.tracks.get(state.spot.tr) || null;
+function trackNow(F = finding()) {
+  if (!F) return null;
+  const b = builtFor.get(F); if (b && b.a === state.analysis) return b.T;
+  const all = [...F.i.map((i, k) => ({ i, k, m: F.raw[k] })), ...(F.stones || [])].sort((p, q) => p.i - q.i), T = buildTrack(all.map(q => ({ t: state.clip.times[q.i], C: camAt(q.i), m: Float32Array.from(q.m, v => v / 255) })), F.w, F.h);
+  T.look = []; all.forEach((q, j) => { if (q.k != null) T.look[q.k] = j; });   // which of its masks belong to the looks
+  builtFor.set(F, { a: state.analysis, T }); return T;
+}
+// brightness → exposure: this clip's own response where it was measured, else the usual one
+let usualF = null;
+function responseF() { const f = exposureFit(); return f ? f.F : (usualF = usualF || responseCurve(PRIOR)); }
+const onCurve = (F, v) => { const j = Math.min(254, v | 0); return F[j] + (v - j) * (F[j + 1] - F[j]); };
+// How bright the spider is in each look, in stops, with the levelling given (per frame, or null)
+function spiderLevels(F, ev) { const R = responseF(); return F.v.map((v, k) => (v === v ? (onCurve(R, v) + (ev && ev.on[F.i[k]] ? ev.shift[F.i[k]] : 0)) / PER_STOP : NaN)); }
+let ltCache = {};
+// Evening out and the spider's ride together: { F, on, shift } per frame, or null
+function lightShift() {
+  const ev = evenShift(), S = state.spot, F = S.on && S.ride ? finding() : null; if (!F) return ev;
+  if (ltCache.ev === ev && ltCache.F === F && ltCache.a === state.analysis) return ltCache.out;
+  const t = F.i.map(i => state.clip.times[i]), r = ride(t, spiderLevels(F, ev)); let out = ev;
+  if (r.some(x => Math.abs(x) > 0.02)) {
+    const by = overTime(t, r, state.clip.times), on = new Uint8Array(by.length).fill(1), shift = by.map((x, i) => x * PER_STOP + (ev && ev.on[i] ? ev.shift[i] : 0));
+    out = { F: responseF(), on, shift };
+  }
+  ltCache = { ev, F, a: state.analysis, out }; return out;
+}
+// The light for the frame at time t, for the renderer (it travels with the look, so everything that draws a frame gets it)
+let spCache = {};
+// (always: even when the light on it is 0, to see where it is)
+function spotAt(t, always = false) {
+  const S = state.spot, show = state.showSpot || 0; if (!state.clip || !(S.on || show || always)) return null;
+  if (!show && !always && Math.abs(S.lift) < 0.01 && Math.abs(S.dim) < 0.01) return null;
+  const T = trackNow(); if (!T) return null;
+  if (spCache.T !== T || spCache.t !== t) spCache = { T, t, mask: maskAt(T, t, camAt(frameAt(state.clip.times, t))) };
+  return { mask: spCache.mask, w: T.w, h: T.h, lift: S.on ? S.lift : 0, dim: S.on ? S.dim : 0, top: S.top, show };
+}
+// The phone's white balance drifting, put right: { temp, tint, most } per frame (in the look's own Temperature and Tint), or null
+const hueFor = new WeakMap();
+function hueShift(F = finding()) {
+  if (!F || !state.analysis) return null; const was = hueFor.get(F); if (was && was.a === state.analysis) return was.out;
+  const at = F.i.map(i => ({ t: state.clip.times[i], C: camAt(i) })), D = holdColour(F.px, F.raw, at, F.w, F.h), w = at.map((_, k) => shiftToWB(D.rg[k], D.bg[k])), t = at.map(q => q.t), T = state.clip.times; let out = null;
+  const most = at.reduce((m, _, k) => Math.max(m, Math.hypot(D.rg[k], D.bg[k])), 0); if (most > 0.03) out = { temp: overTime(t, w.map(q => q.temp), T), tint: overTime(t, w.map(q => q.wbTint), T), most };
+  hueFor.set(F, { a: state.analysis, out }); return out;
+}
+const within = v => Math.max(-1, Math.min(1, v));
+// A resolved look for the frame at time t, with the spider's light and the steadied colour in it
+function withSpot(look, t) {
+  const spot = spotAt(t), h = state.spot.on && state.spot.hue ? hueShift() : null; if (!spot && !h) return look;
+  const L = { ...look }; if (spot) L.spot = spot; if (h) { const i = frameAt(state.clip.times, t); L.temp = within(L.temp + h.temp[i]); L.wbTint = within(L.wbTint + h.tint[i]); } return L;
+}
 // What the Even out brightness box says about the part being edited, or the kept parts: exposureSwing + blown (seconds)
 let swCache = { fit: null, key: null };
 function evenSwing() {
@@ -241,7 +304,8 @@ function activeSeg() { const k = segmentAt(state.segments, state.mediaTime); ret
 function resolvedLookAt(segs, base, t) {
   return lookAt(segs.map(x => x.look ? { start: x.start, end: x.end, look: resolveLook(x.look) } : x), resolveLook(base), t);
 }
-function lookAtTime(t) { return resolvedLookAt(state.segments, state.look, t); }
+const lookOff = t => { const k = segmentAt(state.segments, t), sg = state.segments[k]; return !!((sg && sg.look) || state.look).off; };
+function lookAtTime(t) { const L = resolvedLookAt(state.segments, state.look, t); return lookOff(t) ? L : withSpot(L, t); }
 function effLook() { if (!partMode()) return state.look; const sg = state.segments[activeSeg()]; return (sg && sg.look) || state.look; }
 function editableLook() {
   if (!partMode()) return state.look;
@@ -328,4 +392,4 @@ export function initBase() {
   });
 }
 
-export { $, fitted, DEST, JOIN_SECS, darkFound, joinsFor, darkMode, debandAt, debandFn, EVEN_OFF, effEven, evenOn, evenSwing, evenUsable, glowC, onDrawn, setEffEven, shiftAt, stripesFound, stripesOn, LEVELS, LOST_ACCESS, RES, STORE, activeFreezes, activeSeg, anySlow, freezeHere, silentBits, applyPreviewRate, currentIndex, currentM, draw, editableLook, effLook, effSpeed, exportDims, fmt, hideToast, invalidate, keptMask, lookAtTime, lostAccess, markPlanDirty, outAspect, outputDims, partMode, persist, planDirty, prefsJSON, previewDims, progress, recompute, renderScope, renderer, requestDraw, setEditableLook, setRenderer, srcAspect, state, syncPartControls, targetBitrate, toast, video, view };
+export { $, PER_STOP, fitted, DEST, JOIN_SECS, darkFound, joinsFor, darkMode, debandAt, debandFn, EVEN_OFF, effEven, evenOn, evenSwing, evenUsable, glowC, onDrawn, setEffEven, shiftAt, SPOT_OFF, camAt, evenShift, exposureFit, finding, lightShift, lookOff, onCurve, responseF, spiderLevels, spotAt, hueShift, trackNow, withSpot, stripesFound, stripesOn, LEVELS, LOST_ACCESS, RES, STORE, activeFreezes, activeSeg, anySlow, freezeHere, silentBits, applyPreviewRate, currentIndex, currentM, draw, editableLook, effLook, effSpeed, exportDims, fmt, hideToast, invalidate, keptMask, lookAtTime, lostAccess, markPlanDirty, outAspect, outputDims, partMode, persist, planDirty, prefsJSON, previewDims, progress, recompute, renderScope, renderer, requestDraw, setEditableLook, setRenderer, srcAspect, state, syncPartControls, targetBitrate, toast, video, view };

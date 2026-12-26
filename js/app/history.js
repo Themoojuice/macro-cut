@@ -3,9 +3,9 @@
 import { defaultLook, cloneLook, normLook } from '../look.js';
 import { bandToJSON, bandFromJSON } from '../band.js';
 import { EV_N } from '../expo.js';
-import { saveProject, deleteProject, savedLooks, setSavedLooks } from '../store.js';
+import { saveProject, saveFinding, deleteProject, savedLooks, setSavedLooks } from '../store.js';
 import { SOUND_DEFAULTS } from '../sound.js';
-import { $, EVEN_OFF, STORE, applyPreviewRate, effLook, invalidate, partMode, prefsJSON, setEditableLook, state, syncPartControls, toast } from './base.js';
+import { $, EVEN_OFF, SPOT_OFF, finding, STORE, applyPreviewRate, effLook, invalidate, partMode, prefsJSON, setEditableLook, state, syncPartControls, toast } from './base.js';
 import { pause, seek, updateStabChip, uploadVideo } from './clip.js';
 import { renderSegments } from './timeline.js';
 import { lookChanged, setStabOn, syncControls, syncLookUI } from './controls.js';
@@ -27,7 +27,7 @@ function editState() {
     frame: state.frame, look: state.look, speed: state.speed, smoothSlow: state.smoothSlow,
     stab: { on: st.on, level: st.level, maxCrop: st.maxCrop, rotation: st.rotation, zoom: st.zoom, dark: st.dark },
     deband: state.deband,
-    even: state.even,
+    even: state.even, spot: state.spot,
     joins: state.joins,
     sound: state.sound,
   });
@@ -48,6 +48,7 @@ function commitEdit() {
 }
 function describeChange(a, b) {
   const A = JSON.parse(a), B = JSON.parse(b), eq = k => JSON.stringify(A[k]) === JSON.stringify(B[k]), what = [];
+  if (JSON.stringify([A.spot && A.spot.on && A.spot.tr]) !== JSON.stringify([B.spot && B.spot.on && B.spot.tr]) && eq('stab')) return 'light on the spider';
   if (!eq('segments')) {
     const sa = A.segments, sb = B.segments, cuts = sa.length !== sb.length || sa.some((x, i) => x.start !== sb[i].start || x.end !== sb[i].end);
     const differ = k => sa.some((x, i) => JSON.stringify(x[k]) !== JSON.stringify(sb[i][k]));
@@ -57,6 +58,7 @@ function describeChange(a, b) {
   if (!eq('frame')) what.push('framing'); if (!eq('look')) what.push('look'); if (!eq('stab')) what.push('stabilise');
   if (!eq('speed') || !eq('smoothSlow')) what.push('speed');
   if (!eq('deband')) what.push('flicker stripes');
+  if (!eq('spot')) what.push('light on the spider');
   if (!eq('even')) what.push('even brightness');
   if (!eq('joins')) what.push('soft joins');
   if (!eq('sound')) what.push('sound');
@@ -72,7 +74,7 @@ function applyEditState(json) {
     state.frame = { ...p.frame }; state.look = normLook(p.look); state.speed = p.speed; state.smoothSlow = p.smoothSlow;
     Object.assign(state.stab, { dark: null }, p.stab);
     state.deband = { on: null, strength: 1, ...(p.deband || {}) };
-    state.even = { ...EVEN_OFF, ...(p.even || {}) };
+    state.even = { ...EVEN_OFF, ...(p.even || {}) }; state.spot = { ...SPOT_OFF, ...(p.spot || {}) };
     state.joins = !!p.joins; syncBestBits();
     state.sound = { ...SOUND_DEFAULTS, ...(p.sound || {}) }; renderSound(); refreshSound();
     if (undoSegs) clearUndo();   // the auto-cut button's own one-shot undo is superseded
@@ -130,6 +132,7 @@ function snapshot() {
     stab: { on: st.on, level: st.level, maxCrop: st.maxCrop, rotation: st.rotation, zoom: st.zoom, roi: st.roi, roiMode: st.roiMode, dark: st.dark },
     deband: { ...state.deband },
     even: { ...state.even },
+    spot: { ...state.spot },
     joins: state.joins || undefined,
     sound: { ...state.sound },
     inat: state.inat && state.inat.key === state.key ? { species: state.inat.species, place: state.inat.place, date: state.inat.date, label: state.inat.label } : undefined,
@@ -140,7 +143,9 @@ async function doSave() {
   if (state.noSave) return;   // a joined video's matching isn't part of the clip's own edit (js/app/batch.js)
   if (!state.clip || !state.key || state.analysing) { if (state.analysing) scheduleSave(); return; }
   try {
-    await saveProject(state.key, snapshot());
+    const key = state.key, F = finding(), tr = state.spot.tr, snap = snapshot();
+    if (F !== state.savedFinding) { await saveFinding(key, F ? { ...F, tr } : null); if (state.key === key) state.savedFinding = F; }
+    await saveProject(key, snap);
     $('saveState').textContent = `✓ Saved on this phone at ${new Date().toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}. Open the same clip again to carry on.`;
   } catch (e) { $('saveState').textContent = `Couldn't save on this phone (${e.message}). Your edit still exports fine.`; }
 }
@@ -156,6 +161,9 @@ function applyProject(p) {
   if (p.stab) Object.assign(state.stab, { dark: null }, p.stab);
   state.deband = { on: null, strength: 1, ...(p.deband || {}) };
   state.even = { ...EVEN_OFF, ...(p.even || {}) };
+  // where the spider is only fits this very clip
+  state.spot = { ...SPOT_OFF, ...(p.spot || {}) }; const F = p.found, okF = F && F.tr === state.spot.tr && F.i && F.raw && F.i.length === F.raw.length && F.i.every(i => i < state.clip.times.length);
+  if (okF) { state.tracks.set(state.spot.tr, F); state.savedFinding = F; } else state.spot = { ...SPOT_OFF };
   state.joins = !!p.joins;
   if (p.sound) state.sound = { ...SOUND_DEFAULTS, ...p.sound };
   if (p.inat) state.inat = { ...p.inat, key: state.key };
@@ -212,7 +220,7 @@ export function initHistory() {
     state.segments = [{ start: 0, end: state.clip.duration }]; state.sel = 0; state.freezes = []; clearUndo();
     state.frame = { aspect: 'native', rot: 0, quarter: 0, zoom: 1, panX: 0, panY: 0 };
     state.look = defaultLook(); state.speed = 1; state.stab.on = false; state.stab.roi = null; state.stab.roiMode = 'all'; state.stab.dark = null;
-    state.deband = { on: null, strength: 1 }; state.even = { ...EVEN_OFF }; state.joins = false; syncBestBits();
+    state.deband = { on: null, strength: 1 }; state.even = { ...EVEN_OFF }; state.spot = { ...SPOT_OFF }; state.joins = false; syncBestBits();
     state.sound = { ...state.sound, on: false, teachAt: null, bangs: state.sound.bangs === 'teach' ? 'auto' : state.sound.bangs };
     renderSegments(); syncControls(); updateStabChip(); invalidate(); renderSound(); refreshSound();
     toast('Started over. The shake measurement is kept, so switching Stabilise on is instant.', 3500);
