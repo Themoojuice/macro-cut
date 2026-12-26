@@ -98,7 +98,7 @@ function alone(g, tap, R) {
   return Math.sqrt(Math.max(0, s2 / a - (sx / a) ** 2 - (sy / a) ** 2)) < 0.32 * Math.min(w, h) && edge < 0.03 * 2 * (w + h);
 }
 // The masks with only the tapped animal in them: its colours, near where it was a moment ago (the camera's own movement
-// taken out), working outwards in time from the tap. Where the network had nothing, a soft patch round the spot stands in.
+// taken out), working outwards in time from the tap. Where the network sees nothing at the tap, a soft patch round it stands in (that look only).
 export function followTap(G, cams, tap) {
   const { w, h } = G[0], n = w * h, out = G.map(() => new Float32Array(n)), R0 = 0.09 * Math.min(w, h), whole = alone(G[tap.k], tap, R0), table = whole ? null : tapColours(G[tap.k], tap, R0);
   const toWorld = (k, x, y) => { const X = (x + 0.5 - w / 2) / h, Y = (y + 0.5) / h - 0.5, C = cams[k]; return [C[0] * X - C[1] * Y + C[2], C[1] * X + C[0] * Y + C[3]]; };
@@ -122,7 +122,7 @@ export function followTap(G, cams, tap) {
       for (let i = 0; i < n; i++) if (m[i]) sr += m[i] * ((i % w - sx) ** 2 + ((i / w | 0) - sy) ** 2);
       return { at: toWorld(k, sx, sy), size: 0.4 * was.size + 0.6 * clamp(Math.sqrt(sr / a), 0.02 * h, 0.22 * h), area: 0.5 * a + 0.5 * (was.area || a), blind: false };
     }
-    if (was.blind) for (let i = 0; i < n; i++) m[i] = 0.8 * Math.exp(-0.5 * (Math.hypot(i % w - cx, (i / w | 0) - cy) / (0.8 * was.size)) ** 2) * (s ? smooth(0.35, 0.6, s[i]) : 1);   // the network can't see this one: a soft patch round the spot
+    if (was.blind && k === tap.k) for (let i = 0; i < n; i++) m[i] = 0.8 * Math.exp(-0.5 * (Math.hypot(i % w - cx, (i / w | 0) - cy) / (0.8 * was.size)) ** 2) * (s ? smooth(0.35, 0.6, s[i]) : 1);   // the network can't see this one: a soft patch round the spot, which remember() finds again in the other looks
     return was;
   };
   const first = step(tap.k, { ...start, area: 0, blind: true });
@@ -147,7 +147,7 @@ export function evenHelps(subj, pic, shift, swing, sure = 1) {
 // not there). Least total variation (a change shorter than about 2 × LASTS s, however big, isn't followed; it's a
 // turn, a glint, a blurred moment), then changes under a quarter of a stop or so are left alone. Returns stops to add per look.
 const LASTS = 0.9, FOLLOW = 0.75, MOST = 1;
-export function ride(t, v) {
+export function ride(t, v, { from = 0.12, full = 0.35, follow = FOLLOW, most = MOST } = {}) {
   const n = t.length, on = v.map(x => x === x), r = new Float64Array(n); if (on.filter(Boolean).length < 4) return r;
   const lv = quant(v.filter(x => x === x), 0.5), dt = t.map((x, i) => 0.5 * ((t[Math.min(n - 1, i + 1)] ?? x) - (t[Math.max(0, i - 1)] ?? x)) || 0.3);
   const D = new Float64Array(n), U = new Float64Array(n), y = new Float64Array(n); r.fill(lv);
@@ -157,12 +157,44 @@ export function ride(t, v) {
     for (let i = 1; i < n; i++) { const f = U[i - 1] / D[i - 1]; D[i] -= f * U[i - 1]; y[i] -= f * y[i - 1]; }
     r[n - 1] = y[n - 1] / D[n - 1]; for (let i = n - 2; i >= 0; i--) r[i] = (y[i] - U[i] * r[i + 1]) / D[i];
   }
-  return r.map(x => { const d = lv - x; return clamp(FOLLOW * d * smooth(0.12, 0.35, Math.abs(d)), -MOST, MOST); });
+  return r.map(x => { const d = lv - x; return clamp(follow * d * smooth(from, full, Math.abs(d)), -most, most); });
 }
 // A value per look → per frame time: straight lines between looks, rounded off over ±secs
 export function overTime(t, v, times, secs = 0.35) {
   const at = x => { if (x <= t[0]) return v[0]; const n = t.length; if (x >= t[n - 1]) return v[n - 1]; let i = 0; while (t[i + 1] < x) i++; return v[i] + (v[i + 1] - v[i]) * (x - t[i]) / (t[i + 1] - t[i]); };
   return Float32Array.from(times, x => { let s = 0; for (let j = -4; j <= 4; j++) s += (5 - Math.abs(j)) * at(x + j / 4 * secs); return s / 25; });
+}
+
+// ───────────── colour ─────────────
+// Phones change their white balance while filming, so a clip can start warm and end purple. The background tells: the same
+// bits of it, seen in looks up to 12 s apart (lined up by the camera's movement, the spider left out), should have the same
+// colour. The middle change of red/green and blue/green over all of them, for many pairs of looks, then the one colour per
+// look that explains them all. Returns what to add per look, log2 { rg, bg }, only for changes that last (as in ride()).
+export function holdColour(px, masks, at, w, h) {
+  const K = px.length, zero = () => new Float64Array(K), out = { rg: zero(), bg: zero() }, E = []; if (K < 4) return out;
+  const LG = Float32Array.from({ length: 256 }, (_, v) => Math.log2(LIN[v] + 1e-5));
+  const pair = (p, r) => {
+    const I = invert(at[r].C), A = at[p].C, a = I[0] * A[0] - I[1] * A[1], b = I[1] * A[0] + I[0] * A[1], e = I[0] * A[2] - I[1] * A[3] + I[2], f = I[1] * A[2] + I[0] * A[3] + I[3], u = [], v = [], P = px[p], Q = px[r];
+    for (let y = 2; y < h; y += 3) for (let x = 2; x < w; x += 3) {
+      const i = y * w + x; if (masks[p][i] > 60) continue;
+      const X = (x + 0.5 - w / 2) / h, Y = (y + 0.5) / h - 0.5, x2 = Math.round((a * X - b * Y + e) * h + w / 2 - 0.5), y2 = Math.round((b * X + a * Y + f + 0.5) * h - 0.5); if (x2 < 0 || y2 < 0 || x2 >= w || y2 >= h) continue;
+      const j = y2 * w + x2; if (masks[r][j] > 60) continue; const p0 = P[4 * i], p1 = P[4 * i + 1], p2 = P[4 * i + 2], q0 = Q[4 * j], q1 = Q[4 * j + 1], q2 = Q[4 * j + 2];
+      if (Math.max(p0, p1, p2, q0, q1, q2) > 242 || Math.min(p0, p1, p2, q0, q1, q2) < 14) continue;   // blown or nearly black: no colour to go by
+      u.push(LG[q0] - LG[q1] - LG[p0] + LG[p1]); v.push(LG[q2] - LG[q1] - LG[p2] + LG[p1]);
+    }
+    return u.length < 150 ? null : { p, r, rg: quant(u, 0.5), bg: quant(v, 0.5), wide: quant(v, 0.75) - quant(v, 0.25) };
+  };
+  for (let p = 0; p < K; p++) for (const s of [1, 2, 3, 5, 8]) if (p + s < K && at[p + s].t - at[p].t < 12) { const d = pair(p, p + s); if (d) E.push(d); }
+  if (E.length < K - 1) return out;
+  for (const k of ['rg', 'bg']) {
+    const x = zero(), a = zero(), b = zero();
+    for (let it = 0; it < 300; it++) {
+      a.fill(0); b.fill(0); for (const q of E) { const e = q[k] - (x[q.r] - x[q.p]), g = 1 / (q.wide + 0.05) / Math.max(0.02, Math.abs(e)); a[q.r] += g * (x[q.p] + q[k]); b[q.r] += g; a[q.p] += g * (x[q.r] - q[k]); b[q.p] += g; }
+      for (let i = 0; i < K; i++) if (b[i]) x[i] = 0.5 * (x[i] + a[i] / b[i]);
+    }
+    out[k] = ride(at.map(q => q.t), Array.from(x, v => 3 * v), { from: 0.06, full: 0.18, follow: 0.9, most: 1.5 }).map(v => v / 3);   // (a colour change shows at a third of a brightness change)
+  }
+  return out;
 }
 
 // ── the track: small masks that agree over time ──
@@ -173,13 +205,15 @@ const place = (m, w, h, C) => {   // where a mask's weight sits, world coordinat
 // mask P (seen with camera Cp) as it lies in a frame seen with camera C, once it has moved by (dx, dy) in the world
 function carry(P, w, h, Cp, C, dx, dy, out, gain = 1, add = false) {
   const I = invert(Cp), ox = C[2] - dx, oy = C[3] - dy;
+  const far = 0.15 * h;
   // frame pixel → world → P's frame, as one map: q = a·X − b·Y + e, …
   const a = I[0] * C[0] - I[1] * C[1], b = I[1] * C[0] + I[0] * C[1], e = I[0] * ox - I[1] * oy + I[2], f = I[1] * ox + I[0] * oy + I[3];
   for (let y = 0, i = 0; y < h; y++) {
     const Y = (y + 0.5) / h - 0.5;
     for (let x = 0; x < w; x++, i++) {
-      const X = (x + 0.5 - w / 2) / h, u = clamp((a * X - b * Y + e) * h + w / 2 - 0.5, -1, w), v = clamp((b * X + a * Y + f + 0.5) * h - 0.5, -1, h);
-      let q = 0; if (u > -1 && v > -1 && u < w && v < h) { const i0 = Math.floor(u), j0 = Math.floor(v), s = u - i0, t = v - j0, g = (p, r) => (p < 0 || r < 0 || p >= w || r >= h ? 0 : P[r * w + p]); q = (g(i0, j0) * (1 - s) + g(i0 + 1, j0) * s) * (1 - t) + (g(i0, j0 + 1) * (1 - s) + g(i0 + 1, j0 + 1) * s) * t; }
+      const X = (x + 0.5 - w / 2) / h, u1 = (a * X - b * Y + e) * h + w / 2 - 0.5, v1 = (b * X + a * Y + f + 0.5) * h - 0.5;
+      // (just outside its frame it goes on as at the edge: a spider cut off by the frame doesn't end there)
+      let q = 0; if (u1 > -far && v1 > -far && u1 < w - 1 + far && v1 < h - 1 + far) { const u = clamp(u1, 0, w - 1), v = clamp(v1, 0, h - 1); const i0 = Math.floor(u), j0 = Math.floor(v), s = u - i0, t = v - j0, g = (p, r) => (p < 0 || r < 0 || p >= w || r >= h ? 0 : P[r * w + p]); q = (g(i0, j0) * (1 - s) + g(i0 + 1, j0) * s) * (1 - t) + (g(i0, j0 + 1) * (1 - s) + g(i0 + 1, j0 + 1) * s) * t; }
       out[i] = (add ? out[i] : 0) + gain * q;
     }
   }
@@ -191,36 +225,71 @@ function moved(A, B, w, h) {
   for (const k of [0, 0.5, 1]) { carry(A.m, w, h, A.C, B.C, k * d[0], k * d[1], T); let s = 0; for (let i = 0; i < T.length; i++) s += Math.min(T[i], B.m[i]); if (s > top * (k ? 1.03 : 1)) { top = s; best = [k * d[0], k * d[1]]; } }
   return best;
 }
-// The network misses the spider now and then though it's plainly there (a blurred moment, an odd pose), or picks a bit of
-// bark instead, and its light would blink. So a look that disagrees with the ones next to it is checked against them: is that
+// The network misses the spider now and then though it's plainly there (a blurred moment, an odd pose), several looks running
+// sometimes, and its light would blink. So a look that saw next to nothing is checked against the ones next to it: is that
 // same patch of spider in this picture too? (The best match of its pattern near where it should be; brightness doesn't
 // matter.) If it is, the mask comes across with it; if it isn't, the spider was hidden or gone, and the look stands.
-const SAME = 0.55, REACH = 6;   // how alike the patches have to be (correlation), and seconds a mask may come from
-function findPatch(P, m, Cp, Q, Cq, w, h) {   // look P with mask m, in look Q: { r, x, y } (r: correlation, x y: how far it moved, pixels) or null
+// How alike the patches have to be (correlation): a big one can't match by chance, a tiny one easily matches a bit of bark.
+const same = size => 0.55 + 0.2 * clamp(1 - (size - 100) / 500, 0, 1), REACH = 6;   // REACH: seconds a mask may come from
+function findPatch(P, m, Cp, Q, Cq, w, h, near = null) {   // look P with mask m, in look Q: { r, x, y } (r: correlation, x y: how far it moved, pixels) or null
   const I = invert(Cq), a = I[0] * Cp[0] - I[1] * Cp[1], b = I[1] * Cp[0] + I[0] * Cp[1], e = I[0] * Cp[2] - I[1] * Cp[3] + I[2], f = I[1] * Cp[2] + I[0] * Cp[3] + I[3];
   const soft = blur(m, w, h, 1), px = []; for (let i = 0; i < soft.length; i++) if (soft[i] > 0.12) px.push(i); if (px.length < 25) return null;
   const step = Math.max(1, Math.floor(px.length / 500)), X = [], Y = [], V = [];
   for (let k = step >> 1; k < px.length; k += step) { const i = px[k], x = ((i % w) + 0.5 - w / 2) / h, y = ((i / w | 0) + 0.5) / h - 0.5; X.push(Math.round((a * x - b * y + e) * h + w / 2 - 0.5)); Y.push(Math.round((b * x + a * y + f + 0.5) * h - 0.5)); V.push(P.L[i]); }
-  const n = V.length, reach = Math.max(4, Math.round(0.12 * h)); let top = null;
+  const n = V.length, reach = near ? 3 : Math.max(4, Math.round(0.12 * h)), [x0, y0] = near || [0, 0]; let top = null;
   const at = (dx, dy) => {
     let u = 0, s = 0, t = 0, p = 0, q = 0, c = 0;
     for (let k = 0; k < n; k++) { const x = X[k] + dx, y = Y[k] + dy; if (x < 0 || y < 0 || x >= w || y >= h) continue; const v = V[k], z = Q.L[y * w + x]; u++; s += v; t += z; p += v * v; q += z * z; c += v * z; }
     if (u < 0.5 * n) return -1; const a = p - s * s / u, b = q - t * t / u; return a > 1e-6 * u && b > 1e-6 * u ? (c - s * t / u) / Math.sqrt(a * b) : -1;
   };
-  for (let dy = -reach; dy <= reach; dy += 2) for (let dx = -reach; dx <= reach; dx += 2) { const r = at(dx, dy) - 0.004 * Math.hypot(dx, dy); if (!top || r > top.s) top = { s: r, x: dx, y: dy }; }
-  const { x, y } = top; for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) { const r = at(x + dx, y + dy) - 0.004 * Math.hypot(x + dx, y + dy); if (r > top.s) top = { s: r, x: x + dx, y: y + dy }; }
-  top.r = at(top.x, top.y); return top;
+  for (let dy = -reach; dy <= reach; dy += 2) for (let dx = -reach; dx <= reach; dx += 2) { const r = at(x0 + dx, y0 + dy) - 0.004 * Math.hypot(dx, dy); if (!top || r > top.s) top = { s: r, x: x0 + dx, y: y0 + dy }; }
+  const { x, y } = top; for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) { const r = at(x + dx, y + dy) - 0.004 * Math.hypot(x + dx - x0, y + dy - y0); if (r > top.s) top = { s: r, x: x + dx, y: y + dy }; }
+  top.r = at(top.x, top.y); top.need = same(px.length); return top;
 }
-export function remember(G, M, at, log = null) {
+// What another look (P, its mask m, at C1) says about look Q (at C2), once lined up by the patch found (f): mask, and how much each
+// spot looks the same there (0…1): a leg that has moved on, or has just arrived, says nothing.
+function testimony(P, m, C1, Q, C2, f, w, h) {
+  const n = w * h, d = [(C2[0] * f.x - C2[1] * f.y) / h, (C2[1] * f.x + C2[0] * f.y) / h], over = p => { const o = new Float32Array(n); carry(p, w, h, C1, C2, d[0], d[1], o); return o; }, mask = over(m), L = over(P.L), A = over(P.A), B = over(P.B), dl = [];
+  for (let i = 0; i < n; i++) if (mask[i] > 0.5) dl.push(Q.L[i] - L[i]); if (dl.length < 12) return null;
+  const off = quant(dl, 0.5), miss = blur(Float32Array.from({ length: n }, (_, i) => Math.abs(Q.L[i] - L[i] - off) + 2 * Math.hypot(Q.A[i] - A[i], Q.B[i] - B[i])), w, h, 1), u = []; for (let i = 0; i < n; i++) if (mask[i] > 0.5) u.push(miss[i]); const usual = quant(u, 0.5);
+  // (misfit: 0.03–0.08 where it kept still, over 0.1 where it had turned and only something like it was found)
+  return { mask, trust: 1 - smooth(0.08, 0.12, usual), same: miss.map(v => 1 - smooth(1.5 * usual + 0.01, 2.4 * usual + 0.03, v)) };
+}
+// All looks within VOTE s of each other vote on every spot of the spider, each with what it saw where it looks the same. The
+// network is right most of the time, wrong differently each time (a slab of blurred bark between the legs, half the spider),
+// so the vote is nearly always right. Looks that saw next to nothing abstain; ones where it had turned or jumped aren't asked.
+const VOTE = 3, VOTERS = 8;
+// pause: awaited after every look, so a page can keep drawing (it takes a second or so).
+export async function vote(G, M, at, pause = null) {
+  const { w, h } = G[0], n = w * h, K = G.length, few = 0.0012 * n, area = M.map(m => m.reduce((a, v) => a + v, 0)), win = at.map((q, k) => at.map((_, j) => j).filter(j => Math.abs(at[j].t - q.t) <= VOTE).sort((a, b) => Math.abs(at[a].t - q.t) - Math.abs(at[b].t - q.t)));
+  const ok = M.map((_, k) => area[k] >= Math.max(few, 0.3 * (quant(win[k].map(j => area[j]).filter(a => a >= few), 0.5) || 0)));
+  // how it moved from each look to the next, then between any two: added up, and searched for again close by
+  const step = []; for (let k = 0; k < K - 1; k++) { if (pause) await pause(); step.push(hop(k)); }
+  function hop(k) { if (ok[k]) { const f = findPatch(G[k], M[k], at[k].C, G[k + 1], at[k + 1].C, w, h); if (f && f.r >= f.need) return [f.x, f.y]; } if (ok[k + 1]) { const f = findPatch(G[k + 1], M[k + 1], at[k + 1].C, G[k], at[k].C, w, h); if (f && f.r >= f.need) return [-f.x, -f.y]; } return null; }
+  const way = (j, k) => { let x = 0, y = 0; for (let i = Math.min(j, k); i < Math.max(j, k); i++) { if (!step[i]) return null; x += step[i][0]; y += step[i][1]; } return j < k ? [x, y] : [-x, -y]; };
+  const out = []; for (let k = 0; k < K; k++) { if (pause) await pause(); out.push(count(M[k], k)); } return out;
+  function count(m, k) {
+    const yes = new Float32Array(n), all = new Float32Array(n); let voters = 0, trust = 0;
+    for (const j of win[k]) {
+      if (j === k || !ok[j]) continue; if (voters >= VOTERS) break;
+      const f = findPatch(G[j], M[j], at[j].C, G[k], at[k].C, w, h, way(j, k)); if (!f || f.r < f.need) continue; const t = testimony(G[j], M[j], at[j].C, G[k], at[k].C, f, w, h); if (!t || t.trust < 0.1) continue;
+      const g = t.trust * clamp((f.r - f.need) / (1 - f.need) + 0.4, 0, 1); voters++; trust += g; for (let i = 0; i < n; i++) { const q = g * t.same[i]; yes[i] += q * t.mask[i]; all[i] += q; }
+    }
+    if (trust < (ok[k] ? 1 : 0.4)) return m;   // too few to overrule what it saw itself
+    const own = ok[k] ? 1 : 0; return m.map((v, i) => { const a = all[i] + own; return a > 0.3 ? smooth(0.3, 0.6, (yes[i] + own * v) / a) : v * own; });
+  }
+}
+// sure: looks known to be right (a tap)
+export function remember(G, M, at, { sure = [], log = null } = {}) {
   const { w, h } = G[0], n = w * h, few = 0.0012 * n, out = M.slice(), K = G.length, sum = m => { let a = 0; for (const v of m) a += v; return a; }, area = M.map(sum), tmp = new Float32Array(n);
   const LQ = M.map((m, k) => ({ m, C: at[k].C, p: place(m, w, h, at[k].C) })), alike = (p, q) => { if (area[p] < few || area[q] < few || Math.abs(at[q].t - at[p].t) > 2.5) return 0; const d = moved(LQ[p], LQ[q], w, h); if (Math.hypot(...d) > Math.max(0.1, 0.6 * Math.sqrt(area[p]) / h)) return 0;   // (that far off it may be something else of the same size)
     carry(LQ[p].m, w, h, LQ[p].C, LQ[q].C, ...d, tmp); let i0 = 0, u = 0; for (let i = 0; i < n; i++) { i0 += Math.min(tmp[i], M[q][i]); u += Math.max(tmp[i], M[q][i]); } return u ? i0 / u : 0; };
   // sure of it: much the same shape as in the look before or after
-  const next = Array.from({ length: K - 1 }, (_, k) => alike(k, k + 1)), good = M.map((_, k) => Math.max(next[k - 1] || 0, next[k] || 0) > 0.5); if (!good.some(Boolean)) return out;
+  const next = Array.from({ length: K - 1 }, (_, k) => alike(k, k + 1)), good = M.map((_, k) => Math.max(next[k - 1] || 0, next[k] || 0) > 0.5); for (const k of sure) if (area[k] >= few) good[k] = true; if (!good.some(Boolean)) return out;
   const mend = (k, froms) => {
-    let best = null; for (const p of froms) { if (p == null || Math.abs(at[p].t - at[k].t) > REACH) continue; const f = findPatch(G[p], out[p], at[p].C, G[k], at[k].C, w, h); if (f && (!best || f.r > best.f.r)) best = { p, f }; }
-    if (log) log.push([k, best && best.p, best && +best.f.r.toFixed(2)]); if (!best || best.f.r < SAME) return false;
-    const I = at[k].C, d = [(I[0] * best.f.x - I[1] * best.f.y) / h, (I[1] * best.f.x + I[0] * best.f.y) / h]; carry(out[best.p], w, h, at[best.p].C, I, d[0], d[1], tmp);
+    let best = null; for (const p of froms) { if (p == null || Math.abs(at[p].t - at[k].t) > REACH) continue; const f = findPatch(G[p], out[p], at[p].C, G[k], at[k].C, w, h); if (f && (!best || f.r - f.need > best.f.r - best.f.need)) best = { p, f }; }
+    if (log) log.push([k, best && best.p, best && +best.f.r.toFixed(2)]); if (!best || best.f.r < best.f.need || area[k] > 0.35 * sum(out[best.p])) return false;   // (one that saw a fair amount stands: it may just have turned)
+    const t = testimony(G[best.p], out[best.p], at[best.p].C, G[k], at[k].C, best.f, w, h); if (!t || t.trust < 0.1) return false; tmp.set(t.mask.map((v, i) => v * t.same[i]));
     const from = sum(tmp), near = blur(tmp, w, h, 0.02 * h), m = new Float32Array(n); if (from < few) return false;
     // what the network did see near it stays, what it saw elsewhere goes
     for (let i = 0; i < n; i++) m[i] = Math.max(tmp[i], M[k][i] * smooth(0.05, 0.3, near[i])); out[k] = m; return true;
@@ -239,6 +308,7 @@ export function buildTrack(looks, w, h) {
   const out = K.map((q, k) => {
     const P = K[k - 1], N = K[k + 1], near = x => x && Math.abs(x.t - q.t) < 1.6; if (!near(P) || !near(N)) return q.m;
     carry(P.m, w, h, P.C, q.C, ...moved(P, q, w, h), a); const g = moved(q, N, w, h); carry(N.m, w, h, N.C, q.C, -g[0], -g[1], b);
+    if (q.p.a && [a, b].some(o => { let i0 = 0, u = 0; for (let i = 0; i < o.length; i++) { i0 += Math.min(o[i], q.m[i]); u += Math.max(o[i], q.m[i]); } return i0 < 0.55 * u; })) return q.m;   // (it's turning: the others are no guide to its outline)
     if (!q.p.a) carry(P.m, w, h, P.C, q.C, ...moved(P, N, w, h).map(v => v / 2), a);
     return q.m.map((v, i) => { const x = a[i], y = b[i], md = Math.max(Math.min(v, x), Math.min(Math.max(v, x), y)); return 0.6 * md + 0.2 * v + 0.1 * (x + y); });
   });
@@ -260,8 +330,10 @@ export function maskAt(track, t, C, out = null) {
 // ───────────── which frames to look at ─────────────
 // Evenly through the kept parts, their first and last moments included, on a key frame where one is close by (those decode
 // on their own). segs: [{ start, end }], times: every frame's, keys: the key frames' (seconds). → frame numbers, in order
-export function looksFor(segs, times, keys, every = 0.5, most = 32) {
-  const total = segs.reduce((a, s) => a + s.end - s.start, 0), gap = Math.max(every, total / most), out = new Set();
+// Two a second up to 16 s, then one more for every 2 s: 54 looks for a minute, 144 for four.
+export const lookGap = total => (total <= 16 ? 0.5 : total / (32 + (total - 16) / 2));
+export function looksFor(segs, times, keys) {
+  const gap = lookGap(segs.reduce((a, s) => a + s.end - s.start, 0)), out = new Set();
   const near = t => { let a = 0, b = times.length - 1; while (a < b) { const c = (a + b) >> 1; if (times[c] < t) a = c + 1; else b = c; } return a && t - times[a - 1] < times[a] - t ? a - 1 : a; };
   for (const s of segs) {
     const n = Math.max(1, Math.round((s.end - s.start) / gap));

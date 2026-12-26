@@ -607,6 +607,7 @@ void main(){
   float A = gg * bb - gb * gb, B = rb * gb - rg * bb, C = rg * gb - rb * gg, D = rr * A + rg * B + rb * C;
   vec3 a = vec3(A * c.r + B * c.g + C * c.b, B * c.r + (rr * bb - rb * rb) * c.g + (rb * rg - rr * gb) * c.b, C * c.r + (rb * rg - rr * gb) * c.g + (rr * gg - rg * rg) * c.b) / max(D, 1e-12);
   a = clamp(a, -8.0, 8.0); o = vec4(a, m.a - dot(a, m.rgb));
+  o *= smoothstep(0.1, 0.35, m.a);   // not beyond the mask's own neighbourhood: bark the colour of the palps next to it isn't palp
 }`;
 
 // The look. Detail works on brightness only (no colour fringes), at sizes fixed relative to the picture height

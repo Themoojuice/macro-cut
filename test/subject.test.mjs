@@ -1,10 +1,10 @@
 // Where the spider is, over time (js/subject.js), on a made-up scene whose answer is known: a textured spider walking over
 // textured bark while the camera moves, with a network that sometimes misses it, sees something else, or sees too much.
-import { buildTrack, evenHelps, followTap, grid, gridSize, levelOf, looksBetween, looksFor, lookSize, maskAt, overTime, remember, ride, small } from '../js/subject.js';
+import { buildTrack, evenHelps, followTap, grid, gridSize, holdColour, levelOf, lookGap, looksBetween, looksFor, lookSize, maskAt, overTime, remember, ride, small, vote } from '../js/subject.js';
 let bad = 0; const check = (n, ok, x = '') => { console.log(`${ok ? 'PASS' : 'FAIL'} ${n}${x !== '' ? `  ${x}` : ''}`); if (!ok) bad++; };
 let seed = 7; const rnd = () => (seed = (seed * 16807) % 2147483647) / 2147483647;
 const W = 160, H = 90, noise = (n, s) => { const t = Float32Array.from({ length: n * n }, rnd); return (x, y) => { x = ((x * s) % n + n) % n; y = ((y * s) % n + n) % n; const i = x | 0, j = y | 0, u = x - i, v = y - j, g = (a, b) => t[(b % n) * n + a % n]; return (g(i, j) * (1 - u) + g(i + 1, j) * u) * (1 - v) + (g(i, j + 1) * (1 - u) + g(i + 1, j + 1) * u) * v; }; };
-const bark = noise(64, 30), hair = noise(32, 60);
+const bark = noise(64, 30), hair = noise(32, 20);
 // where the spider's middle is (world), and the camera (frame → world)
 const at = t => [-0.3 + 0.12 * t, 0.05 * Math.sin(t)], cam = t => [1, 0.01 * Math.sin(t), 0.06 * Math.sin(0.8 * t), 0.04 * Math.cos(t)];
 const R = 0.13, world = (C, x, y) => { const X = (x + 0.5 - W / 2) / H, Y = (y + 0.5) / H - 0.5; return [C[0] * X - C[1] * Y + C[2], C[1] * X + C[0] * Y + C[3]]; };
@@ -27,7 +27,7 @@ const iou = (a, b) => { let i = 0, u = 0; for (let k = 0; k < a.length; k++) { i
 
 // which frames
 { const T = Array.from({ length: 900 }, (_, i) => i / 30), keys = Array.from({ length: 30 }, (_, i) => i), a = looksFor([{ start: 0, end: 30 }], T, keys), b = looksFor([{ start: 2.03, end: 4.98 }, { start: 20, end: 20.2 }], T, keys);
-  check('a 30 s clip: about 33 looks, first and last frame included', a.length >= 28 && a.length <= 34 && a[0] === 0 && a.at(-1) === 899, a.length); check('only the kept parts, their ends included', b.every(i => (T[i] >= 2 && T[i] <= 5) || (T[i] >= 19.98 && T[i] <= 20.22)) && b.includes(61) && b.includes(149) && b.includes(600), b.length); check('nearly all of them on key frames, which cost nothing extra to decode', a.filter(i => i % 30 === 0).length > 0.9 * a.length);
+  check('a 30 s clip: 30 to 40 looks, first and last frame included', a.length >= 28 && a.length <= 41 && a[0] === 0 && a.at(-1) === 899, a.length); check('only the kept parts, their ends included', b.every(i => (T[i] >= 2 && T[i] <= 5) || (T[i] >= 19.98 && T[i] <= 20.22)) && b.includes(61) && b.includes(149) && b.includes(600), b.length); check('most of them on key frames, which cost nothing extra to decode', a.filter(i => i % 30 === 0).length > 0.7 * a.length);
   check('a clip of one frame', looksFor([{ start: 0, end: 0 }], [0], [0]).join() === '0'); }
 
 // the track between looks: spider and camera both moving
@@ -37,8 +37,8 @@ const looks = Array.from({ length: 13 }, (_, k) => scene(0.5 * k));
 
 // a network that misses it (3, 4, 8), sees bark instead (6), sees only a leg (10); brightness changing all the while
 { const S = Array.from({ length: 13 }, (_, k) => scene(0.5 * k, { gain: 1 + 0.35 * Math.sin(k) })), M = S.map(q => Float32Array.from(q.truth)); for (const k of [3, 4, 8]) M[k].fill(0); M[6].fill(0); for (let y = 5; y < 20; y++) for (let x = 120; x < 140; x++) M[6][y * W + x] = 1; M[10] = M[10].map((v, i) => (i % W < 70 ? v : 0));
-  const G = S.map((q, k) => grid(q.px, Uint8Array.from(M[k], v => 255 * v), W, H)), out = remember(G, M, S.map(q => ({ t: q.t, C: q.C }))), v = out.map((m, k) => iou(m, S[k].truth));
-  check('looks where it was missed get it back', [3, 4, 8].every(k => v[k] > 0.75), [3, 4, 8].map(k => v[k].toFixed(2)).join(' ')); check('a bit of bark picked instead is thrown out', v[6] > 0.75 && out[6][10 * W + 130] === 0, v[6].toFixed(2)); check('sure looks are left alone', [0, 1, 2, 12].every(k => out[k] === M[k])); }
+  const G = S.map((q, k) => grid(q.px, Uint8Array.from(M[k], v => 255 * v), W, H)), at2 = S.map(q => ({ t: q.t, C: q.C })), out = remember(G, await vote(G, M, at2), at2), v = out.map((m, k) => iou(m, S[k].truth));
+  check('looks where it was missed get it back', [3, 4, 8].every(k => v[k] > 0.75), [3, 4, 8].map(k => v[k].toFixed(2)).join(' ')); check('a bit of bark picked instead is thrown out', v[6] > 0.75 && out[6][10 * W + 130] < 0.35, v[6].toFixed(2)); check('the good ones stay good', [0, 1, 2, 5, 7, 9, 11, 12].every(k => v[k] > 0.75), v.map(x => x.toFixed(2)).join(' ')); check('half of it seen: made whole', v[10] > 0.8); }
 // …but a spider that has really gone stays gone, and so does one that was never there
 { const S = Array.from({ length: 12 }, (_, k) => scene(0.5 * k, { gone: k > 6 })), M = S.map(q => Float32Array.from(q.truth)), G = S.map((q, k) => grid(q.px, Uint8Array.from(M[k], v => 255 * v), W, H)), out = remember(G, M, S.map(q => ({ t: q.t, C: q.C }))); check('gone is gone: bare bark isn\'t lit', out.slice(7).every(m => sum(m) < 5), out.slice(7).map(m => Math.round(sum(m))).join(' '));
   const none = S.map(() => new Float32Array(W * H)); check('nothing found anywhere: nothing made up', remember(G, none, S.map(q => ({ t: q.t, C: q.C }))).every(m => sum(m) === 0)); check('one look only', remember([G[0]], [M[0]], [{ t: 0, C: S[0].C }]).length === 1); }
@@ -47,9 +47,17 @@ const looks = Array.from({ length: 13 }, (_, k) => scene(0.5 * k));
 { const S = Array.from({ length: 13 }, (_, k) => scene(0.5 * k, { stem: true })), G = S.map(q => grid(q.px, Uint8Array.from(q.truth, (v, i) => 255 * Math.max(v, q.st[i])), W, H)), k = 5, [wx, wy] = at(S[k].t), C = S[k].C, dx = wx - C[2], dy = wy - C[3], n2 = C[0] ** 2 + C[1] ** 2, x = ((C[0] * dx + C[1] * dy) / n2) * H + W / 2 - 0.5, y = ((C[0] * dy - C[1] * dx) / n2 + 0.5) * H - 0.5, t0 = performance.now();
   const out = followTap(G, S.map(q => q.C), { k, x, y }), ms = performance.now() - t0, v = out.map((m, j) => iou(m, S[j].truth)); check('one tap on the spider leaves the stem out, in the whole clip', Math.min(...v) > 0.6 && v.reduce((a, b) => a + b) / v.length > 0.72, `${Math.min(...v).toFixed(2)} at worst, ${Math.round(ms)} ms`); }
 
+// a tap on one the network can't see at all (perfect camouflage to it): followed by its pattern
+{ const S = Array.from({ length: 13 }, (_, k) => scene(0.5 * k)), G = S.map(q => grid(q.px, new Uint8Array(W * H), W, H)), k = 6, [wx, wy] = at(S[k].t), C = S[k].C, dx = wx - C[2], dy = wy - C[3], n2 = C[0] ** 2 + C[1] ** 2, x = ((C[0] * dx + C[1] * dy) / n2) * H + W / 2 - 0.5, y = ((C[0] * dy - C[1] * dx) / n2 + 0.5) * H - 0.5;
+  const out = remember(G, followTap(G, S.map(q => q.C), { k, x, y }), S.map(q => ({ t: q.t, C: q.C })), { sure: [k] }), on = out.map((m, j) => { let a = 0, b = 0; m.forEach((v, i) => { a += v; b += v * S[j].truth[i]; }); return a > 40 ? b / a : 0; }); check('tapped where the network sees nothing: the light stays on it all through', on.every(v => v > 0.8), on.map(v => v.toFixed(1)).join(' ')); }
+
 // where to look again
 { const q = [0, 1, 2].map(k => ({ t: k, C: [1, 0, 0, 0], m: new Float32Array(W * H) })), put = (m, cx) => { for (let y = 35; y < 55; y++) for (let x = cx; x < cx + 20; x++) m[y * W + x] = 1; }; put(q[0].m, 10); put(q[1].m, 12); put(q[2].m, 120); const T = buildTrack(q, W, H), times = Array.from({ length: 61 }, (_, i) => i / 30); check('a jump between two looks: another look half way, and only there', looksBetween({ ...T, t: [0, 1, 2] }, [0, 30, 60], times).join() === '45', looksBetween(T, [0, 30, 60], times).join()); }
 
+// the phone's white balance drifting from 6 s on: blue up by a quarter of a stop
+{ const S = Array.from({ length: 24 }, (_, k) => scene(0.5 * k, { gain: 1 + 0.2 * Math.sin(k) })), blue = k => 0.25 * Math.min(1, Math.max(0, (k - 12) / 2)), px = S.map((q, k) => q.px.map((v, i) => (i % 4 === 2 ? Math.round(255 * Math.min(1, (v / 255) * 2 ** (blue(k) / 2.2))) : v))), D = holdColour(px, S.map(q => q.truth.map(v => 255 * v)), S.map(q => ({ t: q.t, C: q.C })), W, H), step = D.bg[4] - D.bg[20];
+  check('white balance drift found on the background and put right', Math.abs(step - 0.25) < 0.06 && D.rg.every(v => Math.abs(v) < 0.02), step.toFixed(2)); check('…and nothing done to a clip without any', (d => d.rg.every(v => Math.abs(v) < 0.02) && d.bg.every(v => Math.abs(v) < 0.02))(holdColour(S.map(q => q.px), S.map(q => q.truth.map(v => 255 * v)), S.map(q => ({ t: q.t, C: q.C })), W, H))); }
+{ check('looks per clip: 0.5 s apart, further in long ones, never over 2 s', lookGap(8) === 0.5 && lookGap(60) < 1.2 && lookGap(240) < 1.8 && lookGap(3600) < 2); }
 // how bright
 { const v = Float32Array.from({ length: 1000 }, (_, i) => (i < 300 ? 60 : 200)), m = Float32Array.from({ length: 1000 }, (_, i) => (i < 300 ? 1 : 0)); check('its brightness is the spider\'s, not the picture\'s', Math.abs(levelOf(v, m) - 60) < 1.5, levelOf(v, m).toFixed(1)); check('not there: no number', Number.isNaN(levelOf(v, new Float32Array(1000)))); }
 // the ride

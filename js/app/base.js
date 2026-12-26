@@ -5,7 +5,8 @@ import { defaultLook, cloneLook, resolveLook } from '../look.js';
 import { IDENT, computeStabilisation, frameAt, glowCameras, lookAt, speedAt, segmentAt } from '../core.js';
 import { debander, darkBackground } from '../band.js';
 import { PER_STOP, PRIOR, blownSecs, exposureSwing, fitExposure, fromHdr, responseCurve, shiftTable, usualLevel } from '../expo.js';
-import { buildTrack, maskAt, overTime, ride } from '../subject.js';
+import { buildTrack, holdColour, maskAt, overTime, ride } from '../subject.js';
+import { shiftToWB } from '../match.js';
 import { SOUND_DEFAULTS } from '../sound.js';
 import { layoutSplit, updateStabChip, uploadVideo } from './clip.js';
 import { drawMotionGraph, renderSegments } from './timeline.js';
@@ -23,8 +24,8 @@ let video, view;   // set in initBase()
 // at: the moment (clip time) whose brightness the rest is matched to; null = the usual level of the parts it covers
 const EVEN_OFF = { on: false, strength: 1, at: null };
 // light on the spider: lift on it, dim on everything else (stops), top: its brightest tenth (linear light, js/light.js lampOn),
-// ride: follow light that changes on it; tr: which finding of it (state.tracks) this goes with
-const SPOT_OFF = { on: false, lift: 0, dim: 0, top: 1, ride: true, tr: 0 };
+// ride: follow light that changes on it; hue: hold the colours where the phone's white balance drifts; tr: which finding of it (state.tracks) this goes with
+const SPOT_OFF = { on: false, lift: 0, dim: 0, top: 1, ride: true, hue: true, tr: 0 };
 const state = {
   clip: null, segments: [], sel: 0, freezes: [],   // freezes: [{ t: a frame's time, secs }]
   analysis: null, analysing: null,
@@ -220,7 +221,20 @@ function spotAt(t, always = false) {
   if (spCache.T !== T || spCache.t !== t) spCache = { T, t, mask: maskAt(T, t, camAt(frameAt(state.clip.times, t))) };
   return { mask: spCache.mask, w: T.w, h: T.h, lift: S.on ? S.lift : 0, dim: S.on ? S.dim : 0, top: S.top, show };
 }
-const withSpot = (look, t) => { const spot = spotAt(t); return spot ? { ...look, spot } : look; };
+// The phone's white balance drifting, put right: { temp, tint, most } per frame (in the look's own Temperature and Tint), or null
+const hueFor = new WeakMap();
+function hueShift(F = finding()) {
+  if (!F || !state.analysis) return null; const was = hueFor.get(F); if (was && was.a === state.analysis) return was.out;
+  const at = F.i.map(i => ({ t: state.clip.times[i], C: camAt(i) })), D = holdColour(F.px, F.raw, at, F.w, F.h), w = at.map((_, k) => shiftToWB(D.rg[k], D.bg[k])), t = at.map(q => q.t), T = state.clip.times; let out = null;
+  const most = at.reduce((m, _, k) => Math.max(m, Math.hypot(D.rg[k], D.bg[k])), 0); if (most > 0.03) out = { temp: overTime(t, w.map(q => q.temp), T), tint: overTime(t, w.map(q => q.wbTint), T), most };
+  hueFor.set(F, { a: state.analysis, out }); return out;
+}
+const within = v => Math.max(-1, Math.min(1, v));
+// A resolved look for the frame at time t, with the spider's light and the steadied colour in it
+function withSpot(look, t) {
+  const spot = spotAt(t), h = state.spot.on && state.spot.hue ? hueShift() : null; if (!spot && !h) return look;
+  const L = { ...look }; if (spot) L.spot = spot; if (h) { const i = frameAt(state.clip.times, t); L.temp = within(L.temp + h.temp[i]); L.wbTint = within(L.wbTint + h.tint[i]); } return L;
+}
 // What the Even out brightness box says about the part being edited, or the kept parts: exposureSwing + blown (seconds)
 let swCache = { fit: null, key: null };
 function evenSwing() {
@@ -377,4 +391,4 @@ export function initBase() {
   });
 }
 
-export { $, PER_STOP, fitted, DEST, JOIN_SECS, darkFound, joinsFor, darkMode, debandAt, debandFn, EVEN_OFF, effEven, evenOn, evenSwing, evenUsable, glowC, onDrawn, setEffEven, shiftAt, SPOT_OFF, camAt, evenShift, exposureFit, finding, lightShift, lookOff, onCurve, responseF, spiderLevels, spotAt, trackNow, withSpot, stripesFound, stripesOn, LEVELS, LOST_ACCESS, RES, STORE, activeFreezes, activeSeg, anySlow, freezeHere, silentBits, applyPreviewRate, currentIndex, currentM, draw, editableLook, effLook, effSpeed, exportDims, fmt, hideToast, invalidate, keptMask, lookAtTime, lostAccess, markPlanDirty, outAspect, outputDims, partMode, persist, planDirty, prefsJSON, previewDims, progress, recompute, renderScope, renderer, requestDraw, setEditableLook, setRenderer, srcAspect, state, syncPartControls, targetBitrate, toast, video, view };
+export { $, PER_STOP, fitted, DEST, JOIN_SECS, darkFound, joinsFor, darkMode, debandAt, debandFn, EVEN_OFF, effEven, evenOn, evenSwing, evenUsable, glowC, onDrawn, setEffEven, shiftAt, SPOT_OFF, camAt, evenShift, exposureFit, finding, lightShift, lookOff, onCurve, responseF, spiderLevels, spotAt, hueShift, trackNow, withSpot, stripesFound, stripesOn, LEVELS, LOST_ACCESS, RES, STORE, activeFreezes, activeSeg, anySlow, freezeHere, silentBits, applyPreviewRate, currentIndex, currentM, draw, editableLook, effLook, effSpeed, exportDims, fmt, hideToast, invalidate, keptMask, lookAtTime, lostAccess, markPlanDirty, outAspect, outputDims, partMode, persist, planDirty, prefsJSON, previewDims, progress, recompute, renderScope, renderer, requestDraw, setEditableLook, setRenderer, srcAspect, state, syncPartControls, targetBitrate, toast, video, view };

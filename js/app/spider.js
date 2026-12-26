@@ -14,8 +14,8 @@ import { frameAt, invert } from '../core.js';
 import { exposureSwing } from '../expo.js';
 import { AUTO_KEYS, autoLight } from '../light.js';
 import { adjFor, baseOf } from '../look.js';
-import { evenHelps, finder, followTap, grid, gridSize, levelOf, looksBetween, looksFor, lookSize, remember, ride, small } from '../subject.js';
-import { $, EVEN_OFF, LOST_ACCESS, PER_STOP, SPOT_OFF, camAt, currentIndex, currentM, draw, evenShift, evenUsable, exposureFit, finding, hideToast, lostAccess, onCurve, onDrawn, persist, planDirty, recompute, requestDraw, responseF, spiderLevels, srcAspect, state, toast, trackNow, view } from './base.js';
+import { evenHelps, finder, followTap, grid, gridSize, levelOf, lookGap, looksBetween, looksFor, lookSize, remember, ride, small, vote } from '../subject.js';
+import { $, EVEN_OFF, LOST_ACCESS, PER_STOP, SPOT_OFF, camAt, currentIndex, currentM, draw, evenShift, evenUsable, exposureFit, finding, hideToast, hueShift, lostAccess, onCurve, onDrawn, persist, planDirty, recompute, requestDraw, responseF, spiderLevels, srcAspect, state, toast, trackNow, view } from './base.js';
 import { keepAwake, parkVideo, pause, seek } from './clip.js';
 import { analyse, onSync } from './controls.js';
 import { readFrames, runAutoLight, syncEven } from './lighttools.js';
@@ -55,11 +55,11 @@ async function readLooks(list, W, H, sig, got) {
 }
 // Look at these frames and add them to a finding (or start one): a new one, the old one stays as it is (undo).
 // note(done, of) as it goes. The threads and their memory go again at the end.
-async function look(frames, F, sig, note, more = 12) {
+async function look(frames, F, sig, note, more = Math.max(12, frames.length >> 2)) {
   const [W, H] = lookSize(srcAspect()), [w, h] = gridSize(srcAspect(), 160), at = new Map(F ? F.i.map((i, k) => [i, [F.px[k], F.net[k]]]) : []);
   const cores = navigator.hardwareConcurrency || 2, mem = navigator.deviceMemory || 4;
   const net = await finder(cores >= 6 && mem >= 6 ? 2 : 1), off = () => net.close(); sig.addEventListener('abort', off);
-  const build = () => { const i = [...at.keys()].sort((a, b) => a - b); return retrace({ w, h, i, px: i.map(k => at.get(k)[0]), net: i.map(k => at.get(k)[1]), taps: F ? F.taps : [], every: F ? F.every : 0 }); };
+  const build = rough => { const i = [...at.keys()].sort((a, b) => a - b); return retrace({ w, h, i, px: i.map(k => at.get(k)[0]), net: i.map(k => at.get(k)[1]), taps: F ? F.taps : [], every: F ? F.every : 0 }, rough); };
   let done = 0, of = 0, out = null;
   try {
     check(sig);
@@ -70,16 +70,18 @@ async function look(frames, F, sig, note, more = 12) {
         await readLooks(list, W, H, sig, (i, px) => { const q = net.find(px, W, H).then(m => { const s = small(px, m, W, H, w, h); at.set(i, [s.px, s.net]); note(++done, of, s, w, h); }); q.catch(() => {}); waits.push(q); });
         await Promise.all(waits); check(sig);
       }
-      out = build(); if (!more || (round && !list.length)) break;
+      const last = !more || (round && !list.length) || round === 2; out = await build(!last); if (last) break;
     }
     return out;
   } catch (e) { if (sig.aborted) throw stopped(); throw e; }
   finally { sig.removeEventListener('abort', off); net.close(); }
 }
 // Which part of what the network picked is the spider (after taps), and how bright it is in each look
+let rested = 0; const breathe = async () => { if (performance.now() - rested > 60) { await new Promise(r => setTimeout(r, 0)); rested = performance.now(); if (job && job.ac.signal.aborted) throw stopped(); } };
 const opened = new WeakMap();
 function gridsOf(F) { let G = opened.get(F.px); if (!G) { G = F.px.map((p, k) => grid(p, F.net[k], F.w, F.h)); opened.set(F.px, G); } return G; }
-function retrace(F) {
+// rough: before the vote, to see where more looks are needed
+async function retrace(F, rough = false) {
   const G = gridsOf(F), T = state.clip.times;
   const cams = F.i.map(camAt); let M = G.map(g => g.m);
   if (F.taps.length) {
@@ -87,7 +89,8 @@ function retrace(F) {
     const each = F.taps.map((q, j) => (used.includes(j) ? followTap(G, cams, { k: F.i.indexOf(q.i), x: q.x, y: q.y }) : null));   // (every look goes by the tap nearest to it)
     M = F.i.map((_, k) => each[used[k]][k]);
   }
-  F.raw = remember(G, M, F.i.map((i, k) => ({ t: T[i], C: cams[k] }))).map(m => Uint8Array.from(m, v => Math.round(255 * Math.min(1, v))));
+  const at = F.i.map((i, k) => ({ t: T[i], C: cams[k] })); if (!rough) { if (job && !job.quiet) $('lightNote').textContent = 'Following it through the clip…'; M = await vote(G, M, at, breathe); }
+  F.raw = remember(G, M, at, { sure: F.taps.map(q => F.i.indexOf(q.i)) }).map(m => Uint8Array.from(m, v => Math.round(255 * Math.min(1, v))));
   const track = trackNow(F); F.v = G.map((g, k) => levelOf(g.V, Float32Array.from(track.m[k], v => v / 255)));
   return F;
 }
@@ -169,7 +172,7 @@ function flash() {
 function shown(out, F, quiet) {
   lookChanged(); syncSpot(); syncEven(); persist(); if (quiet) return;
   const S = state.spot, n = seen(F), said = [];
-  if (Math.abs(S.lift) >= 0.05) said.push(`spider ${words(S.lift)} stops`); if (S.dim <= -0.05) said.push(`background ${words(S.dim)}`); if (S.ev) said.push('brightness evened out');
+  if (Math.abs(S.lift) >= 0.05) said.push(`spider ${words(S.lift)} stops`); if (S.dim <= -0.05) said.push(`background ${words(S.dim)}`); if (S.ev) said.push('brightness evened out'); const hue = hueShift(F); if (S.hue && hue && hue.most > 0.08) said.push('colours held steady');
   if (!out.spider) { toast('Couldn\'t make out a spider, so the light is set for the whole picture. If it\'s there, tap 🎯 and show me where.', 6000); return; }
   if (currentIndex() !== undefined && !F.v.some((v, k) => v === v && Math.abs(state.clip.times[F.i[k]] - state.mediaTime) < 1)) { const k = F.v.findIndex(v => v === v); if (k >= 0) seek(state.clip.times[F.i[k]]); }   // it's not in this frame: go to where it is
   flash(); toast(`🕷 Lit${n < F.v.length * 0.9 ? ' where it\'s in the picture' : ''}${said.length ? `: ${said.join(', ')}` : ': it was well lit already'}. Is more than the spider in colour? Tap 🎯, then the spider.`, 6500);
@@ -185,7 +188,7 @@ async function lightSpider(opt = {}) {
     const c = state.clip; let F = finding();
     if (!F || unseen(F) >= 1 || opt.fresh) {
       if (!opt.quiet) card('Looking for the spider…');
-      await park(); const total = state.segments.reduce((a, s) => a + s.end - s.start, 0), every = Math.max(0.5, total / 32), old = opt.fresh ? [] : F ? F.taps : [];
+      await park(); const total = state.segments.reduce((a, s) => a + s.end - s.start, 0), every = lookGap(total), old = opt.fresh ? [] : F ? F.taps : [];
       const frames = [...new Set([...looksFor(state.segments, c.times, c.samples.filter(s => s.key).map(s => s.ts / 1e6)), ...old.map(q => q.i)])].sort((a, b) => a - b);
       try { F = await look(frames, { i: [], px: [], net: [], taps: old, every }, sig, progressNote); }
       catch (e) { if (e.name === 'AbortError' || lostAccess(e)) throw e; console.error(e); failed = `finder: ${e.message || e}`; return null; }
@@ -216,7 +219,7 @@ async function tapped(e) {
     if (!F.i.includes(i)) { card('Having a closer look…'); await park(); F = await look([i], F, sig, progressNote, 0); }
     // a tap close in time to an earlier one replaces it
     const T = state.clip.times, taps = [...F.taps.filter(q => Math.abs(T[q.i] - T[i]) > 0.6), { i, x: u * F.w - 0.5, y: v * F.h - 0.5 }].sort((a, b) => a.i - b.i);
-    F = retrace({ ...F, taps }); card('Setting the light…'); bar(1);
+    F = await retrace({ ...F, taps }); card('Setting the light…'); bar(1);
     const q = await settle(F, sig); shown(q, F); return q;
   }).catch(err => { console.error(err); failed = lostAccess(err) ? LOST_ACCESS : `Couldn't use that tap: ${err.message || err}`; return null; });
   if (!out && failed) toast(failed, 5000);
@@ -233,7 +236,7 @@ function syncSpot() {
   drawStrip(F); $('spotOn').checked = on; $('spotMore').style.display = on ? '' : 'none';
   for (const [id, k] of [['spotLift', 'lift'], ['spotDim', 'dim']]) { const v = Math.round(100 * S[k] / RANGE); $(id).value = v; $('v-' + id).textContent = v > 0 ? `+${v}` : v < 0 ? `−${-v}` : '0'; }
   const T = state.clip.times, r = on ? ride(F.i.map(i => T[i]), spiderLevels(F, evenShift())) : [], most = r.reduce((a, x) => Math.max(a, Math.abs(x)), 0);
-  $('spotRideRow').style.display = most > 0.1 ? '' : 'none'; $('spotRide').checked = S.ride;
+  $('spotRideRow').style.display = most > 0.1 ? '' : 'none'; $('spotRide').checked = S.ride; $('spotHueRow').style.display = on && hueShift(F) ? '' : 'none'; $('spotHue').checked = S.hue;
   $('btnSpotTap').classList.toggle('active', picking); $('btnSpotTap').textContent = picking ? '✕ Cancel' : '🎯 Tap the spider'; $('btnSpotShow').classList.toggle('active', !picking && state.showSpot === 1 && state.showOn); $('btnSpotAgain').style.display = F.taps.length ? '' : 'none';
   const n = seen(F), gone = unseen(F);
   $('spotInfo').innerHTML = gone >= 1 ? '<b>You\'ve kept more of the clip since.</b> Tap Light the spider again to look at the rest.' : !n ? 'No spider found. If it\'s there, go to a moment where it\'s clear, tap 🎯 and then the spider.' : `Found in ${n === F.v.length ? `all ${n}` : `${n} of ${F.v.length}`} pictures. In colour = lit. ${F.taps.length ? 'Following the spider you tapped.' : 'More than the spider? Tap a picture where it\'s wrong, then tap the spider: that puts the whole clip right.'}`;
@@ -251,13 +254,14 @@ function initSpider() {
     <label class="toggle"><input type="checkbox" id="spotOn" /> Light on the spider <span class="whole">whole clip</span></label>
     <div id="spotMore"><div class="control-row"><div class="control-label">Spider <b id="v-spotLift"></b></div><input type="range" id="spotLift" min="-100" max="100" step="1" aria-label="Light on the spider" /></div>
     <div class="control-row"><div class="control-label">Background <b id="v-spotDim"></b></div><input type="range" id="spotDim" min="-100" max="100" step="1" aria-label="Light on everything else" /></div>
-    <label class="toggle" id="spotRideRow"><input type="checkbox" id="spotRide" /> Follow changing light on it</label></div>`;
+    <label class="toggle" id="spotRideRow"><input type="checkbox" id="spotRide" /> Follow changing light on it</label>
+    <label class="toggle" id="spotHueRow"><input type="checkbox" id="spotHue" /> Hold the colours (the phone's white balance drifts)</label></div>`;
   const set = change => { state.spot = { ...state.spot, ...change }; persist(); syncSpot(); requestDraw(); };
   for (const [id, k] of [['spotLift', 'lift'], ['spotDim', 'dim']]) { $(id).addEventListener('input', e => set({ [k]: e.target.value / 100 * RANGE })); $(id).addEventListener('dblclick', () => set({ [k]: 0 })); }
-  $('spotOn').onchange = e => set({ on: e.target.checked }); $('spotRide').onchange = e => set({ ride: e.target.checked });
+  $('spotOn').onchange = e => set({ on: e.target.checked }); $('spotRide').onchange = e => set({ ride: e.target.checked }); $('spotHue').onchange = e => set({ hue: e.target.checked });
   $('btnSpotTap').onclick = () => (picking ? stopPick() : startPick());
   $('btnSpotShow').onclick = () => { stopPick(); clearTimeout(flash.t); state.showOn = !(state.showSpot === 1 && state.showOn); state.showSpot = state.showOn ? 1 : 0; syncSpot(); requestDraw(); };
-  $('btnSpotAgain').onclick = async () => { const F = finding(); let bad = null; await run(async sig => { const N = retrace({ ...F, taps: [] }); card('Setting the light…'); bar(1); shown(await settle(N, sig), N); }).catch(e => { bad = e; }); if (bad) toast(`Couldn't: ${bad.message}`, 4000); };
+  $('btnSpotAgain').onclick = async () => { const F = finding(); let bad = null; await run(async sig => { const N = await retrace({ ...F, taps: [] }); card('Setting the light…'); bar(1); shown(await settle(N, sig), N); }).catch(e => { bad = e; }); if (bad) toast(`Couldn't: ${bad.message}`, 4000); };
   $('btnLightStop').onclick = stopLight;
   view.addEventListener('pointerdown', e => { if (picking && state.tab === 'tab-look') { e.stopImmediatePropagation(); tapped(e); } }, true);
   onSync(syncSpot); onDrawn(here); syncSpot();
