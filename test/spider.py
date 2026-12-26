@@ -19,7 +19,7 @@ async def main():
             c = await b.new_context(viewport={'width': 412, 'height': 915}, has_touch=True, accept_downloads=True, service_workers='block'); pg = await c.new_page(); errs = []
             if route: await pg.route(route[0], route[1])
             pg.on('pageerror', lambda e: errs.append(str(e))); pg.on('console', lambda m: errs.append(m.text) if m.type == 'error' and 'favicon' not in m.text else None)
-            await pg.goto('http://localhost:8765/app/index.html'); await pg.wait_for_timeout(500); return pg, errs
+            await pg.goto(f'http://localhost:8765/{os.environ.get("APP", "app")}/index.html'); await pg.wait_for_timeout(500); return pg, errs
         async def open_clip(pg, f=CLIP): await pg.set_input_files('#fileInput', f); await pg.wait_for_function(f'{S}.clip && {S}.previewInfo', timeout=60000); await pg.wait_for_timeout(1000)
         async def free(pg, t=900): await pg.wait_for_timeout(300); await pg.wait_for_function(FREE, timeout=t * 1000); await pg.wait_for_timeout(300)
         async def look(pg): await pg.click('.dock-item[data-tab="tab-look"]'); await pg.wait_for_timeout(250)

@@ -145,7 +145,7 @@ async function run(f, opt = {}) {
   const park = async () => { if (!resume) resume = await parkVideo(); };
   try { return await f(ac.signal, park); }
   catch (e) { if (ac.signal.aborted || e.name === 'AbortError') { if (!opt.quiet && state.key === key) toast('Stopped. Nothing was changed.', 2000); return undefined; } throw e; }
-  finally { $('lightBusy').style.display = 'none'; awake(); if (resume) await resume(); job = null; if (state.clip) { syncSpot(); syncEven(); draw(); } }
+  finally { const after = job.after; $('lightTitle').textContent = after ? 'Ready…' : ''; if (resume) await resume(); $('lightBusy').style.display = 'none'; awake(); job = null; if (state.clip) { syncSpot(); syncEven(); draw(); if (after) after(); } }
 }
 function stopLight() { if (job) { job.ac.abort(); if (state.analysing) state.analysing.abort(); } }
 
@@ -170,12 +170,15 @@ function flash() {
 }
 // Everything in place: into the edit (one undo step), shown, said
 function shown(out, F, quiet) {
-  lookChanged(); syncSpot(); syncEven(); persist(); if (quiet) return;
+  lookChanged(); syncSpot(); syncEven(); persist(); if (!quiet) job.after = () => tell(out, F);   // (once the preview is back)
+}
+function tell(out, F) {
   const S = state.spot, n = seen(F), said = [];
   if (Math.abs(S.lift) >= 0.05) said.push(`spider ${words(S.lift)} stops`); if (S.dim <= -0.05) said.push(`background ${words(S.dim)}`); if (S.ev) said.push('brightness evened out'); const hue = hueShift(F); if (S.hue && hue && hue.most > 0.08) said.push('colours held steady');
-  if (!out.spider) { toast('Couldn\'t make out a spider, so the light is set for the whole picture. If it\'s there, tap 🎯 and show me where.', 6000); return; }
+  if (state.tab === 'tab-look') requestAnimationFrame(() => $('spotBox').scrollIntoView({ block: 'start', behavior: 'smooth' }));   // what it found, and 🎯, in view
+  if (!out.spider) { toast('Couldn\'t make out a spider, so the light is set for the whole picture. If it\'s there, tap 🎯 below, then the spider.', 6000); return; }
   if (currentIndex() !== undefined && !F.v.some((v, k) => v === v && Math.abs(state.clip.times[F.i[k]] - state.mediaTime) < 1)) { const k = F.v.findIndex(v => v === v); if (k >= 0) seek(state.clip.times[F.i[k]]); }   // it's not in this frame: go to where it is
-  flash(); toast(`🕷 Lit${n < F.v.length * 0.9 ? ' where it\'s in the picture' : ''}${said.length ? `: ${said.join(', ')}` : ': it was well lit already'}. Is more than the spider in colour? Tap 🎯, then the spider.`, 6500);
+  flash(); toast(`🕷 Lit${n < F.v.length * 0.9 ? ' where it\'s in the picture' : ''}${said.length ? `: ${said.join(', ')}` : ': it was well lit already'}. Is more than the spider in colour? Tap 🎯 below, then the spider.`, 6500);
 }
 
 // The button. opt (the queue, js/app/batch.js): { quiet, say(stage, share) }. Resolves { ok, spider } or { ok: false, error }.
@@ -249,8 +252,8 @@ function here() {   // the picture nearest the playhead gets a ring
 function initSpider() {
   const row = $('autoLightRow'), b = document.createElement('button'); b.className = 'btn-primary'; b.id = 'btnSpider'; b.type = 'button'; b.textContent = '🕷 Light the spider'; b.onclick = () => lightSpider(); row.before(b);
   const box = document.createElement('div'); box.id = 'spotBox'; box.style.display = 'none'; b.after(box);
-  box.innerHTML = `<div class="spot-strip" id="spotStrip"></div><div class="hint" id="spotInfo"></div>
-    <div class="pill-group"><button class="pill-btn" id="btnSpotTap" type="button">🎯 Tap the spider</button><button class="pill-btn" id="btnSpotShow" type="button">👁 What's lit</button><button class="pill-btn" id="btnSpotAgain" type="button">↺ Forget taps</button></div>
+  box.innerHTML = `<div class="spot-strip" id="spotStrip"></div>
+    <div class="pill-group"><button class="pill-btn" id="btnSpotTap" type="button">🎯 Tap the spider</button><button class="pill-btn" id="btnSpotShow" type="button">👁 What's lit</button><button class="pill-btn" id="btnSpotAgain" type="button">↺ Forget taps</button></div><div class="hint" id="spotInfo"></div>
     <label class="toggle"><input type="checkbox" id="spotOn" /> Light on the spider <span class="whole">whole clip</span></label>
     <div id="spotMore"><div class="control-row"><div class="control-label">Spider <b id="v-spotLift"></b></div><input type="range" id="spotLift" min="-100" max="100" step="1" aria-label="Light on the spider" /></div>
     <div class="control-row"><div class="control-label">Background <b id="v-spotDim"></b></div><input type="range" id="spotDim" min="-100" max="100" step="1" aria-label="Light on everything else" /></div>

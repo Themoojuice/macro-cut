@@ -24,7 +24,7 @@ async def main():
     async with async_playwright() as p:
         b = await p.chromium.launch(args=['--use-gl=angle', '--use-angle=swiftshader', '--enable-unsafe-swiftshader']); c = await b.new_context(viewport={'width': 412, 'height': 915}, device_scale_factor=2, has_touch=True, accept_downloads=True, service_workers='block'); pg = await c.new_page(); errs, got = [], []
         pg.on('pageerror', lambda e: errs.append(str(e))); pg.on('download', lambda d: got.append(d)); pg.on('console', lambda m: errs.append(m.text) if m.type == 'error' and 'favicon' not in m.text else None)
-        await pg.goto('http://localhost:8765/app/index.html'); await pg.wait_for_timeout(500)
+        await pg.goto(f'http://localhost:8765/{os.environ.get("APP", "app")}/index.html'); await pg.wait_for_timeout(500)
         async def pick(fs): await pg.evaluate("document.getElementById('fileInput').value = ''"); await pg.set_input_files('#fileInput', fs); await pg.wait_for_function(f'{P}.items.length === {len(fs)} && !{Q}.securing && {P}.items.every(i => i.pic)', timeout=120000)
         async def set_all(fs):
             for n in range(len(fs)):

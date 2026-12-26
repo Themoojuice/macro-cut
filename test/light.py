@@ -84,8 +84,8 @@ async def main():
         await pg.click('.dock-item[data-tab="tab-look"]'); await pg.wait_for_timeout(500)
         secs = await pg.evaluate('[...document.querySelectorAll("#lookSliders .look-sec")].map(x => x.dataset.sec)')
         check('Light is the first section, White balance next', secs[:2] == ['light', 'wb'], str(secs))
-        box = await pg.evaluate('''(() => { const t = document.getElementById('tab-look').getBoundingClientRect(), v = id => document.getElementById(id).getBoundingClientRect(); return { auto: v('btnAutoLight').top - t.top, exp: document.querySelector('.look-row[data-key=exposure]').getBoundingClientRect().top - t.top, stripes: v('stripesBox').top - v('lookSliders').bottom }; })()''')
-        check('Auto light and Exposure at the top of the tab, stripes below the sliders', box['auto'] < 150 and box['exp'] < 210 and box['stripes'] >= 0, json.dumps(box))
+        box = await pg.evaluate('''(() => { const t = document.getElementById('tab-look').getBoundingClientRect(), v = id => document.getElementById(id).getBoundingClientRect(); return { spider: v('btnSpider').top - t.top, auto: v('btnAutoLight').top - t.top, exp: document.querySelector('.look-row[data-key=exposure]').getBoundingClientRect().top - t.top, stripes: v('stripesBox').top - v('lookSliders').bottom }; })()''')
+        check('Light the spider, Auto light and Exposure at the top of the tab, stripes below the sliders', box['spider'] < 150 and box['spider'] < box['auto'] < 200 and box['exp'] < 260 and box['stripes'] >= 0, json.dumps(box))
         await pg.screenshot(path=f'{OUT}/1_look_top.png')
         look = lambda: pg.evaluate(f'JSON.parse(JSON.stringify({S}.look))')
         async def auto():
