@@ -241,7 +241,7 @@ async function tapped(e) {
   const u = (M[0] * x - M[1] * y + M[2]) / A + 0.5, v = M[1] * x + M[0] * y + M[3] + 0.5; if (u < 0 || v < 0 || u > 1 || v > 1) return toast('That\'s outside the filmed picture', 1500);
   let F = finding(), failed = null; stopPick();
   const out = await run(async (sig, park) => {
-    if (!F.i.includes(i)) { card('Having a closer look…'); await park(); F = await look([i], F, sig, progressNote, 0); }
+    card('Following the spider…'); if (!F.i.includes(i)) { card('Having a closer look…'); await park(); F = await look([i], F, sig, progressNote, 0); }
     // a tap close in time to an earlier one replaces it
     const T = state.clip.times, taps = [...F.taps.filter(q => Math.abs(T[q.i] - T[i]) > 0.6), { i, x: u * F.w - 0.5, y: v * F.h - 0.5 }].sort((a, b) => a.i - b.i);
     F = await between(await retrace({ ...F, taps, stones: null }), sig, park); card('Setting the light…'); bar(1);
@@ -286,7 +286,7 @@ function initSpider() {
   $('spotOn').onchange = e => set({ on: e.target.checked }); $('spotRide').onchange = e => set({ ride: e.target.checked }); $('spotHue').onchange = e => set({ hue: e.target.checked });
   $('btnSpotTap').onclick = () => (picking ? stopPick() : startPick());
   $('btnSpotShow').onclick = () => { stopPick(); clearTimeout(flash.t); state.showOn = !(state.showSpot === 1 && state.showOn); state.showSpot = state.showOn ? 1 : 0; syncSpot(); requestDraw(); };
-  $('btnSpotAgain').onclick = async () => { const F = finding(); let bad = null; await run(async (sig, park) => { const N = await between(await retrace({ ...F, taps: [], stones: null }), sig, park); card('Setting the light…'); bar(1); shown(await settle(N, sig), N); }).catch(e => { bad = e; }); if (bad) toast(`Couldn't: ${bad.message}`, 4000); };
+  $('btnSpotAgain').onclick = async () => { const F = finding(); let bad = null; await run(async (sig, park) => { card('Following the spider…'); const N = await between(await retrace({ ...F, taps: [], stones: null }), sig, park); card('Setting the light…'); bar(1); shown(await settle(N, sig), N); }).catch(e => { bad = e; }); if (bad) toast(`Couldn't: ${bad.message}`, 4000); };
   $('btnLightStop').onclick = stopLight;
   view.addEventListener('pointerdown', e => { if (picking && state.tab === 'tab-look') { e.stopImmediatePropagation(); tapped(e); } }, true);
   onSync(syncSpot); onDrawn(here); syncSpot();
