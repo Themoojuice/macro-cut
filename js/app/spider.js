@@ -17,6 +17,7 @@ import { adjFor, baseOf } from '../look.js';
 import { evenHelps, finder, followTap, grid, gridSize, levelOf, lookGap, looksBetween, looksFor, lookSize, remember, ride, small, vote, walk } from '../subject.js';
 import { $, EVEN_OFF, LOST_ACCESS, PER_STOP, SPOT_OFF, camAt, currentIndex, currentM, draw, evenShift, evenUsable, exposureFit, finding, hideToast, hueShift, lostAccess, onCurve, onDrawn, persist, planDirty, recompute, requestDraw, responseF, spiderLevels, srcAspect, state, toast, trackNow, view } from './base.js';
 import { keepAwake, parkVideo, pause, seek } from './clip.js';
+import { holdPage } from './guard.js';
 import { analyse, onSync } from './controls.js';
 import { readFrames, runAutoLight, syncEven } from './lighttools.js';
 import { lookChanged, setAdj } from './lookpanel.js';
@@ -123,7 +124,7 @@ function unseen(F) {
 // changed if it throws.
 async function settle(F, sig) {
   const was = { spot: state.spot, even: state.even, scope: state.scope }, key = state.key, S = state.spot;
-  let tr = S.tr; if (finding() !== F) { tr = Math.max(0, ...state.tracks.keys()) + 1; state.tracks.set(tr, F); for (const k of [...state.tracks.keys()].slice(0, -12)) state.tracks.delete(k); }
+  let tr = S.tr; if (finding() !== F) { tr = Math.max(0, ...state.tracks.keys()) + 1; state.tracks.set(tr, F); for (const k of [...state.tracks.keys()].slice(0, -24)) state.tracks.delete(k); }
   try {
     state.scope = 'all'; state.spot = { ...SPOT_OFF, on: true, tr, ev: S.ev };
     // Even out brightness: ours to decide unless it was set by hand
@@ -155,11 +156,11 @@ function thumb(px, m, w, h, cv = document.createElement('canvas')) {
 // f(signal) with everything else out of reach; undefined when it was stopped
 async function run(f, opt = {}) {
   if (job) return; const ac = new AbortController(), key = state.key; job = { ac, quiet: !!opt.quiet, say: opt.say || (() => {}) }; stopPick(); pause(); state.showSpot = 0;
-  const awake = await keepAwake(); let resume = null; $('lightStrip').innerHTML = ''; bar(0);
+  const awake = await keepAwake(), stay = holdPage('Still busy with the spider: tap Stop first, or give it a moment.'); let resume = null; $('lightStrip').innerHTML = ''; bar(0);
   const park = async () => { if (!resume) resume = await parkVideo(); };
   try { return await f(ac.signal, park); }
   catch (e) { if (ac.signal.aborted || e.name === 'AbortError') { if (!opt.quiet && state.key === key) toast('Stopped. Nothing was changed.', 2000); return undefined; } throw e; }
-  finally { const after = job.after; $('lightTitle').textContent = after ? 'Ready…' : ''; if (resume) await resume(); $('lightBusy').style.display = 'none'; awake(); job = null; if (state.clip) { syncSpot(); syncEven(); draw(); if (after) after(); } }
+  finally { const after = job.after; $('lightTitle').textContent = after ? 'Ready…' : ''; if (resume) await resume(); $('lightBusy').style.display = 'none'; awake(); stay(); job = null; if (state.clip) { syncSpot(); syncEven(); draw(); if (after) after(); } }
 }
 function stopLight() { if (job) { job.ac.abort(); if (state.analysing) state.analysing.abort(); } }
 
@@ -224,19 +225,21 @@ async function lightSpider(opt = {}) {
 
 // ───────────── tapping the spider ─────────────
 function startPick(at = null) {
-  if (!finding() || job) return; pause(); clearTimeout(flash.t); picking = true; state.compare = false; state.showSpot = 1;
+  if (!finding() || job) return; if ($('btnPickWhite').classList.contains('active')) $('btnPickWhite').click(); pause(); clearTimeout(flash.t); picking = true; state.compare = false; state.showSpot = 1;
   if (at != null) seek(at); view.classList.add('picking'); syncSpot(); requestDraw(); toast('Tap the spider. What\'s lit is in colour; go to any moment where it\'s wrong first.', 0);
 }
 function stopPick(quiet = false) { if (!picking) return; picking = false; state.showSpot = 0; view.classList.remove('picking'); if (!quiet) hideToast(); syncSpot(); requestDraw(); }
+// Another tab: nothing of this on the picture there
+function hideSpot() { stopPick(); clearTimeout(flash.t); if (state.showSpot) { state.showSpot = 0; state.showOn = false; syncSpot(); requestDraw(); } }
 async function tapped(e) {
   const r = view.getBoundingClientRect(), Ao = r.width / r.height, x = ((e.clientX - r.left) / r.width - 0.5) * Ao, y = (e.clientY - r.top) / r.height - 0.5, M = currentM(), i = currentIndex(), A = srcAspect();
   const u = (M[0] * x - M[1] * y + M[2]) / A + 0.5, v = M[1] * x + M[0] * y + M[3] + 0.5; if (u < 0 || v < 0 || u > 1 || v > 1) return toast('That\'s outside the filmed picture', 1500);
   let F = finding(), failed = null; stopPick();
   const out = await run(async (sig, park) => {
-    card('Following the spider…'); if (!F.i.includes(i)) { card('Having a closer look…'); await park(); F = await look([i], F, sig, progressNote, 0); }
     // a tap close in time to an earlier one replaces it
     const T = state.clip.times, taps = [...F.taps.filter(q => Math.abs(T[q.i] - T[i]) > 0.6), { i, x: u * F.w - 0.5, y: v * F.h - 0.5 }].sort((a, b) => a.i - b.i);
-    F = await between(await retrace({ ...F, taps, stones: null }), sig, park); card('Setting the light…'); bar(1);
+    card('Following the spider…'); if (F.i.includes(i)) F = await retrace({ ...F, taps, stones: null }); else { card('Having a closer look…'); await park(); F = await look([i], { ...F, taps }, sig, progressNote, 0); }
+    F = await between(F, sig, park); card('Setting the light…'); bar(1);
     const q = await settle(F, sig); shown(q, F); return q;
   }).catch(err => { console.error(err); failed = lostAccess(err) ? LOST_ACCESS : `Couldn't use that tap: ${err.message || err}`; return null; });
   if (!out && failed) toast(failed, 5000);
@@ -284,4 +287,4 @@ function initSpider() {
   onSync(syncSpot); onDrawn(here); syncSpot();
 }
 
-export { initSpider, lightSpider, stopLight, stopPick, syncSpot };
+export { hideSpot, initSpider, lightSpider, stopLight, stopPick, syncSpot };

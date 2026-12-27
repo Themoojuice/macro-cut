@@ -58,10 +58,11 @@ async def main():
         await pg.click('#btnUndo'); await pg.wait_for_timeout(500); await pg.click('#btnUndo'); await pg.wait_for_timeout(500); await pg.click('#btnUndo'); await pg.wait_for_timeout(700)
         # preview = still = export
         await pg.evaluate(f'{S}.spot = {{ ...{S}.spot, on: true }}'); t1 = T[int(len(T) * .4)]; await seek(pg, t1 + .002); pv = await picture(pg); t1 = await pg.evaluate(f'{S}.mediaTime')
+        await into(pg, 'btnSpotShow'); await pg.click('#btnSpotShow'); await pg.wait_for_timeout(300)   # What's lit stays on from here: it's for looking, and must not get into anything saved
         await pg.click('#btnStill'); await pg.wait_for_timeout(400)
         async with pg.expect_download(timeout=60000) as dl: await pg.click('#btnThisFrame')
         await (await dl.value).save_as(f'{OUT}/still.png'); still = cv2.imread(f'{OUT}/still.png'); await pg.click('#btnShotsClose'); fit = lambda im: cv2.resize(im, (pv.shape[1], pv.shape[0]), interpolation=cv2.INTER_AREA).astype(int)
-        check('a still looks like the preview', np.abs(fit(still) - pv).mean() < 3, f'{np.abs(fit(still) - pv).mean():.2f} of 255 apart')
+        check('a still looks like the preview, What\'s lit or not', np.abs(fit(still) - pv).mean() < 3, f'{np.abs(fit(still) - pv).mean():.2f} of 255 apart')
         await pg.click('#btnExport'); await pg.wait_for_timeout(500)
         async with pg.expect_download(timeout=3600000) as dl: await pg.click('#btnExportGo')
         await (await dl.value).save_as(f'{OUT}/lit.mp4'); await pg.wait_for_timeout(500); await pg.evaluate("document.getElementById('exportSheet').classList.remove('open')")
@@ -69,7 +70,7 @@ async def main():
         for j in range(k + 2):
             ok, f = cap.read()
             if ok and j >= k - 1: best = min(best, np.abs(fit(f) - pv).mean())
-        check('the export looks like the preview', best < 3.5, f'{best:.2f} of 255 apart (as filmed: {np.abs(fit(plain) - pv).mean():.1f} at another moment)')
+        check('the export looks like the preview, What\'s lit or not', best < 3.5, f'{best:.2f} of 255 apart (as filmed: {np.abs(fit(plain) - pv).mean():.1f} at another moment)')
         # brightness doesn't pump: the finished video against the clip, frame to frame
         def g(f):
             c, o = cv2.VideoCapture(f), []

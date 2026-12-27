@@ -41,7 +41,7 @@ async function loadFile(file) {
     // it needs. Free the space of any earlier working copy (older versions copied whole clips).
     dropClipCopies().catch(() => {});
     const clip = await openClip(file, msg => toast(msg));
-    state.analysis = null; state.stab.roi = null; state.stab.on = false; state.stab.dark = null; state.deband = { on: null, strength: 1 }; state.even = { ...EVEN_OFF }; state.spot = { ...SPOT_OFF }; state.tracks = new Map(); state.savedFinding = null; state.mids = null; state.showSpot = 0; state.showOn = false; state.joins = false;
+    state.analysis = null; state.stab.roi = null; state.stab.on = false; state.stab.dark = null; state.deband = { on: null, strength: 1 }; state.even = { ...EVEN_OFF }; state.spot = { ...SPOT_OFF }; state.tracks = new Map(); state.savedFinding = null; state.mids = null; state.showSpot = 0; state.showOn = false; state.lostSpot = false; state.joins = false;
     state.segments = [{ start: 0, end: clip.duration }]; state.sel = 0; state.freezes = []; clearUndo();
     state.look = defaultLook();   // every new clip starts at Natural with all sliders at 0
     resetSoundFor(clip);
@@ -78,7 +78,7 @@ async function loadFile(file) {
     uploadVideo(); draw(); resetHistory(); renderSound(); refreshSound();
     if (state.analysis) drawHeatmap();
     hideToast();
-    if (restored) toast(`Welcome back: your edit from ${new Date(restored.savedAt).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' })} is restored. (Trim → Start this clip over to reset.)`, 5000);
+    if (restored) toast(`Welcome back: your edit from ${new Date(restored.savedAt).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' })} is restored. ${state.lostSpot ? 'The light on the spider needs finding again, though: Look → 🕷 Light the spider.' : '(Trim → Start this clip over to reset.)'}`, 5000);
     else toast(clip.hdr ? 'Loaded. HDR colour is converted automatically.' : 'Loaded', 2500);
     $('saveState').textContent = restored ? '✓ Restored from this phone. Changes keep saving automatically.' : 'Your edits save automatically on this phone. Open the same clip again to carry on.';
     return { ok: true };

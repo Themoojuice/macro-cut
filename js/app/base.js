@@ -214,9 +214,9 @@ function lightShift() {
 }
 // The light for the frame at time t, for the renderer (it travels with the look, so everything that draws a frame gets it)
 let spCache = {};
-// (always: even when the light on it is 0, to see where it is)
-function spotAt(t, always = false) {
-  const S = state.spot, show = state.showSpot || 0; if (!state.clip || !(S.on || show || always)) return null;
+// (always: even when the light on it is 0, to see where it is; show: 0…1, What's lit — only ever asked for by the preview, so it can't get into anything saved)
+function spotAt(t, always = false, show = 0) {
+  const S = state.spot; if (!state.clip || !(S.on || show || always)) return null;
   if (!show && !always && Math.abs(S.lift) < 0.01 && Math.abs(S.dim) < 0.01) return null;
   const T = trackNow(); if (!T) return null;
   if (spCache.T !== T || spCache.t !== t) spCache = { T, t, mask: maskAt(T, t, camAt(frameAt(state.clip.times, t))) };
@@ -232,8 +232,8 @@ function hueShift(F = finding()) {
 }
 const within = v => Math.max(-1, Math.min(1, v));
 // A resolved look for the frame at time t, with the spider's light and the steadied colour in it
-function withSpot(look, t) {
-  const spot = spotAt(t), h = state.spot.on && state.spot.hue ? hueShift() : null; if (!spot && !h) return look;
+function withSpot(look, t, show = 0) {
+  const spot = spotAt(t, false, show), h = state.spot.on && state.spot.hue ? hueShift() : null; if (!spot && !h) return look;
   const L = { ...look }; if (spot) L.spot = spot; if (h) { const i = frameAt(state.clip.times, t); L.temp = within(L.temp + h.temp[i]); L.wbTint = within(L.wbTint + h.tint[i]); } return L;
 }
 // What the Even out brightness box says about the part being edited, or the kept parts: exposureSwing + blown (seconds)
@@ -305,7 +305,7 @@ function resolvedLookAt(segs, base, t) {
   return lookAt(segs.map(x => x.look ? { start: x.start, end: x.end, look: resolveLook(x.look) } : x), resolveLook(base), t);
 }
 const lookOff = t => { const k = segmentAt(state.segments, t), sg = state.segments[k]; return !!((sg && sg.look) || state.look).off; };
-function lookAtTime(t) { const L = resolvedLookAt(state.segments, state.look, t); return lookOff(t) ? L : withSpot(L, t); }
+function lookAtTime(t, show = 0) { const L = resolvedLookAt(state.segments, state.look, t); return lookOff(t) ? L : withSpot(L, t, show); }
 function effLook() { if (!partMode()) return state.look; const sg = state.segments[activeSeg()]; return (sg && sg.look) || state.look; }
 function editableLook() {
   if (!partMode()) return state.look;
@@ -361,7 +361,7 @@ function draw() {
   const up = state.evenUp, i = currentIndex();
   if (up && up.i === i && Math.abs(up.shift - (state.compare ? 0 : shiftAt(i))) > 0.004) uploadVideo();
   const [, eh] = exportDims();
-  renderer.render(currentM(), lookAtTime(state.mediaTime), { raw: state.compare, pxScale: renderer.size[1] / eh, split: state.compare ? null : state.split, black: !state.compare && darkMode() && state.stab.on });
+  renderer.render(currentM(), lookAtTime(state.mediaTime, state.tab === 'tab-look' ? state.showSpot : 0), { raw: state.compare, pxScale: renderer.size[1] / eh, split: state.compare ? null : state.split, black: !state.compare && darkMode() && state.stab.on });
   if (state.split != null) layoutSplit();
   for (const fn of drawnHooks) fn();
 }

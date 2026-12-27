@@ -84,7 +84,7 @@ function applyEditState(json) {
     const t = state.mediaTime;
     if (!state.segments.some(s => t >= s.start && t <= s.end)) seek(state.segments[0].start);
   } finally { restoring = false; }
-  histCur = json;
+  histCur = editState();   // (not json: the same sliders in another order would count as a new edit, and undo would go round in circles)
   try { localStorage.setItem(STORE, prefsJSON()); } catch (e) { /* ignore */ }
   scheduleSave(); clearTimeout(histTimer);
 }
@@ -144,7 +144,8 @@ async function doSave() {
   if (!state.clip || !state.key || state.analysing) { if (state.analysing) scheduleSave(); return; }
   try {
     const key = state.key, F = finding(), tr = state.spot.tr, snap = snapshot();
-    if (F !== state.savedFinding) { await saveFinding(key, F ? { ...F, tr } : null); if (state.key === key) state.savedFinding = F; }
+    // (no room for it? The edit itself is still saved; the light then has to be found again next time)
+    if (F !== state.savedFinding) try { await saveFinding(key, F ? { ...F, tr } : null); if (state.key === key) state.savedFinding = F; } catch (e) { console.warn('the spider\'s light isn\'t saved', e); }
     await saveProject(key, snap);
     $('saveState').textContent = `✓ Saved on this phone at ${new Date().toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}. Open the same clip again to carry on.`;
   } catch (e) { $('saveState').textContent = `Couldn't save on this phone (${e.message}). Your edit still exports fine.`; }
@@ -163,7 +164,7 @@ function applyProject(p) {
   state.even = { ...EVEN_OFF, ...(p.even || {}) };
   // where the spider is only fits this very clip
   state.spot = { ...SPOT_OFF, ...(p.spot || {}) }; const F = p.found, okF = F && F.tr === state.spot.tr && F.i && F.raw && F.i.length === F.raw.length && F.i.every(i => i < state.clip.times.length);
-  if (okF) { state.tracks.set(state.spot.tr, F); state.savedFinding = F; } else state.spot = { ...SPOT_OFF };
+  if (okF) { state.tracks.set(state.spot.tr, F); state.savedFinding = F; } else { state.lostSpot = state.spot.on; state.spot = { ...SPOT_OFF }; }
   state.joins = !!p.joins;
   if (p.sound) state.sound = { ...SOUND_DEFAULTS, ...p.sound };
   if (p.inat) state.inat = { ...p.inat, key: state.key };
