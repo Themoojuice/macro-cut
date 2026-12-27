@@ -6,7 +6,7 @@
   <meta name="theme-color" content="#0b0d10" />
   <title>MacroCut</title>
   <link rel="manifest" href="manifest.json" />
-  <link rel="stylesheet" href="css/app.css?v=42" />
+  <link rel="stylesheet" href="css/app.css?v=43" />
   <script src="vendor/mp4box.all.min.js"></script>
   <script src="vendor/mp4-muxer.js"></script>
 </head>
@@ -268,6 +268,11 @@
     <button class="dock-item" data-tab="tab-sound"><span class="icon">🔊</span><span>Sound</span></button>
   </div>
 
+  <div class="light-busy" id="lightBusy" style="display:none"><div class="light-card">
+    <b id="lightTitle"></b><div class="spot-strip" id="lightStrip"></div><div class="bar"><div id="lightBar"></div></div>
+    <div class="light-foot"><div class="hint" id="lightNote"></div><button class="pill-btn" id="btnLightStop" type="button">Stop</button></div>
+  </div></div>
+
   <div class="sheet-backdrop" id="shotsSheet">
     <div class="sheet">
       <h2>Stills</h2>
@@ -381,7 +386,7 @@
       <div class="clips-who"><span id="clipsWho"></span><button class="pill-btn" id="btnClipPlay">▶ Play</button><button class="pill-btn" id="btnClipEdit">✏️ Edit</button></div>
       <button class="pill-btn" id="btnClipAsIs" style="display:none">✏️ Use the edit I already made of this clip</button>
       <div class="clips-row"><span>Steady</span><div class="pill-group" id="clipLevel"></div></div>
-      <div class="clips-row"><span>Light</span><div class="pill-group"><button class="pill-btn" id="btnClipEven">Even out</button><button class="pill-btn" id="btnClipAuto">✨ Auto light</button></div></div>
+      <div class="clips-row"><span>Light</span><div class="pill-group"><button class="pill-btn" id="btnClipSpider">🕷 Spider</button><button class="pill-btn" id="btnClipAuto">✨ Auto</button><button class="pill-btn" id="btnClipEven">Even out</button></div></div>
       <div class="clips-row look-row two-sided"><span>Exposure</span><div class="slider-wrap"><input type="range" id="clipExposure" min="-100" max="100" step="5" aria-label="Exposure" /></div><b id="v-clipExposure"></b></div>
       <div class="clips-row look-row two-sided"><span>Sharpen</span><div class="slider-wrap"><input type="range" id="clipSharpen" min="-100" max="100" step="5" aria-label="Sharpen" /></div><b id="v-clipSharpen"></b></div>
       <div class="clips-row"><span>Look</span><div class="clips-looks" id="clipLooks"></div></div>
@@ -423,6 +428,6 @@
   <div id="restScreen" style="display:none"><div id="restText"></div></div>
 
   <video id="video" playsinline muted preload="auto" style="position:fixed;left:-9999px;top:-9999px;width:2px;height:2px;opacity:0;pointer-events:none"></video>
-  <script type="module" src="js/app.js?v=42"></script>
+  <script type="module" src="js/app.js?v=43"></script>
 </body>
 </html>

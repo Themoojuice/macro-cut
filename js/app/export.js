@@ -7,7 +7,7 @@ import { BUCKET_WORDS } from '../stopwatch.js';
 import { saveLastExport, loadLastExport, copyRange } from '../store.js';
 import { holdPage } from './guard.js';
 import { wasHidden, resetHidden, bytesNeeded } from '../media.js';
-import { $, DEST, LEVELS, RES, activeFreezes, darkMode, debandFn, evenOn, exportDims, fitted, joinsFor, silentBits, outputDims, persist, planDirty, recompute, state, stripesOn, targetBitrate, toast } from './base.js';
+import { $, DEST, LEVELS, RES, activeFreezes, darkMode, debandFn, evenOn, exportDims, fitted, joinsFor, lookOff, withSpot, silentBits, outputDims, persist, planDirty, recompute, state, stripesOn, targetBitrate, toast } from './base.js';
 import { keepAwake, parkVideo, pause } from './clip.js';
 import { pills, speedLabel } from './controls.js';
 import { cleanedForExport } from './sound.js';
@@ -308,7 +308,7 @@ export function initExport() {
       const placed = fitted(state.plan.M);
       const plan = {
         segments: expSegs, speed: state.speed, fps, outW: w, outH: h, maxBitrate: dest.maxBitrate,
-        M: placed.M, bars: placed.bars, look: t => lookAt(expSegs, baseLook, t), audio: state.exp.audio, sound, interp: state.smoothSlow, denoise: !!state.exp.clean,
+        M: placed.M, bars: placed.bars, look: t => { const L = lookAt(expSegs, baseLook, t); return lookOff(t) ? L : withSpot(L, t); }, audio: state.exp.audio, sound, interp: state.smoothSlow, denoise: !!state.exp.clean,
         focus, C: focus && state.analysis ? state.analysis.C : null,
         deband: debandFn(), black: !!(state.analysis && state.stab.on && darkMode()), joins: joinsFor(fps, w, h),
         bitrateMode: test.size === 'variable' ? 'variable' : (dest.bitrateMode || 'constant'),

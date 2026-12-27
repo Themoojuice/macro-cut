@@ -1,15 +1,15 @@
 // The settings one clip gets in a queue (js/app/clips.js picks them, js/app/batch.js carries them out). Pure: no DOM.
 import { cloneLook, defaultLook, normLook, PRESETS } from './look.js';
 
-// level: steadiness ('off' or a LEVELS key); even: Even out brightness; auto: Auto light, with the look's Exposure slider
-// added on top; look: an ordinary look (its Sharpen and Exposure sliders are the two on the settings bar);
+// level: steadiness ('off' or a LEVELS key); even: Even out brightness; auto: Auto light, or spider: Light the spider (one or
+// the other), with the look's Exposure slider added on top; look: an ordinary look (its Sharpen and Exposure sliders are the two on the settings bar);
 // asIs: leave the clip exactly as it was edited by hand
-export const defaultCfg = () => ({ level: 'medium', even: false, auto: false, look: defaultLook(), asIs: false });
+export const defaultCfg = () => ({ level: 'medium', even: false, auto: false, spider: false, look: defaultLook(), asIs: false });
 export const cloneCfg = c => ({ ...c, look: cloneLook(c.look) });
 const STEADY = { off: 'Not steadied', mild: 'Mild', medium: 'Medium', max: 'Max' };
 export function normCfg(c) {
   const d = defaultCfg(); if (!c || typeof c !== 'object') return d;
-  return { level: STEADY[c.level] ? c.level : d.level, even: !!c.even, auto: !!c.auto, look: normLook(c.look), asIs: !!c.asIs };
+  return { level: STEADY[c.level] ? c.level : d.level, even: !!c.even, auto: !!c.auto && !c.spider, spider: !!c.spider, look: normLook(c.look), asIs: !!c.asIs };
 }
 // Slider position, −100…100, as the Look tab shows it
 export const sliderOf = (cfg, key) => (cfg.look.off ? 0 : Math.round((cfg.look.adj[key] || 0) * 100));
@@ -33,7 +33,7 @@ export function cfgWords(cfg, short = false) {
   if (cfg.asIs) return [short ? '✏️ My edit' : 'Your own edit, as it is'];
   const out = [short && cfg.level === 'off' ? 'Not steady' : cfg.level === 'off' || short ? STEADY[cfg.level] : `${STEADY[cfg.level]} steady`], s = sliderOf(cfg, 'cas'), e = sliderOf(cfg, 'exposure');
   if (cfg.even) out.push(short ? 'Even' : 'Brightness evened out');
-  if (cfg.auto) out.push(short ? 'Auto' : 'Auto light');
+  if (cfg.spider) out.push(short ? '🕷 Lit' : 'Light on the spider'); else if (cfg.auto) out.push(short ? 'Auto' : 'Auto light');
   if (e) out.push(`${short ? '☀' : 'Exposure '}${signed(e)}`);
   if (s) out.push(`${short ? 'Sharp ' : 'Sharpen '}${signed(s)}`);
   if (cfg.look.off) out.push('As filmed'); else if (cfg.look.preset !== 'natural') out.push(NAMES[cfg.look.preset] || 'No preset');

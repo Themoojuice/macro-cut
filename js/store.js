@@ -22,7 +22,18 @@ async function tx(mode, fn) {
 export const clipKey = file => `${file.name}|${file.size}|${file.lastModified || 0}`;
 export const loadProject = key => tx('readonly', s => s.get(key));
 export const saveProject = (key, p) => tx('readwrite', s => s.put(p, key));
-export const deleteProject = key => tx('readwrite', s => s.delete(key));
+export const deleteProject = key => tx('readwrite', s => { s.delete('found:' + key); return s.delete(key); });
+// Where the spider is in a clip (Light the spider): a few MB, so it's kept next to the edit, written only when it changes, and
+// only the newest ones stay (a queue of clips every week would fill the phone). FOUND: which, oldest first.
+const FOUND = '__found__', FOUND_MOST = 60;
+export const saveFinding = (key, f) => tx('readwrite', s => {
+  const id = 'found:' + key, q = s.get(FOUND);
+  q.onsuccess = () => {
+    const list = (q.result || []).filter(k => k !== id); if (f) { list.push(id); s.put(f, id); } else s.delete(id);
+    while (list.length > FOUND_MOST) s.delete(list.shift()); s.put(list, FOUND);
+  };
+});
+export const loadFinding = key => tx('readonly', s => s.get('found:' + key));
 
 // Stack scores (the stacking game): one record per stacked still, keyed 'stack:<time>' in the same store as the edits.
 const STACK_RANGE = () => IDBKeyRange.bound('stack:', 'stack:\uffff');

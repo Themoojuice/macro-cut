@@ -182,14 +182,14 @@ let R = null;
 function drawLook(it) {
   const old = it.tile.querySelector('canvas');
   if (!it.cfg || !it.pic || it.cfg.asIs) { if (old) old.remove(); it.drawn = null; return; }
-  const c = it.cfg, key = JSON.stringify([c.look, c.auto]); if (it.drawn === key && old) return;
+  const c = it.cfg, key = JSON.stringify([c.look, c.auto || c.spider]); if (it.drawn === key && old) return;
   try {
     const W = it.pic.naturalWidth & ~1, H = it.pic.naturalHeight & ~1;
     if (!R || R.gl.isContextLost()) R = new Renderer(typeof OffscreenCanvas !== 'undefined' ? new OffscreenCanvas(W, H) : document.createElement('canvas'));
     const M = new Float32Array([1, 0, 0, 0]), info = { texW: W, texH: H, dispW: W, dispH: H, rot: 0, hdr: 0 };
     R.setSize(W, H); R.upload(it.pic, info, false);
     let L = cloneLook(c.look);
-    if (c.auto) {
+    if (c.auto || c.spider) {   // (roughly: the spider itself is only found when the clip is made)
       const base = JSON.stringify([L.preset, L.off]);
       if (!it.auto || it.auto.base !== base) {
         R.render(M, null, { raw: true }); const rgb = new Uint8Array(W * H * 4), gl = R.gl;
@@ -234,7 +234,7 @@ function syncBar() {
   $('clipsWho').textContent = it.name; $('btnClipPlay').textContent = P.playing === it ? '⏸ Stop' : '▶ Play';
   $('btnClipAsIs').style.display = it.edited ? '' : 'none'; $('btnClipAsIs').classList.toggle('active', c.asIs);
   $('clipLevel').replaceChildren(...[['off', 'Off'], ...Object.entries(LEVELS).map(([k, v]) => [k, v.label])].map(([k, l]) => pill(l, !c.asIs && c.level === k, () => changed(x => { x.level = k; }))));
-  $('btnClipEven').classList.toggle('active', !c.asIs && c.even); $('btnClipAuto').classList.toggle('active', !c.asIs && c.auto);
+  $('btnClipEven').classList.toggle('active', !c.asIs && c.even); $('btnClipAuto').classList.toggle('active', !c.asIs && c.auto); $('btnClipSpider').classList.toggle('active', !c.asIs && c.spider);
   for (const [id, key] of [['clipExposure', 'exposure'], ['clipSharpen', 'cas']]) {
     const el = $(id), v = sliderOf(c, key), one = oneSided(key, baseOf(c.look.off ? null : c.look)), lo = one ? 0 : -100;
     el.min = lo; el.value = Math.max(lo, v); el.closest('.look-row').classList.toggle('two-sided', !one);
@@ -274,7 +274,8 @@ export function initClips() {
   $('btnClipsChoose').onclick = chooseFolder; $('btnClipsPick').onclick = pickClips; $('btnClipsAgain').onclick = openAgain;
   $('btnClipsCols').onclick = () => { P.cols = P.cols % 3 + 1; put(COLS, P.cols); $('clipsGrid').style.setProperty('--cols', P.cols); if (P.active) P.active.tile.scrollIntoView({ block: 'nearest' }); };
   $('btnClipEven').onclick = () => changed(c => { c.even = !c.even; });
-  $('btnClipAuto').onclick = () => changed(c => { c.auto = !c.auto; });
+  $('btnClipAuto').onclick = () => changed(c => { c.auto = !c.auto; if (c.auto) c.spider = false; });
+  $('btnClipSpider').onclick = () => changed(c => { c.spider = !c.spider; if (c.spider) c.auto = false; });
   $('btnClipAsIs').onclick = () => { const it = P.active; it.cfg.asIs = !it.cfg.asIs; drawTile(it); syncBar(); remember(); };
   for (const [id, key] of [['clipExposure', 'exposure'], ['clipSharpen', 'cas']]) {
     $(id).addEventListener('input', e => changed(c => setSlider(c, key, +e.target.value)));

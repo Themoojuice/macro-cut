@@ -65,6 +65,13 @@ async def main():
         await pg.wait_for_function(f'{S}.clip', timeout=60000); await pg.wait_for_timeout(800)
         check('reopened clip restores the undone-to edit', await snap() == want)
         check('history fresh after reopen', await pg.is_disabled('#btnUndo'))
+        # sliders moved in another order than the panel lists them: every step can still be undone (it used to stick after one)
+        await pg.click('.dock-item[data-tab="tab-look"]'); m0 = await pg.evaluate(f'JSON.stringify({S}.look.adj)')
+        for k, v in (('saturation', .4), ('contrast', .33), ('exposure', .27)):
+            await pg.evaluate(f"(async () => {{ const L = await import('./js/app/lookpanel.js'); L.setAdj({S}.look, '{k}', {v}); L.lookChanged(); }})()"); await pg.wait_for_timeout(700)
+        n = 0
+        while not await pg.is_disabled('#btnUndo') and n < 9: await pg.click('#btnUndo'); await pg.wait_for_timeout(250); n += 1
+        check('sliders moved out of order: undone one by one', n == 3 and await pg.evaluate(f'JSON.stringify({S}.look.adj)') == m0)
         check('no page errors', not errs); print('  errors:', errs)
         await pg.screenshot(path=os.environ.get('SHOT', '/dev/null') if os.environ.get('SHOT') else 'undo_shot.png')
         await b.close()
