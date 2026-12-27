@@ -2,15 +2,16 @@
 // Part of the app split out of js/app.js; js/app.js runs every part's init() in order.
 import { cloneLook } from '../look.js';
 import { segmentAt } from '../core.js';
-import { $, activeFreezes, fmt, freezeHere, invalidate, renderScope, state, syncPartControls, toast } from './base.js';
+import { $, activeFreezes, activeReplays, fmt, freezeHere, invalidate, renderScope, replayHere, state, syncPartControls, toast } from './base.js';
 import { renderFreeze } from './freeze.js';
+import { renderReplay, speedName } from './replay.js';
 import { pause, seek } from './clip.js';
 import { clearUndo } from './stills.js';
 import { scheduleSave } from './history.js';
 
 // ───────────── timeline ─────────────
 let segEl, track, playhead;   // set in initTimeline()
-let lastActiveKey = '', lastFreezeKey = null;
+let lastActiveKey = '', lastFreezeKey = null, lastReplayKey = null;
 // ── Zoom: pinch the timeline (ctrl + wheel on a computer) to spread a few seconds of a long clip across it; two
 // fingers also slide it along. Everything on the timeline maps time ↔ position through the visible window.
 const ZOOM_MIN_S = 1;
@@ -56,6 +57,8 @@ function updatePlayhead(windowMoved = false) {
   if (k >= 0 && key !== lastActiveKey && !trimDrag) { lastActiveKey = key; state.sel = k; renderSegments(); syncPartControls(); }
   const fz = freezeHere(), fkey = fz ? fz.t : -1;   // the playhead moved onto or off a freeze: the Speed tab shows it
   if (fkey !== lastFreezeKey) { lastFreezeKey = fkey; renderFreeze(); }
+  const rp = replayHere(), rkey = rp ? rp.t : -1;
+  if (rkey !== lastReplayKey) { lastReplayKey = rkey; renderReplay(); }
   $('curTime').textContent = fmt(state.mediaTime);
 }
 function renderSegments() {
@@ -78,7 +81,7 @@ function renderSegments() {
     segEl.appendChild(el);
   });
   layoutSegments(); renderZoomInfo();
-  renderScope(); renderFreeze();
+  renderScope(); renderFreeze(); renderReplay();
 }
 // Position the segment boxes without rebuilding them (rebuilding mid-drag used to drop the finger's handle).
 function layoutSegments() {
@@ -89,7 +92,7 @@ function layoutSegments() {
     el.style.width = `${Math.max((frac(seg.end) - frac(seg.start)) * 100, 0.6)}%`;
     el.classList.toggle('selected', idx === state.sel);
   });
-  layoutFreezeMarks();
+  layoutFreezeMarks(); layoutReplayMarks();
 }
 // Freeze frames: a ❄ mark on the timeline at each one that does something (inside a kept part).
 function layoutFreezeMarks() {
@@ -101,6 +104,19 @@ function layoutFreezeMarks() {
     const el = box.children[i], x = frac(f.t);
     el.style.left = `${x * 100}%`; el.style.display = x >= 0 && x <= 1 ? '' : 'none';
     el.title = `Freeze: holds ${+f.secs.toFixed(1)} s`;
+  });
+}
+
+// Slow-motion replays: a ↺ mark at each moment that's replayed.
+function layoutReplayMarks() {
+  const box = $('replayMarks'); if (!box) return;
+  const all = state.clip ? activeReplays() : [];
+  while (box.children.length > all.length) box.lastChild.remove();
+  while (box.children.length < all.length) { const m = document.createElement('div'); m.className = 'replay-mark'; box.appendChild(m); }
+  all.forEach((r, i) => {
+    const el = box.children[i], x = frac(r.t);
+    el.style.left = `${x * 100}%`; el.style.display = x >= 0 && x <= 1 ? '' : 'none';
+    el.title = `Replay: again at ${speedName(r.speed)}`;
   });
 }
 

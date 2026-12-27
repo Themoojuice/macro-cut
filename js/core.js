@@ -977,15 +977,117 @@ export function withFreezes(segments, freezes, times, base = 1) {
   }
   return out;
 }
+// ───────────────────────── slow-motion replays ─────────────────────────
+// A replay ({ t: the moment's frame time, before: seconds, speed, deep }) shows a moment again in slow motion after it
+// has gone by at the clip's own speed: a beat to take in what happened, then from `before` seconds ahead of it to a
+// little after, then the clip carries on where it left off. deep: slows to a third of `speed` right around the moment
+// itself (a jump is over in one or two frames, so an even ¼× still loses it). Like freezes, replays are kept apart from
+// the parts and only become parts here, marked replay: 1, 2, … (js/engine.js draws those as a pass of their own and
+// dissolves into and out of them). Silent there. Replays of moments that are cut away do nothing.
+export const REPLAY = { beat: 0.85, hold: 0.3, after: 0.22, ramp: 0.07, ease: 0.1, easeOut: 0.06, deep: 3 };   // seconds of the clip (beat and hold: of the video)
+// How fast a replay plays at clip time t
+export function replaySpeedAt(r, t) {
+  if (r.deep === false) return r.speed;
+  const d = Math.min(1, Math.max(0, (Math.abs(t - r.t) - REPLAY.ramp) / (t < r.t ? REPLAY.ease : REPLAY.easeOut))), s = d * d * (3 - 2 * d);
+  return r.speed * (1 / REPLAY.deep + (1 - 1 / REPLAY.deep) * s);
+}
+// Where each replay comes in and what it shows. segments: after withFreezes. Returns, in order, { r, start, end (what it
+// shows), at (it comes in when the clip gets here), i (after this part, or inside it), hold (seconds to hold the last
+// frame first, when the parts end before the beat is up), next (where the clip carries on; null: that was the end) }.
+export function placeReplays(segments, replays, times, base = 1) {
+  const out = [], S = segments, N = times ? times.length : 0;
+  if (N < 3) return out;
+  const speedOf = s => (s.speed != null ? s.speed : base), joined = (a, b) => Math.abs(b.start - a.end) < 1e-3;
+  for (const r of (replays || []).slice().sort((a, b) => a.t - b.t)) {
+    const i0 = S.findIndex(s => r.t >= s.start - 1e-4 && r.t < s.end - 1e-4);
+    if (i0 < 0) continue;
+    // only what's kept, without a cut in between
+    let a = i0; while (a > 0 && joined(S[a - 1], S[a])) a--;
+    let b = i0; while (b < S.length - 1 && joined(S[b], S[b + 1])) b++;
+    const k = frameAt(times, r.t), start = Math.max(S[a].start, times[frameAt(times, r.t - r.before)]);
+    let end = Math.min(S[b].end, times[Math.min(N - 1, frameAt(times, r.t + REPLAY.after))]);
+    if (end <= times[k]) end = S[b].end;
+    // the beat, in seconds of video: freezes count, slowed parts take less of the clip
+    let i = i0, pos = r.t, left = REPLAY.beat, at = null;
+    for (;; i++) {
+      const s = S[i], rest = (s.end - pos) / speedOf(s);
+      if (rest >= left) {
+        const q = s.freeze ? s.end : times[frameAt(times, pos + left * speedOf(s))];
+        at = q <= Math.max(pos, s.start) + 1e-4 || s.end - q < 0.1 * speedOf(s) ? s.end : q; left = 0; break;
+      }
+      left -= rest;
+      if (i === b) { at = s.end; break; }
+      pos = S[i + 1].start;
+    }
+    const s = S[i], more = at < s.end - 1e-4 ? at : i < S.length - 1 ? S[i + 1].start : null;
+    out.push({ r, start, end, at, i, hold: left > 0 && !(s.freeze >= REPLAY.hold) ? Math.max(left, REPLAY.hold) : 0, next: more });
+  }
+  return out;
+}
+// Parts (after withFreezes) → the same with every replay put in as parts of its own
+export function withReplays(segments, replays, times, base = 1) {
+  const P = placeReplays(segments, replays, times, base);
+  if (!P.length) return segments;
+  const out = [], N = times.length;
+  segments.forEach((sg, i) => {
+    let cur = { ...sg };
+    const here = P.filter(p => p.i === i).sort((a, b) => a.at - b.at || a.r.t - b.r.t);
+    here.forEach((p, n) => {
+      if (cur && p.at >= cur.end - 1e-4) {
+        const sp = cur.speed != null ? cur.speed : base;
+        let k = frameAt(times, cur.end); while (k > 0 && times[k] >= cur.end - 1e-4) k--;   // the last frame shown
+        const a = Math.max(cur.start, times[k]);
+        if (p.hold && !cur.freeze && cur.end - a > 1e-6) {
+          if (a - cur.start > 1e-6) out.push({ ...cur, end: a });
+          out.push({ ...cur, start: a, speed: (cur.end - a) / ((cur.end - a) / sp + p.hold), freeze: p.hold, wait: true });
+        } else out.push(cur);
+        cur = null;
+      } else if (cur && p.at > cur.start + 1e-4) { out.push({ ...cur, end: p.at }); cur = { ...cur, start: p.at }; }
+      out.push(...replayParts(p, times, N, P.indexOf(p) + 1));
+    });
+    if (cur) out.push(cur);
+  });
+  return out;
+}
+// Replays (and the held frame before one) that last a whole number of the video's frames, so the clip's own frames after
+// one fall on the video's frames exactly as they would have without it: none doubled, none dropped.
+export function fitReplays(segments, base, fps) {
+  const len = s => (s.end - s.start) / (s.speed != null ? s.speed : base), out = segments.map(s => ({ ...s }));
+  for (let i = 0; i < out.length;) {
+    const s = out[i];
+    if (s.wait) {   // its own moment (at the part's speed), then the wait
+      const own = len(s) - s.freeze; s.freeze = Math.max(1, Math.round(s.freeze * fps)) / fps; s.speed = (s.end - s.start) / (own + s.freeze);
+    }
+    if (!s.replay) { i++; continue; }
+    let j = i, all = 0, free = 0;
+    for (; j < out.length && out[j].replay === s.replay; j++) { const L = len(out[j]); all += L; if (!out[j].conform) free += L; }
+    const by = Math.max(1, Math.round(all * fps)) / fps - all;
+    if (free > 0) for (let k = i; k < j; k++) if (!out[k].conform) out[k].speed *= free / (free + by);
+    i = j;
+  }
+  return out;
+}
+// One replay as parts: even slow motion, then one part a frame while its speed changes around the moment
+function replayParts(p, times, N, id) {
+  const { r, start, end } = p, at = k => (k < N ? times[k] : Infinity), out = [];
+  const add = (a, b, speed) => { if (b - a > 1e-6) out.push({ start: a, end: b, speed, replay: id }); };
+  if (r.deep === false) { add(start, end, r.speed); return out; }
+  let k = frameAt(times, Math.max(start, r.t - REPLAY.ramp - REPLAY.ease)); if (at(k) < start) k++;
+  add(start, Math.min(end, at(k)), r.speed);
+  let t = Math.max(start, at(k));
+  for (; t < Math.min(end, r.t + REPLAY.ramp + REPLAY.easeOut) - 1e-6; k++) { const b = Math.min(end, at(k + 1)); add(t, b, replaySpeedAt(r, (t + b) / 2)); t = b; }
+  add(t, end, r.speed);
+  return out;
+}
 // Joins between parts that are cuts (the next part starts somewhere else in the clip): where soft joins dissolve.
 export function joinCount(segments, times) {
   const dt = times && times.length > 1 ? (times[times.length - 1] - times[0]) / (times.length - 1) : 1 / 30;
   let n = 0; for (let i = 1; i < segments.length; i++) if (segments[i].start - segments[i - 1].end >= 1.5 * dt) n++;
   return n;
 }
-// Output length of a list of parts (whole-clip speed `base` where a part has none), freezes included.
-export function outDuration(segments, base, freezes, times) {
-  return withFreezes(segments, freezes, times, base).reduce((s, x) => s + (x.end - x.start) / (x.speed != null ? x.speed : base), 0);
+// Output length of a list of parts (whole-clip speed `base` where a part has none), freezes and replays included.
+export function outDuration(segments, base, freezes, times, replays = null) {
+  return withReplays(withFreezes(segments, freezes, times, base), replays, times, base).reduce((s, x) => s + (x.end - x.start) / (x.speed != null ? x.speed : base), 0);
 }
 export function speedAt(segments, base, t) {
   const k = segmentAt(segments, t);

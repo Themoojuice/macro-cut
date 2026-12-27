@@ -6,7 +6,7 @@ import { EV_N } from '../expo.js';
 import { saveProject, saveFinding, deleteProject, savedLooks, setSavedLooks } from '../store.js';
 import { SOUND_DEFAULTS } from '../sound.js';
 import { $, EVEN_OFF, SPOT_OFF, finding, STORE, applyPreviewRate, effLook, invalidate, partMode, prefsJSON, setEditableLook, state, syncPartControls, toast } from './base.js';
-import { pause, seek, updateStabChip, uploadVideo } from './clip.js';
+import { dropReplay, pause, seek, updateStabChip, uploadVideo } from './clip.js';
 import { renderSegments } from './timeline.js';
 import { lookChanged, setStabOn, syncControls, syncLookUI } from './controls.js';
 import { refreshSound, renderSound } from './sound.js';
@@ -19,11 +19,13 @@ import { syncBestBits } from './bestbits.js';
 // down, ~0.45 s quiet), so one slider drag or pinch = one undo step. The shake measurement itself is never undone.
 const HIST_MAX = 100;
 let histCur = null, undoStack = [], redoStack = [], histTimer = null, restoring = false, fingersDown = 0;
+const replayList = list => (list || []).map(r => ({ t: r.t, before: r.before, speed: r.speed, deep: r.deep !== false }));
 function editState() {
   const st = state.stab;
   return JSON.stringify({
     segments: state.segments.map(x => ({ start: x.start, end: x.end, speed: x.speed, look: x.look, even: x.even })),
     freezes: state.freezes.map(f => ({ t: f.t, secs: f.secs })),
+    replays: replayList(state.replays),
     frame: state.frame, look: state.look, speed: state.speed, smoothSlow: state.smoothSlow,
     stab: { on: st.on, level: st.level, maxCrop: st.maxCrop, rotation: st.rotation, zoom: st.zoom, dark: st.dark },
     deband: state.deband,
@@ -55,6 +57,7 @@ function describeChange(a, b) {
     what.push(cuts ? 'trim' : differ('look') ? 'look' : differ('even') ? 'even brightness' : 'speed');
   }
   if (!eq('freezes')) what.push('freeze frame');
+  if (!eq('replays')) what.push('replay');
   if (!eq('frame')) what.push('framing'); if (!eq('look')) what.push('look'); if (!eq('stab')) what.push('stabilise');
   if (!eq('speed') || !eq('smoothSlow')) what.push('speed');
   if (!eq('deband')) what.push('flicker stripes');
@@ -71,6 +74,7 @@ function applyEditState(json) {
     state.segments = p.segments.map(x => { const o = { start: x.start, end: x.end }; if (x.speed != null) o.speed = x.speed; if (x.look) o.look = normLook(x.look); if (x.even) o.even = { ...EVEN_OFF, ...x.even }; return o; });
     state.sel = Math.min(state.sel, state.segments.length - 1);
     state.freezes = (p.freezes || []).map(f => ({ t: f.t, secs: f.secs }));
+    state.replays = replayList(p.replays);
     state.frame = { ...p.frame }; state.look = normLook(p.look); state.speed = p.speed; state.smoothSlow = p.smoothSlow;
     Object.assign(state.stab, { dark: null }, p.stab);
     state.deband = { on: null, strength: 1, ...(p.deband || {}) };
@@ -128,6 +132,7 @@ function snapshot() {
     v: 1, savedAt: Date.now(), name: state.clip.name,
     segments: state.segments.map(x => ({ start: x.start, end: x.end, speed: x.speed, look: x.look ? cloneLook(x.look) : undefined, even: x.even ? { ...x.even } : undefined })),
     freezes: state.freezes.length ? state.freezes.map(f => ({ t: f.t, secs: f.secs })) : undefined,
+    replays: state.replays.length ? replayList(state.replays) : undefined,
     frame: { ...state.frame }, look: cloneLook(state.look), speed: state.speed,
     stab: { on: st.on, level: st.level, maxCrop: st.maxCrop, rotation: st.rotation, zoom: st.zoom, roi: st.roi, roiMode: st.roiMode, dark: st.dark },
     deband: { ...state.deband },
@@ -156,6 +161,7 @@ function applyProject(p) {
   if (segs.length) state.segments = segs;
   for (const x of state.segments) { if (x.speed == null) delete x.speed; if (!x.look) delete x.look; else x.look = normLook(x.look); if (!x.even) delete x.even; else x.even = { ...EVEN_OFF, ...x.even }; }
   state.freezes = (p.freezes || []).filter(f => f && f.t >= 0 && f.t < D && f.secs > 0).map(f => ({ t: f.t, secs: Math.min(6, f.secs) }));
+  state.replays = replayList((p.replays || []).filter(r => r && r.t >= 0 && r.t < D && r.speed > 0 && r.before > 0));
   if (p.frame) state.frame = { ...state.frame, ...p.frame };
   if (p.look) state.look = normLook(p.look);
   if (typeof p.speed === 'number') state.speed = p.speed;
@@ -218,7 +224,7 @@ export function initHistory() {
     if (!state.clip) return;
     pause();
     try { await deleteProject(state.key); } catch (e) { /* nothing saved */ }
-    state.segments = [{ start: 0, end: state.clip.duration }]; state.sel = 0; state.freezes = []; clearUndo();
+    state.segments = [{ start: 0, end: state.clip.duration }]; state.sel = 0; state.freezes = []; state.replays = []; dropReplay(); clearUndo();
     state.frame = { aspect: 'native', rot: 0, quarter: 0, zoom: 1, panX: 0, panY: 0 };
     state.look = defaultLook(); state.speed = 1; state.stab.on = false; state.stab.roi = null; state.stab.roiMode = 'all'; state.stab.dark = null;
     state.deband = { on: null, strength: 1 }; state.even = { ...EVEN_OFF }; state.spot = { ...SPOT_OFF }; state.joins = false; syncBestBits();

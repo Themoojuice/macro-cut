@@ -5,7 +5,7 @@ import { Renderer } from '../gpu.js';
 import { defaultLook } from '../look.js';
 import { frameInfo } from '../engine.js';
 import { clipKey, loadFinding, loadProject, dropClipCopies } from '../store.js';
-import { $, EVEN_OFF, SPOT_OFF, LEVELS, LOST_ACCESS, activeFreezes, applyPreviewRate, currentIndex, darkMode, debandAt, draw, fmt, hideToast, lostAccess, markPlanDirty, previewDims, recompute, renderer, requestDraw, setRenderer, shiftAt, state, toast, video, view } from './base.js';
+import { $, EVEN_OFF, SPOT_OFF, LEVELS, LOST_ACCESS, activeFreezes, applyPreviewRate, currentIndex, darkMode, replayPlan, debandAt, draw, fmt, hideToast, lostAccess, markPlanDirty, previewDims, recompute, renderer, requestDraw, setRenderer, shiftAt, state, toast, video, view } from './base.js';
 import { clearHeatmap, drawHeatmap, renderSegments, updatePlayhead } from './timeline.js';
 import { syncControls, updateSpeedInfo } from './controls.js';
 import { player, refreshSound, renderSound, resetSoundFor, syncSound } from './sound.js';
@@ -42,7 +42,7 @@ async function loadFile(file) {
     dropClipCopies().catch(() => {});
     const clip = await openClip(file, msg => toast(msg));
     state.analysis = null; state.stab.roi = null; state.stab.on = false; state.stab.dark = null; state.deband = { on: null, strength: 1 }; state.even = { ...EVEN_OFF }; state.spot = { ...SPOT_OFF }; state.tracks = new Map(); state.savedFinding = null; state.mids = null; state.showSpot = 0; state.showOn = false; state.lostSpot = false; state.joins = false;
-    state.segments = [{ start: 0, end: clip.duration }]; state.sel = 0; state.freezes = []; clearUndo();
+    state.segments = [{ start: 0, end: clip.duration }]; state.sel = 0; state.freezes = []; state.replays = []; dropReplay(); clearUndo();
     state.look = defaultLook();   // every new clip starts at Natural with all sliders at 0
     resetSoundFor(clip);
     $('shotsGrid').innerHTML = ''; $('btnShotsSaveAll').style.display = 'none';
@@ -190,7 +190,7 @@ function reviveVideo(why) {
 const playProgress = { t: -1, at: 0, revives: 0 };
 function watchPlayback() {
   if (!state.playing || reviving || parked) return;
-  if (hold) { playProgress.at = performance.now(); return; }   // stopped on purpose on a freeze, not stalled
+  if (hold || (state.replaying && state.replaying.until)) { playProgress.at = performance.now(); return; }   // stopped on purpose on a freeze (or the beat before a replay), not stalled
   const now = performance.now(), t = video.currentTime;
   if (Math.abs(t - playProgress.t) > 1e-4) { playProgress.t = t; playProgress.at = now; return; }
   if (now - playProgress.at > 3000 && document.visibilityState === 'visible') {
@@ -228,7 +228,7 @@ function onVideoFrame(now, meta) {
 // animation tick (two clocks, a frame apart) can't set the same freeze off twice.
 let hold = null, playedTo = -1;
 function checkFreeze(t) {
-  if (!state.playing || reviving || parked || !state.clip) return;
+  if (!state.playing || reviving || parked || !state.clip || state.replaying) return;
   if (hold) {
     if (performance.now() < hold.until) return;
     playedTo = hold.t + 0.002; hold = null;
@@ -247,6 +247,49 @@ function checkFreeze(t) {
   playedTo = f.t + 0.002;
   toast(`❄ Freeze: ${+f.secs.toFixed(1)} s`, f.secs * 1000);
 }
+// ── slow-motion replays in the preview: once the clip gets to where one comes in, go back and play the moment again
+// slowly, then carry on from there ── ranTo: how far normal playing has got, like playedTo. True while a replay is on.
+let ranTo = -1;
+function dropReplay() {
+  ranTo = -1;
+  if (!state.replaying) return;
+  const waiting = state.replaying.until;
+  state.replaying = null; applyPreviewRate(); syncSound();
+  if (waiting && state.playing) video.play().catch(() => {});
+}
+function checkReplay() {
+  if (!state.playing || reviving || parked || !state.clip || hold) return false;
+  const t = video.currentTime, dt = 1 / (state.clip.fps || 30), on = state.replaying;
+  if (on && on.until) {   // the beat before it, on the last frame
+    if (performance.now() < on.until) return true;
+    on.until = 0; startReplay(on); return true;
+  }
+  if (on) {
+    if (video.seeking || t < on.end - 0.3 * dt) return true;
+    state.replaying = null; ranTo = on.at;
+    // straight into another one that comes in at the same place, or on with the clip, or that was the end
+    const more = replayPlan().find(p => Math.abs(p.at - on.at) < 1e-4 && p.r.t > on.r.t + 1e-4);
+    if (more) { state.replaying = more; startReplay(more); return true; }
+    if (on.next == null) { applyPreviewRate(); pause(); seek(state.segments[0].start); return true; }
+    playedTo = on.next - 0.001; video.currentTime = on.next + 0.0005; applyPreviewRate(); syncSound();
+    if (video.paused) video.play().catch(() => {});
+    return true;
+  }
+  if (ranTo < 0) ranTo = t - 1e-3;
+  // (one at the end of a part comes in a moment early: past the end, the player has already moved on or stopped)
+  const p = replayPlan().find(x => x.at > ranTo + 1e-4 && t >= x.at - (x.hold || x.next == null || x.next > x.at + 1e-4 ? 1.2 * dt : 1e-4) && t < x.at + 0.5);
+  ranTo = Math.max(ranTo, t);
+  if (!p) return false;
+  if (p.hold) { video.pause(); state.replaying = { ...p, until: performance.now() + p.hold * 1000 }; syncSound(); }
+  else { state.replaying = p; startReplay(p); }
+  return true;
+}
+function startReplay(p) {
+  playProgress.at = performance.now();
+  video.currentTime = p.start + 0.0005; applyPreviewRate(); syncSound();
+  if (video.paused) video.play().catch(() => {});
+  toast('↺ Replay', 1800);
+}
 // Watchdog: if frame callbacks stall (decoder hiccup, background tab, older browsers) keep drawing anyway.
 // Runs only while playing: an always-on animation loop keeps the page redrawing, which slows exports and drains
 // the battery for nothing.
@@ -263,7 +306,7 @@ function seek(t) {
   if (!state.clip) return;
   t = Math.max(0, Math.min(state.clip.duration - 1e-3, t));
   video.currentTime = t; state.mediaTime = t; updatePlayhead();
-  playedTo = -1;
+  playedTo = -1; dropReplay();
   if (hold) { hold = null; if (state.playing) video.play().catch(() => {}); }   // moved off a freeze while it was held
   clearTimeout(seekGuard);
   seekGuard = setTimeout(() => { if (!state.playing && !parked && video.seeking && state.clip) reviveVideo('seek never completed'); }, 4000);
@@ -272,6 +315,7 @@ let seekGuard = null;
 
 // ───────────── playback ─────────────
 function checkSegmentBounds() {
+  if (checkReplay()) return;
   const t = video.currentTime, segs = state.segments;
   if (segs.some(s => t >= s.start - 0.02 && t < s.end)) return;
   const next = segs.find(s => s.start > t);
@@ -282,8 +326,9 @@ function play() {
   if (!state.clip) return;
   player.unlock();
   const t = video.currentTime;
-  if (!state.segments.some(s => t >= s.start && t < s.end - 0.05)) video.currentTime = state.segments[0].start;
+  if (!state.segments.some(s => t >= s.start && t < s.end - 0.05)) { dropReplay(); video.currentTime = state.segments[0].start; }
   applyPreviewRate();
+  ranTo = video.currentTime - 0.001;
   hold = null; playedTo = video.currentTime - 0.001;   // starting on a freeze's frame holds it first
   Object.assign(playProgress, { t: -1, at: performance.now(), revives: 0 });
   // playing first: a revive started here must know the user pressed play, or it reattaches the clip and leaves it
@@ -343,7 +388,7 @@ export function initClip() {
     catch (e) { toast('Graphics failed to recover, reload the page: ' + e.message, 6000); }
   });
   $('btnPlay').onclick = () => (state.playing ? pause() : play());
-  video.addEventListener('ended', pause);
+  video.addEventListener('ended', () => { if (!state.replaying && !(state.playing && checkReplay())) pause(); });   // (a replay at the very end takes over)
   // −1 / +1: tap for one frame; hold to keep stepping (slowly at first)
   for (const [id, d] of [['btnPrev', -1], ['btnNext', 1]]) {
     const b = $(id); let rep = null;
@@ -389,4 +434,4 @@ export function initClip() {
   window.addEventListener('pointercancel', cmpUp);
 }
 
-export { keepAwake, layoutSplit, loadFile, parkVideo, parked, pause, reviving, seek, updateStabChip, uploadVideo };
+export { dropReplay, keepAwake, layoutSplit, loadFile, parkVideo, parked, pause, reviving, seek, updateStabChip, uploadVideo };
