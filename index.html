@@ -6,7 +6,7 @@
   <meta name="theme-color" content="#0b0d10" />
   <title>MacroCut</title>
   <link rel="manifest" href="manifest.json" />
-  <link rel="stylesheet" href="css/app.css?v=43" />
+  <link rel="stylesheet" href="css/app.css?v=44" />
   <script src="vendor/mp4box.all.min.js"></script>
   <script src="vendor/mp4-muxer.js"></script>
 </head>
@@ -65,6 +65,7 @@
       <canvas id="heatmap" width="600" height="12"></canvas>
       <div id="segments"></div>
       <div id="freezeMarks"></div>
+      <div id="replayMarks"></div>
       <div id="playhead"></div>
     </div>
     <div class="trim-bubble" id="trimBubble"></div>
@@ -216,6 +217,22 @@
       <div class="pill-group" id="conformGroup"></div>
       <label class="toggle"><input type="checkbox" id="smoothSlow" /> Smooth slow motion: create in-between frames when exporting</label>
       <div class="stat" id="speedInfo"></div>
+      <div class="freeze-box" id="replayBox">
+        <div class="section-label">↺ Slow-motion replay</div>
+        <button class="pill-btn" id="btnReplay" disabled>↺ Replay this moment</button>
+        <div id="replayEdit" style="display:none">
+          <div class="pill-group" id="replaySpeeds">
+            <button class="pill-btn" data-speed="0.5">½×</button>
+            <button class="pill-btn" data-speed="0.25">¼×</button>
+            <button class="pill-btn" data-speed="0.125">⅛×</button>
+          </div>
+          <label class="toggle"><input type="checkbox" id="replayDeep" checked /> Almost stop at the moment itself (three times slower still)</label>
+          <div class="control-row"><div class="control-label">Start before it <b id="v-replayBefore"></b></div><input type="range" id="replayBefore" min="0.2" max="2" step="0.1" value="0.5" /></div>
+          <div class="hint" id="replayFrames"></div>
+        </div>
+        <div class="pill-group freeze-list" id="replayList" style="display:none"></div>
+        <div class="hint" id="replayInfo"></div>
+      </div>
       <div class="freeze-box" id="freezeBox">
         <div class="section-label">❄ Freeze frame</div>
         <button class="pill-btn" id="btnFreeze" disabled>❄ Freeze this frame</button>
@@ -428,6 +445,6 @@
   <div id="restScreen" style="display:none"><div id="restText"></div></div>
 
   <video id="video" playsinline muted preload="auto" style="position:fixed;left:-9999px;top:-9999px;width:2px;height:2px;opacity:0;pointer-events:none"></video>
-  <script type="module" src="js/app.js?v=43"></script>
+  <script type="module" src="js/app.js?v=44"></script>
 </body>
 </html>

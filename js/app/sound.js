@@ -26,8 +26,8 @@ function resetSoundFor(clip) {
 // The video plays its own sound only when the cleaned one isn't playing instead.
 function syncSound() {
   const rate1 = Math.abs(video.playbackRate - 1) < 1e-3;
-  const useClean = !!(state.clip && state.sound.on && player.ready && !state.compare && rate1);
-  video.muted = state.muted || useClean;
+  const useClean = !!(state.clip && state.sound.on && player.ready && !state.compare && rate1 && !state.replaying);
+  video.muted = state.muted || useClean || !!state.replaying;   // a replay is silent, as in the export
   player.sync(useClean && state.playing && !state.muted && !reviving && !parked && !video.paused && video.readyState >= 3, video.currentTime);
 }
 function refreshSound(now) {

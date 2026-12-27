@@ -158,7 +158,9 @@ export async function analyseClip(clip, { roi = null, onProgress = () => {}, sig
 // Output timeline: which source frame feeds each output tick.
 // ticks: [frameIndex, tsUs, u]; u > 0 means "u of the way from frameIndex to the next frame" (in-between frame).
 // opts.interp: create in-between frames for parts slowed below the source frame rate.
-// opts.joins { n, fadeIn, fadeOut } (soft joins, frames): see applyJoins. Without it, mix and overlaps are null.
+// opts.joins { n, fadeIn, fadeOut, rn } (soft joins, frames): see applyJoins. Without it, mix and overlaps are null.
+// passes: null, or with replays (core.js withReplays) [{ from, to, replay }], the runs of ticks that read the clip
+// forwards: a replay goes back to frames that have already been by, so it's decoded again as a pass of its own.
 export function buildTimeline(clip, segments, speed, fps, opts = {}) {
   const ticks = [], T = clip.times, ranges = [];
   let outT = 0, j = 0, interpCount = 0;
@@ -199,25 +201,35 @@ export function buildTimeline(clip, segments, speed, fps, opts = {}) {
     outT += len;
   }
   ranges.push(ticks.length);
-  if (!opts.joins || !ticks.length) return { ticks, duration: outT, interpCount, mix: null, overlaps: null };
+  let passes = null;
+  if (segments.some(s => s.replay)) {
+    passes = []; let id = null;
+    segments.forEach((s, i) => {
+      if (ranges[i + 1] === ranges[i]) return;
+      if (!passes.length || (s.replay || 0) !== id) { passes.push({ from: ranges[i], to: ranges[i + 1], replay: !!s.replay }); id = s.replay || 0; }
+      else passes[passes.length - 1].to = ranges[i + 1];
+    });
+  }
+  if (!opts.joins || !ticks.length) return { ticks, duration: outT, interpCount, mix: null, overlaps: null, passes };
   const jn = applyJoins(ticks, ranges, segments, T, fps, opts.joins);
-  return { ticks, duration: Math.max(0, outT - jn.cut / fps), interpCount, mix: jn.mix, overlaps: jn.overlaps };
+  return { ticks, duration: Math.max(0, outT - jn.cut / fps), interpCount, mix: jn.mix, overlaps: jn.overlaps, passes };
 }
 
 // Soft joins. Where one part ends and the next starts somewhere else in the clip (a cut, not a split or a freeze), the
 // last n frames of the first part dissolve into the first n of the next: those last n are drawn and kept (no output
 // time of their own: their timestamp becomes negative, -1, -2, …), then mixed under the next part's first n
 // (js/gpu.js keepFinished / mixFinished). Each part keeps at least one frame of its own. The first fadeIn output frames
-// fade up from black and the last fadeOut fade down to it. Changes the ticks' timestamps in place; returns
+// fade up from black and the last fadeOut fade down to it. J.rn: the same dissolve into and out of a slow-motion replay,
+// with or without soft joins. Changes the ticks' timestamps in place; returns
 // { mix: Map(ts → { keep } | { mix, w } and/or { g }), overlaps: frames each part loses at its end, cut: frames in all }.
 export function applyJoins(ticks, ranges, segments, T, fps, J) {
   const S = segments.length, x = new Array(ticks.length).fill(null), overlaps = new Array(S).fill(0), head = new Array(S).fill(0);
   const dt = T.length > 1 ? (T[T.length - 1] - T[0]) / (T.length - 1) : 1 / 30;
-  for (let i = 0; i + 1 < S && J.n > 0; i++) {
-    const a = segments[i], b = segments[i + 1];
-    if (a.freeze || b.freeze || b.start - a.end < 1.5 * dt) continue;
+  for (let i = 0; i + 1 < S; i++) {
+    const a = segments[i], b = segments[i + 1], rj = (a.replay || 0) !== (b.replay || 0), want = (rj ? J.rn : J.n) || 0;
+    if (!(want > 0) || (!rj && (a.freeze || b.freeze || b.start - a.end < 1.5 * dt))) continue;
     const nA = ranges[i + 1] - ranges[i], nB = ranges[i + 2] - ranges[i + 1];
-    const n = Math.min(J.n, nA - head[i] - 1, nB - 1);
+    const n = Math.min(want, nA - head[i] - 1, nB - 1);
     if (n < 1) continue;
     for (let q = 0; q < n; q++) {
       const u = (q + 1) / (n + 1);
@@ -376,8 +388,8 @@ class MotionPool {
 
 // Sound (cleaned, or the clip's own, decoded) → encoded chunks for the export: the kept parts back to back, as long
 // as each part plays (a slowed part is silent: its sound can't be slowed without sounding wrong), 5 ms fades at
-// each join so cuts don't click. AAC if the phone has an encoder for it, otherwise Opus. Returns null if neither is
-// available, or if every part is slowed (no sound to keep).
+// each join so cuts don't click (0.2 s into and out of a slow-motion replay, which is silent). AAC if the phone has an
+// encoder for it, otherwise Opus. Returns null if neither is available, or if every part is slowed (no sound to keep).
 export async function encodeSound(snd, segments, speed = 1) {
   const { chans, sr } = snd, nch = chans.length, have = chans[0].length;
   let cfg = null, mux = null;
@@ -387,28 +399,33 @@ export async function encodeSound(snd, segments, speed = 1) {
   }
   if (!cfg) return null;
   // each part: n samples of output; from the clip at a (normal speed), or silence (slowed or sped up)
-  const pieces = [];
-  for (const sg of segments.slice().sort((x, y) => x.start - y.start)) {
+  const pieces = [], replays = segments.some(s => s.replay);   // (with replays the parts come in playing order, which isn't clip order)
+  for (const sg of replays ? segments : segments.slice().sort((x, y) => x.start - y.start)) {
     const sp = sg.speed != null ? sg.speed : speed;
     const n = Math.round((sg.end - sg.start) / sp * sr);
     if (n <= 0) continue;
-    pieces.push(Math.abs(sp - 1) < 1e-6 ? { a: Math.max(0, Math.round(sg.start * sr)), n } : { a: -1, n });
+    pieces.push(Math.abs(sp - 1) < 1e-6 ? { a: Math.max(0, Math.round(sg.start * sr)), n } : { a: -1, n, still: !!sg.freeze, replay: !!sg.replay });
   }
   if (!pieces.some(q => q.a >= 0)) return null;
-  const fade = pieces.length > 1 ? Math.round(0.005 * sr) : 0;
+  const fade = pieces.length > 1 ? Math.round(0.005 * sr) : 0, slow = Math.round(0.2 * sr);
+  pieces.forEach((q, i) => {
+    const near = d => { let j = i + d; while (pieces[j] && pieces[j].still) j += d; return !!(pieces[j] && pieces[j].replay); };
+    const long = Math.max(1, Math.min(slow, q.n >> 1));
+    q.fi = replays && near(-1) ? long : fade; q.fo = replays && near(1) ? long : fade;
+  });
   const chunks = []; let meta = null, err = null;
   const enc = new AudioEncoder({ output: (ch, md) => { chunks.push(ch); if (!meta && md && md.decoderConfig) meta = md; }, error: e => { err = e; } });
   enc.configure(cfg);
   const FR = 4096, data = new Float32Array(FR * nch);
   let o = 0;
-  for (const { a, n: len } of pieces) {
+  for (const { a, n: len, fi, fo } of pieces) {
     for (let i = 0; i < len; i += FR) {
       const n = Math.min(FR, len - i), d = n === FR ? data : new Float32Array(n * nch);
       d.fill(0);
       if (a >= 0) for (let c = 0; c < nch; c++) {
         const from = a + i, m = Math.max(0, Math.min(n, have - from));   // past the end of the clip's sound: silence
         if (m > 0) d.set(chans[c].subarray(from, from + m), c * n);
-        if (fade) for (let k = 0; k < n; k++) { const p = i + k, q = len - 1 - (i + k); if (p < fade || q < fade) d[c * n + k] *= Math.min(p, q, fade) / fade; }
+        if (fade) for (let k = 0; k < n; k++) { const p = i + k, q = len - 1 - (i + k); if (p < fi || q < fo) d[c * n + k] *= Math.min(p / fi, q / fo, 1); }
       }
       const ad = new AudioData({ format: 'f32-planar', sampleRate: sr, numberOfFrames: n, numberOfChannels: nch, timestamp: Math.round((o + i) * 1e6 / sr), data: d });
       enc.encode(ad); ad.close();
@@ -471,17 +488,21 @@ export async function exportClip(clip, plan, opts = {}) {
 
 async function exportOnce(clip, plan, { onProgress = () => {}, signal } = {}, route = null) {
   const { outW, outH, fps } = plan;
-  const { ticks, duration, interpCount, mix, overlaps } = buildTimeline(clip, plan.segments, plan.speed, fps, { interp: plan.interp, joins: plan.joins });
+  const { ticks, duration, interpCount, mix, overlaps, passes } = buildTimeline(clip, plan.segments, plan.speed, fps, { interp: plan.interp, joins: plan.joins });
   if (!ticks.length) throw new Error('Nothing to export — all segments are empty.');
   // frames that reach the video (soft joins: a dissolve's outgoing frames are only kept to mix under the next part)
   const outCount = mix ? ticks.reduce((n, t) => n + (t[1] >= 0 ? 1 : 0), 0) : ticks.length;
   // the sound follows the picture: where a part dissolves into the next, its sound stops as the next part begins
   const soundSegs = overlaps ? plan.segments.map((sg, i) => (overlaps[i] ? { ...sg, end: sg.end - overlaps[i] / fps * (sg.speed != null ? sg.speed : plan.speed) } : sg)) : plan.segments;
-  const byFrame = new Map();   // frame index → { whole: [ts], between: [[ts, u]] }
-  for (const [fi, ts, u] of ticks) {
-    if (!byFrame.has(fi)) byFrame.set(fi, { whole: [], between: [] });
-    if (u > 0) byFrame.get(fi).between.push([ts, u]); else byFrame.get(fi).whole.push(ts);
-  }
+  let byFrame;   // of the pass being drawn: frame index → { whole: [ts], between: [[ts, u]] }
+  const mapFrames = list => {
+    byFrame = new Map();
+    for (const [fi, ts, u] of list) {
+      if (!byFrame.has(fi)) byFrame.set(fi, { whole: [], between: [] });
+      if (u > 0) byFrame.get(fi).between.push([ts, u]); else byFrame.get(fi).whole.push(ts);
+    }
+  };
+  mapFrames(ticks);
   const betweens = k => { const b = byFrame.get(k); return b && b.between.length ? b.between : null; };
   // ~0.22 bits per pixel, at most 80 Mbps (or the destination's own ceiling, e.g. Reddit, which shrinks everything anyway)
   const cap = plan.maxBitrate || 80e6;
@@ -662,24 +683,26 @@ async function exportOnce(clip, plan, { onProgress = () => {}, signal } = {}, ro
   const flushOut = async () => { while (inflight.length) await finishOldest(); };
 
   // every source frame the export reads (whole frames + the second frame of each in-between pair)
-  const usedFrames = new Set();
-  for (const [fi, , u] of ticks) { usedFrames.add(fi); if (u > 0) usedFrames.add(fi + 1); }
+  const framesOf = list => { const s = new Set(); for (const [fi, , u] of list) { s.add(fi); if (u > 0) s.add(fi + 1); } return s; };
+  let usedFrames = framesOf(ticks);
   // ── Focus build-up: parts that have been sharp stay sharp while they haven't moved (js/focus.js) ──
   let fb = null;
   if (plan.focus && plan.C && plan.C.length === clip.times.length) {
     try {
-      const frames = [...usedFrames].sort((a, b) => a - b), m0 = plan.M.subarray(4 * frames[0], 4 * frames[0] + 4);
+      const frames = [...(passes ? framesOf(passes.filter(p => !p.replay).flatMap(p => ticks.slice(p.from, p.to))) : usedFrames)].sort((a, b) => a - b), m0 = plan.M.subarray(4 * frames[0], 4 * frames[0] + 4);
       fb = new FocusBuild(R, plan.C, clip.times, { frames, mode: plan.focus, dispW: clip.dispW, dispH: clip.dispH, srcPerOut: Math.hypot(m0[0], m0[1]) * clip.dispH / outH, outH });
     } catch (e) { R.dispose(); throw e; }
   }
   const twoPass = !!(fb && fb.mode === 'full');
   let dry = false, readCount = 0;   // dry = first pass of "sharp from the start": build the canvases, show nothing
-  const fo = (k, u = 0, k2 = k) => (fb && !dry ? fb.overlay(k, u, k2) : null);
-  const fromUs = Math.round(plan.segments[0].start * 1e6) - 1, toUs = Math.round(plan.segments[plan.segments.length - 1].end * 1e6) + 1;
+  let again = false;   // drawing a slow-motion replay: as filmed, focus build-up neither shows there nor learns from it
+  const readTotal = Math.max(1, usedFrames.size);
+  const fo = (k, u = 0, k2 = k) => (fb && !dry && !again ? fb.overlay(k, u, k2) : null);
+  let fromUs = Math.round(plan.segments[0].start * 1e6) - 1, toUs = Math.round(plan.segments[plan.segments.length - 1].end * 1e6) + 1;
   const tsIndex = new Map();
   clip.times.forEach((t, i) => tsIndex.set(Math.round(t * 1e6), i));
   let last = performance.now(), salvaged = null;
-  const progress = () => (dry ? 0.45 * readCount / Math.max(1, usedFrames.size) : (twoPass ? 0.45 : 0) + (twoPass ? 0.55 : 1) * emitted / outCount);
+  const progress = () => (dry ? 0.45 * readCount / readTotal : (twoPass ? 0.45 : 0) + (twoPass ? 0.55 : 1) * emitted / outCount);
   // main: called by the main line (its wait is timed as 'page'); callbacks just yield
   const maybeProgress = async (main = false) => {
     if (performance.now() - last > 150) {
@@ -703,7 +726,7 @@ async function exportOnce(clip, plan, { onProgress = () => {}, signal } = {}, ro
   // keep at most two frames of focus work queued: otherwise decoding races ahead and queues minutes of GPU work.
   const dryFences = [];
   const focusStep = async (k, tex, info) => {
-    if (!(fb && SW.sync('draw', () => fb.step(k, tex, info)))) return;
+    if (!(fb && !again && SW.sync('draw', () => fb.step(k, tex, info)))) return;
     readCount++;
     if (dry) { dryFences.push(R.gl.fenceSync(R.gl.SYNC_GPU_COMMANDS_COMPLETE, 0)); R.gl.flush(); if (dryFences.length > 2) await SW.wait('gpuWait', R.waitFence(dryFences.shift())); }
   };
@@ -954,7 +977,22 @@ async function exportOnce(clip, plan, { onProgress = () => {}, signal } = {}, ro
     return run(produce, consume, 2 * D + 1 + 2);
   };
 
-  const runPass = () => (plan.denoise ? runDenoised() : runPlain());
+  const runOnce = () => (plan.denoise ? runDenoised() : runPlain());
+  // with replays: one run of the clip after another, each reading just its own stretch (Extra clean: two frames more either side)
+  const runPass = async () => {
+    if (!passes) return runOnce();
+    const N = clip.times.length, more = plan.denoise ? D : 0;
+    for (const p of passes) {
+      if (signal && signal.aborted) return;
+      if (dry && p.replay) continue;
+      const list = ticks.slice(p.from, p.to);
+      mapFrames(list); usedFrames = framesOf(list); again = p.replay;
+      let lo = N, hi = 0; for (const k of usedFrames) { lo = Math.min(lo, k); hi = Math.max(hi, k); }
+      fromUs = Math.round(clip.times[Math.max(0, lo - more)] * 1e6) - 1; toUs = Math.round(clip.times[Math.min(N - 1, hi + more)] * 1e6) + 1;
+      await runOnce();
+    }
+    again = false;
+  };
   SW.to('other');
   try {
     if (twoPass) {

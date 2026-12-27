@@ -2,7 +2,7 @@
 // Part of the app split out of js/app.js; js/app.js runs every part's init() in order.
 import { Renderer } from '../gpu.js';
 import { defaultLook, cloneLook, resolveLook } from '../look.js';
-import { IDENT, computeStabilisation, frameAt, glowCameras, lookAt, speedAt, segmentAt } from '../core.js';
+import { IDENT, computeStabilisation, frameAt, glowCameras, lookAt, placeReplays, replaySpeedAt, speedAt, segmentAt, withFreezes } from '../core.js';
 import { debander, darkBackground } from '../band.js';
 import { PER_STOP, PRIOR, blownSecs, exposureSwing, fitExposure, fromHdr, responseCurve, shiftTable, usualLevel } from '../expo.js';
 import { buildTrack, holdColour, maskAt, overTime, ride } from '../subject.js';
@@ -28,6 +28,7 @@ const EVEN_OFF = { on: false, strength: 1, at: null };
 const SPOT_OFF = { on: false, lift: 0, dim: 0, top: 1, ride: true, hue: true, tr: 0 };
 const state = {
   clip: null, segments: [], sel: 0, freezes: [],   // freezes: [{ t: a frame's time, secs }]
+  replays: [], replaying: null,   // slow-motion replays: [{ t: the moment's frame time, before, speed, deep }] (js/app/replay.js); the one the preview is showing now
   analysis: null, analysing: null,
   stab: { on: false, level: 'medium', maxCrop: 0.22, rotation: true, zoom: true, roiMode: 'all', roi: null, dark: null },
   deband: { on: null, strength: 1 },   // flicker stripes: on null = automatic (on when the measurement finds them)
@@ -258,9 +259,11 @@ function glowC() {
 // frames on the GPU (output size, 4 bytes a pixel): at most ~256 MB of them, so at 4K a dissolve is a little shorter. ──
 const JOIN_SECS = 0.3, FADE_IN_SECS = 0.25, FADE_OUT_SECS = 0.6;
 function joinsFor(fps, w, h) {
-  if (!state.joins) return null;
-  const mem = Math.max(1, Math.floor(256e6 / (w * h * 4)));
-  return { n: Math.min(Math.round(JOIN_SECS * fps), mem), fadeIn: Math.round(FADE_IN_SECS * fps), fadeOut: Math.round(FADE_OUT_SECS * fps) };
+  const rp = activeReplays().length > 0;
+  if (!state.joins && !rp) return null;
+  const mem = Math.max(1, Math.floor(256e6 / (w * h * 4))), n = Math.min(Math.round(JOIN_SECS * fps), mem);
+  if (!state.joins) return { n: 0, fadeIn: 0, fadeOut: 0, rn: n };   // slow-motion replays dissolve in and out whatever the other joins do
+  return { n, fadeIn: Math.round(FADE_IN_SECS * fps), fadeOut: Math.round(FADE_OUT_SECS * fps), ...(rp ? { rn: n } : {}) };
 }
 
 function planOpts(withStab) {
@@ -328,8 +331,22 @@ function freezeHere() {
   const t = state.clip.times[currentIndex()];
   return state.freezes.find(f => Math.abs(f.t - t) < 1e-4) || null;
 }
-// What's silent in the export: slowed / sped-up parts and freezes (for the notes that say so).
-function silentBits() { return [anySlow() && 'slowed parts', activeFreezes().length && 'freezes'].filter(Boolean).join(' and '); }
+// Slow-motion replays that do something (their moment is in a kept part), the one on the frame under the playhead, and
+// where each comes in (core.js placeReplays), for the preview.
+function activeReplays() {
+  return state.replays.filter(r => state.segments.some(s => r.t >= s.start - 1e-4 && r.t < s.end - 1e-4)).sort((a, b) => a.t - b.t);
+}
+function replayHere() {
+  if (!state.clip) return null;
+  const t = state.clip.times[currentIndex()];
+  return state.replays.find(r => Math.abs(r.t - t) < 1e-4) || null;
+}
+function replayPlan() {
+  if (!state.clip || !state.replays.length) return [];
+  return placeReplays(withFreezes(state.segments, state.freezes, state.clip.times, state.speed), state.replays, state.clip.times, state.speed);
+}
+// What's silent in the export: slowed / sped-up parts, freezes and replays (for the notes that say so).
+function silentBits() { return [anySlow() && 'slowed parts', activeFreezes().length && 'freezes', activeReplays().length && 'replays'].filter(Boolean).join(' and '); }
 function anySlow() { return state.segments.some(sg => Math.abs((sg.speed != null ? sg.speed : state.speed) - 1) > 1e-6); }
 function syncPartControls() { syncLookUI(); syncEven(); speedSync(); renderScope(); updateSpeedInfo(); }
 function renderScope() {
@@ -346,7 +363,8 @@ function renderScope() {
 }
 function applyPreviewRate() {
   if (!state.clip) return;
-  const r = speedAt(state.segments, state.speed, video.currentTime);
+  // (a browser won't play slower than 1/16)
+  const r = state.replaying ? Math.max(0.0625, replaySpeedAt(state.replaying.r, video.currentTime)) : speedAt(state.segments, state.speed, video.currentTime);
   if (Math.abs(video.playbackRate - r) > 1e-3) video.playbackRate = r;
 }
 function currentM() {
@@ -392,4 +410,4 @@ export function initBase() {
   });
 }
 
-export { $, PER_STOP, fitted, DEST, JOIN_SECS, darkFound, joinsFor, darkMode, debandAt, debandFn, EVEN_OFF, effEven, evenOn, evenSwing, evenUsable, glowC, onDrawn, setEffEven, shiftAt, SPOT_OFF, camAt, evenShift, exposureFit, finding, lightShift, lookOff, onCurve, responseF, spiderLevels, spotAt, hueShift, trackNow, withSpot, stripesFound, stripesOn, LEVELS, LOST_ACCESS, RES, STORE, activeFreezes, activeSeg, anySlow, freezeHere, silentBits, applyPreviewRate, currentIndex, currentM, draw, editableLook, effLook, effSpeed, exportDims, fmt, hideToast, invalidate, keptMask, lookAtTime, lostAccess, markPlanDirty, outAspect, outputDims, partMode, persist, planDirty, prefsJSON, previewDims, progress, recompute, renderScope, renderer, requestDraw, setEditableLook, setRenderer, srcAspect, state, syncPartControls, targetBitrate, toast, video, view };
+export { $, PER_STOP, fitted, DEST, JOIN_SECS, darkFound, joinsFor, darkMode, debandAt, debandFn, EVEN_OFF, effEven, evenOn, evenSwing, evenUsable, glowC, onDrawn, setEffEven, shiftAt, SPOT_OFF, camAt, evenShift, exposureFit, finding, lightShift, lookOff, onCurve, responseF, spiderLevels, spotAt, hueShift, trackNow, withSpot, stripesFound, stripesOn, LEVELS, LOST_ACCESS, RES, STORE, activeFreezes, activeReplays, activeSeg, anySlow, freezeHere, replayHere, replayPlan, silentBits, applyPreviewRate, currentIndex, currentM, draw, editableLook, effLook, effSpeed, exportDims, fmt, hideToast, invalidate, keptMask, lookAtTime, lostAccess, markPlanDirty, outAspect, outputDims, partMode, persist, planDirty, prefsJSON, previewDims, progress, recompute, renderScope, renderer, requestDraw, setEditableLook, setRenderer, srcAspect, state, syncPartControls, targetBitrate, toast, video, view };

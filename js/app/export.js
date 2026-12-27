@@ -1,13 +1,13 @@
 // MacroCut: Export sheet, keeping the last video, speed test settings and the speed report.
 // Part of the app split out of js/app.js; js/app.js runs every part's init() in order.
 import { resolveLook } from '../look.js';
-import { conformRate, conformSegments, joinCount, lookAt, outDuration, withFreezes } from '../core.js';
-import { exportClip, hevcHardware, probeCaps } from '../engine.js';
+import { conformRate, conformSegments, fitReplays, joinCount, lookAt, outDuration, withFreezes, withReplays } from '../core.js';
+import { buildTimeline, exportClip, hevcHardware, probeCaps } from '../engine.js';
 import { BUCKET_WORDS } from '../stopwatch.js';
 import { saveLastExport, loadLastExport, copyRange } from '../store.js';
 import { holdPage } from './guard.js';
 import { wasHidden, resetHidden, bytesNeeded } from '../media.js';
-import { $, DEST, LEVELS, RES, activeFreezes, darkMode, debandFn, evenOn, exportDims, fitted, joinsFor, lookOff, withSpot, silentBits, outputDims, persist, planDirty, recompute, state, stripesOn, targetBitrate, toast } from './base.js';
+import { $, DEST, LEVELS, RES, activeFreezes, activeReplays, darkMode, debandFn, evenOn, exportDims, fitted, joinsFor, lookOff, withSpot, silentBits, outputDims, persist, planDirty, recompute, state, stripesOn, targetBitrate, toast } from './base.js';
 import { keepAwake, parkVideo, pause } from './clip.js';
 import { pills, speedLabel } from './controls.js';
 import { cleanedForExport } from './sound.js';
@@ -34,6 +34,14 @@ function exportFps() {
   const sps = new Set(state.segments.map(x => x.speed != null ? x.speed : state.speed));
   if (sps.size === 1) { const sp = [...sps][0], r = sp < 0.999 ? conformRate(sp, f) : null; if (r) return r; }
   return Math.min(60, Math.max(24, Math.round(f)));
+}
+// The parts as the export plays them. held: with freezes as held parts (the frozen frame's own slot of the clip, stretched
+// by the freeze: core.js withFreezes). segs: slow-motion replays put in too (withReplays), and slowed parts whose real
+// frames land on the export's frame rate playing every frame once (conformSegments).
+function exportParts(fps) {
+  const T = state.clip.times, held = withFreezes(state.segments.slice().sort((a, b) => a.start - b.start).map(x => ({ ...x, look: x.look ? resolveLook(x.look) : undefined })), state.freezes, T, state.speed);
+  const segs = conformSegments(withReplays(held, state.replays, T, state.speed), state.speed, T, fps);
+  return { held, segs: activeReplays().length ? fitReplays(segs, state.speed, fps) : segs };
 }
 function renderExportOptions() {
   const g = $('resGroup'); g.innerHTML = '';
@@ -68,10 +76,12 @@ function renderExportOptions() {
   $('focusHint').innerHTML = FOCUS_HINT[state.exp.focus] + (state.exp.focus !== 'off' ? FOCUS_NOTE : '');
   $('expAudio').disabled = !state.clip.audio;
   const nj = state.joins ? joinCount(state.segments, state.clip.times) : 0, jn = nj ? joinsFor(exportFps(), ...exportDims()) : null;
-  const total = outDuration(state.segments, state.speed, state.freezes, state.clip.times) - (jn ? nj * jn.n / exportFps() : 0), nfz = activeFreezes().length, quiet = silentBits();
+  const nrp = activeReplays().length;
+  const total = nrp ? buildTimeline(state.clip, exportParts(exportFps()).segs, state.speed, exportFps(), { joins: joinsFor(exportFps(), ...exportDims()) }).duration
+    : outDuration(state.segments, state.speed, state.freezes, state.clip.times) - (jn ? nj * jn.n / exportFps() : 0), nfz = activeFreezes().length, quiet = silentBits();
   const speeds = new Set(state.segments.map(x => x.speed != null ? x.speed : state.speed));
   const fpsNow = exportFps(), everyFrame = [...speeds].some(sp => sp < 0.999 && conformRate(sp, state.clip.fps) === fpsNow);
-  $('exportSummary').textContent = `${total.toFixed(1)} s · ${fpsNow} fps${everyFrame ? ' (every frame once)' : ''} · ${stripesOn() ? 'flicker stripes removed · ' : ''}${evenOn() ? 'brightness evened out · ' : ''}${state.analysis && state.stab.on ? `steadied (${LEVELS[state.stab.level].label}${darkMode() ? ', black background' : ''})` : 'not steadied'} · ${state.exp.clean ? 'extra clean · ' : ''}${state.clip.audio && state.exp.audio ? `${state.sound.on ? 'clean sound' : 'sound'}${quiet ? ` (${quiet} silent)` : ''} · ` : 'no sound · '}${state.exp.focus !== 'off' ? `focus ${state.exp.focus === 'full' ? 'sharp from the start' : 'build-up'} · ` : ''}${speeds.size > 1 ? 'mixed speeds' : speedLabel([...speeds][0]) + ' speed'}${state.segments.some(x => x.look) ? ' · per-part looks' : ''}${nfz ? ` · ${nfz} freeze${nfz > 1 ? 's' : ''}` : ''}${state.joins ? ` · soft joins${nj ? ` (${nj} dissolve${nj > 1 ? 's' : ''})` : ''}, fade in and out` : ''}${testOn() ? ' · speed test settings on' : ''}`;
+  $('exportSummary').textContent = `${total.toFixed(1)} s · ${fpsNow} fps${everyFrame ? ' (every frame once)' : ''} · ${stripesOn() ? 'flicker stripes removed · ' : ''}${evenOn() ? 'brightness evened out · ' : ''}${state.analysis && state.stab.on ? `steadied (${LEVELS[state.stab.level].label}${darkMode() ? ', black background' : ''})` : 'not steadied'} · ${state.exp.clean ? 'extra clean · ' : ''}${state.clip.audio && state.exp.audio ? `${state.sound.on ? 'clean sound' : 'sound'}${quiet ? ` (${quiet} silent)` : ''} · ` : 'no sound · '}${state.exp.focus !== 'off' ? `focus ${state.exp.focus === 'full' ? 'sharp from the start' : 'build-up'} · ` : ''}${speeds.size > 1 ? 'mixed speeds' : speedLabel([...speeds][0]) + ' speed'}${state.segments.some(x => x.look) ? ' · per-part looks' : ''}${nfz ? ` · ${nfz} freeze${nfz > 1 ? 's' : ''}` : ''}${nrp ? ` · ${nrp} slow-motion replay${nrp > 1 ? 's' : ''}` : ''}${state.joins ? ` · soft joins${nj ? ` (${nj} dissolve${nj > 1 ? 's' : ''})` : ''}, fade in and out` : ''}${testOn() ? ' · speed test settings on' : ''}`;
   renderTestSettings();
 }
 const HEVC_SIZES = new Set(['source', '1440']);
@@ -133,7 +143,7 @@ function setExportUI(mode) {
   const reddit = mode === 'done' && madeLast !== '1080' && redditSmaller();
   $('btnReddit').style.display = reddit ? '' : 'none';
   if (reddit) {
-    const [w, h] = outputDims(RES['1080']), secs = outDuration(state.segments, state.speed, state.freezes, state.clip.times);
+    const [w, h] = outputDims(RES['1080']), secs = outDuration(state.segments, state.speed, state.freezes, state.clip.times, state.replays);
     const mb = targetBitrate(w, h, exportFps(), '1080') * secs / 8e6;
     $('btnReddit').textContent = `Also make a Reddit copy (1080p, about ${mb < 10 ? mb.toFixed(1) : Math.round(mb)} MB)`;
   }
@@ -294,13 +304,11 @@ export function initExport() {
     const awake = await keepAwake();
     try {
       if (planDirty) recompute();
-      // freezes become held parts here: the frozen frame's own slot of the clip, stretched by the freeze (see withFreezes)
-      // slowed parts whose real frames land on the export's frame rate play every frame once (core.js conformSegments)
-      const expSegs = conformSegments(withFreezes(state.segments.slice().sort((a, b) => a.start - b.start).map(x => ({ ...x, look: x.look ? resolveLook(x.look) : undefined })), state.freezes, state.clip.times, state.speed), state.speed, state.clip.times, fps);
+      const { held, segs: expSegs } = exportParts(fps);
       const baseLook = resolveLook(state.look);
       // our own copy of just the part of the clip this export reads, so the phone taking back access to the file
       // mid-export can't stop it (reads outside the copy, and reads if the copy vanishes, go to the clip itself)
-      const need = bytesNeeded(state.clip, expSegs[0].start, expSegs[expSegs.length - 1].end);
+      const need = bytesNeeded(state.clip, held[0].start, held[held.length - 1].end);   // (replays only show what's in there already)
       $('exportMsg').textContent = 'Getting the clip ready…';
       const src = await copyRange(state.clip.file, need.start, need.end, p => { $('exportMsg').textContent = `Getting the clip ready… ${p}%`; });
       const clipX = src === state.clip.file ? state.clip : { ...state.clip, file: src, original: state.clip.file };
@@ -308,7 +316,7 @@ export function initExport() {
       const placed = fitted(state.plan.M);
       const plan = {
         segments: expSegs, speed: state.speed, fps, outW: w, outH: h, maxBitrate: dest.maxBitrate,
-        M: placed.M, bars: placed.bars, look: t => { const L = lookAt(expSegs, baseLook, t); return lookOff(t) ? L : withSpot(L, t); }, audio: state.exp.audio, sound, interp: state.smoothSlow, denoise: !!state.exp.clean,
+        M: placed.M, bars: placed.bars, look: t => { const L = lookAt(held, baseLook, t); return lookOff(t) ? L : withSpot(L, t); }, audio: state.exp.audio, sound, interp: state.smoothSlow, denoise: !!state.exp.clean,
         focus, C: focus && state.analysis ? state.analysis.C : null,
         deband: debandFn(), black: !!(state.analysis && state.stab.on && darkMode()), joins: joinsFor(fps, w, h),
         bitrateMode: test.size === 'variable' ? 'variable' : (dest.bitrateMode || 'constant'),
